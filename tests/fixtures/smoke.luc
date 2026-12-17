@@ -1,0 +1,26 @@
+state counter: Int = 0
+state label: String = "ready"
+state ratio: Float = 1.5
+state flag: Bool = True
+
+def bump() -> Int:
+    counter = counter + 1
+    return counter
+
+export def add(a: Int, b: Int) -> Int:
+    return a + b
+
+export def greet(name: String) -> String:
+    return "hello " + name
+
+export def state_demo() -> Int:
+    bump()
+    bump()
+    return counter
+
+export def points() -> Float:
+    return 3.0 + 1.5 * 2.0
+
+export def floor_demo() -> Int:
+    return -7 // 2
+

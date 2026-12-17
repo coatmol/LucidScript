@@ -1,0 +1,238 @@
+#include "test_common.hpp"
+
+#include <string>
+
+namespace
+{
+    const char *kValidProgram = R"(state counter: Int = 0
+state label: String = "ready"
+state ratio: Float = 1.5
+state flag: Bool = True
+
+def helper(value: Int) -> Int:
+    doubled = value * 2
+    if doubled > 10:
+        return doubled - 1
+    elif doubled < 4:
+        return 1
+    else:
+        return doubled + 1
+
+export def add(a: Int, b: Int) -> Int:
+    return a + b
+
+export def classify(n: Int) -> Int:
+    total = 0
+    i = 0
+    while i < n:
+        i = i + 1
+        if i == 2:
+            continue
+        if i == 7:
+            break
+        total = total + i
+    if total > 100 and n > 0 or not (n == 0):
+        return helper(total)
+    return total
+
+export def float_math(x: Float) -> Float:
+    return (x / 2.0) + 1.25 * 3.0 - 0.5
+
+export def strings(name: String) -> String:
+    if name == "abc" and name != "xyz":
+        return name + "!"
+    return "none"
+
+export def bools(a: Bool, b: Bool) -> Bool:
+    return a and not b or a == b
+
+def unused() -> None:
+    pass
+)";
+
+    void test_valid_program()
+    {
+        lucid::Module module = test::compile_ok(kValidProgram, "main", "main.luc");
+        CHECK_EQ(module.name, std::string("main"));
+        CHECK_EQ(module.sources.size(), std::size_t(1));
+        CHECK_EQ(module.sources[0], std::string("main.luc"));
+        CHECK(module.source_hash.rfind("sha256:", 0) == 0);
+        CHECK_EQ(module.source_hash.size(), std::size_t(7 + 64));
+        CHECK_EQ(module.states.size(), std::size_t(4));
+        CHECK_EQ(module.states[0].name, std::string("counter"));
+        CHECK(!module.states[0].formerly.size());
+        CHECK_EQ(module.exports.size(), std::size_t(5));
+        CHECK_EQ(module.functions.size(), std::size_t(7));
+        CHECK_EQ(module.imports.size(), std::size_t(0));
+
+        bool saw_add = false;
+        for (const lucid::Export &ex : module.exports)
+        {
+            if (ex.name == "add")
+            {
+                saw_add = true;
+                const lucid::Function &fn = module.functions[ex.function];
+                CHECK_EQ(fn.signature.params.size(), std::size_t(2));
+                CHECK(fn.signature.params[0] == lucid::TypeKind::Int);
+                CHECK(fn.signature.params[1] == lucid::TypeKind::Int);
+                CHECK(fn.signature.ret == lucid::TypeKind::Int);
+            }
+        }
+        CHECK(saw_add);
+        // Every function must have line info matching its code count.
+        for (const lucid::Function &fn : module.functions)
+        {
+            CHECK_EQ(fn.lines.size(), std::size_t(fn.code_count));
+            CHECK(fn.code_count > 0);
+        }
+        // Source hash changes with source changes.
+        lucid::Module other =
+            test::compile_ok(std::string(kValidProgram) + "\n", "main", "main.luc");
+        CHECK(module.source_hash != other.source_hash);
+    }
+
+    void test_extern_and_state_defaults()
+    {
+        const char *source = R"(extern def print(text: String) -> None
+extern def read_value() -> Int
+
+state nested: Bool = False
+state greeting: String = "hi\n"
+
+export def run() -> Int:
+    print(greeting)
+    return read_value() + 1
+)";
+        lucid::Module module = test::compile_ok(source);
+        CHECK_EQ(module.imports.size(), std::size_t(2));
+        CHECK_EQ(module.imports[0].name, std::string("print"));
+        CHECK(module.imports[0].signature.ret == lucid::TypeKind::None);
+        CHECK(module.imports[1].signature.ret == lucid::TypeKind::Int);
+        CHECK_EQ(module.states[0].default_value.boolean, false);
+        CHECK_EQ(module.states[1].default_value.string, std::string("hi\n"));
+        CHECK(module.states[1].abi_compatible);
+        CHECK(module.states[1].serializable);
+    }
+
+    void test_int_literal_to_float()
+    {
+        const char *source = R"(state ratio: Float = 3
+state exact: Float = -16777216
+
+export def calc() -> Float:
+    return ratio + 2
+)";
+        lucid::Module module = test::compile_ok(source);
+        CHECK(module.states[0].default_value.type == lucid::TypeKind::Float);
+        CHECK_EQ(module.states[0].default_value.floating, 3.0);
+        CHECK_EQ(module.states[1].default_value.floating, -16777216.0);
+        CHECK_EQ(module.constants.size() >= 1, true);
+    }
+
+    void test_non_exact_int_to_float_rejected()
+    {
+        lucid::Diagnostic diag =
+            test::compile_fail("state ratio: Float = 9007199254740993\n");
+        CHECK(diag.line == 1);
+    }
+
+    void test_untyped_locals_inferred()
+    {
+        const char *source = R"(export def calc() -> Int:
+    x = 10
+    y: Int = x + 5
+    y = y * 2
+    return y
+)";
+        lucid::Module module = test::compile_ok(source);
+        CHECK_EQ(module.exports.size(), std::size_t(1));
+    }
+
+    void test_parse_errors()
+    {
+        lucid::Diagnostic d1 = test::compile_fail("def f( -> Int:\n    return 1\n");
+        CHECK(d1.line == 1);
+        lucid::Diagnostic d2 = test::compile_fail("export def f() -> Int:\nreturn 1\n");
+        CHECK(d2.line >= 1);
+        lucid::Diagnostic d3 = test::compile_fail("x = 1\n");
+        CHECK(d3.line == 1);
+        lucid::Diagnostic d4 = test::compile_fail("def f() Int:\n    return 1\n");
+        CHECK(d4.line == 1);
+        // Statements after a return are unreachable but still parsed.
+        test::compile_ok("export def f() -> Int:\n    return 1\n    y = 2\n");
+    }
+
+    void test_semantic_errors()
+    {
+        test::compile_fail("def f() -> Int:\n    return missing\n");
+        test::compile_fail("def f(x: Int) -> Int:\n    x = True\n    return x\n");
+        test::compile_fail("def f() -> Int:\n    return True\n");
+        test::compile_fail("def f() -> Int:\n    return 1.5\n");
+        test::compile_ok("def f() -> Float:\n    return 1 / 2\n");
+        test::compile_fail("def f(a: Int, b: Int) -> Float:\n    return a + 1.0\n");
+        test::compile_fail("def f() -> Int:\n    if 1:\n        return 1\n    return 2\n");
+        test::compile_fail("def f() -> Int:\n    return 1 + True\n");
+        test::compile_fail("def f() -> Int:\n    break\n");
+        test::compile_fail("def f() -> Int:\n    continue\n");
+        test::compile_fail("state x: Int = 1\nstate x: Int = 2\ndef f() -> Int:\n    return 1\n");
+        test::compile_fail("def f() -> Int:\n    return 1\ndef f() -> Int:\n    return 2\n");
+        test::compile_fail("def f() -> Int:\n    return 1\nstate f: Int = 2\n");
+        test::compile_fail("def f() -> Int:\n    return 1\ndef f() -> Int:\n    return 2\n");
+        test::compile_fail("export def f() -> None:\n    return 1\n");
+        test::compile_fail("def f() -> Int:\n    return 1\n    return True\n");
+        test::compile_fail("def f() -> None:\n    x = 1\n    return x\n");
+    }
+
+    void test_flow_and_conditions()
+    {
+        test::compile_fail("def f() -> Int:\n    pass\n");
+        test::compile_fail("def f() -> Int:\n    if True:\n        return 1\n");
+        test::compile_fail("def f() -> Int:\n    while True:\n        return 1\n");
+        test::compile_ok("def f() -> Int:\n    while True:\n        break\n    return 0\n");
+        test::compile_ok("def f() -> None:\n    if False:\n        return\n    pass\n");
+        test::compile_ok("def f() -> None:\n    return None\n    x = 1\n");
+    }
+
+    void test_operator_semantics()
+    {
+        test::compile_ok("def f() -> Bool:\n    return \"a\" < \"b\"\n");
+        test::compile_ok("def f() -> Int:\n    return 7 % 3 + 7 // 3\n");
+        test::compile_ok("def f(x: Float) -> Bool:\n    return x < 1.0 or x >= 2.0\n");
+        test::compile_ok("def f(x: Float) -> Float:\n    return -x\n");
+        test::compile_ok("def f(x: Int) -> Int:\n    return -x\n");
+        test::compile_fail("def f() -> Bool:\n    return \"a\" < 1\n");
+        test::compile_ok("def f() -> String:\n    return \"tab\\tquote\\\"hex\\x41\"\n");
+    }
+
+    void test_write_and_reload()
+    {
+        lucid::Module module = test::compile_ok(kValidProgram);
+        std::vector<std::uint8_t> bytes = lucid::write_module(module);
+        CHECK(bytes.size() > 32);
+        CHECK(bytes[0] == 'L' && bytes[1] == 'U' && bytes[2] == 'X' && bytes[3] == 'M');
+        lucid::Module loaded = test::load_ok(bytes);
+        CHECK_EQ(loaded.name, module.name);
+        CHECK_EQ(loaded.states.size(), module.states.size());
+        CHECK_EQ(loaded.functions.size(), module.functions.size());
+        CHECK_EQ(loaded.code.size(), module.code.size());
+        CHECK_EQ(loaded.exports.size(), module.exports.size());
+        std::vector<std::uint8_t> rewritten = lucid::write_module(loaded);
+        CHECK(rewritten == bytes);
+    }
+} // namespace
+
+int main()
+{
+    test_valid_program();
+    test_extern_and_state_defaults();
+    test_int_literal_to_float();
+    test_non_exact_int_to_float_rejected();
+    test_untyped_locals_inferred();
+    test_parse_errors();
+    test_semantic_errors();
+    test_flow_and_conditions();
+    test_operator_semantics();
+    test_write_and_reload();
+    std::printf("compiler_tests passed\n");
+    return 0;
+}

@@ -1,265 +1,845 @@
-#include "pyc/lexer.hpp"
+#include "lexer.hpp"
+
+#include "module.hpp"
 
 #include <cctype>
-#include <algorithm>
-#include <stdexcept>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
 #include <unordered_map>
 
-namespace pyc
+namespace lucid
 {
-
-    Lexer::Lexer(std::string source) : source_(std::move(source)) {}
-
-    bool Lexer::has_current() const { return position_ < source_.size(); }
-    char Lexer::current() const { return has_current() ? source_[position_] : '\0'; }
-    char Lexer::bump() { return has_current() ? source_[position_++] : '\0'; }
-    bool Lexer::matches(char expected)
+    namespace
     {
-        if (current() == expected)
+        struct LexerState
         {
-            ++position_;
-            return true;
-        }
-        return false;
-    }
+            const std::string &source;
+            std::size_t pos = 0;
+            std::uint32_t line = 1;
+            std::uint32_t column = 1;
+            std::vector<Token> tokens;
+            std::vector<std::uint32_t> indents{0};
+            bool at_line_start = true;
+            bool line_has_tokens = false;
+            std::string message;
+            std::uint32_t error_line = 1;
+            std::uint32_t error_column = 1;
+            std::size_t error_start = 0;
+            std::size_t error_end = 0;
 
-    Token Lexer::make_token(TokenKind kind, std::size_t start, std::string value) const
-    {
-        return {kind, std::move(value), {start, position_}};
-    }
+            explicit LexerState(const std::string &text) : source(text) {}
 
-    [[noreturn]] void Lexer::fail(const std::string &message, std::size_t start) const
-    {
-        throw LexError{message, {start, std::max(position_, start + 1)}};
-    }
-
-    Token Lexer::read_identifier(std::size_t start)
-    {
-        while (has_current() && (std::isalnum(static_cast<unsigned char>(current())) || current() == '_'))
-            ++position_;
-        const auto value = source_.substr(start, position_ - start);
-        static const std::unordered_map<std::string, TokenKind> keywords{
-            {"False", TokenKind::False}, {"None", TokenKind::None}, {"True", TokenKind::True}, {"and", TokenKind::And}, {"as", TokenKind::As}, {"assert", TokenKind::Assert}, {"async", TokenKind::Async}, {"await", TokenKind::Await}, {"break", TokenKind::Break}, {"class", TokenKind::Class}, {"continue", TokenKind::Continue}, {"def", TokenKind::Def}, {"del", TokenKind::Del}, {"elif", TokenKind::Elif}, {"else", TokenKind::Else}, {"except", TokenKind::Except}, {"finally", TokenKind::Finally}, {"for", TokenKind::For}, {"from", TokenKind::From}, {"global", TokenKind::Global}, {"if", TokenKind::If}, {"import", TokenKind::Import}, {"in", TokenKind::In}, {"is", TokenKind::Is}, {"lambda", TokenKind::Lambda}, {"nonlocal", TokenKind::Nonlocal}, {"not", TokenKind::Not}, {"or", TokenKind::Or}, {"pass", TokenKind::Pass}, {"raise", TokenKind::Raise}, {"return", TokenKind::Return}, {"try", TokenKind::Try}, {"while", TokenKind::While}, {"with", TokenKind::With}, {"yield", TokenKind::Yield}};
-        if (const auto it = keywords.find(value); it != keywords.end())
-            return make_token(it->second, start);
-        return make_token(TokenKind::Identifier, start, value);
-    }
-
-    Token Lexer::read_number(std::size_t start)
-    {
-        while (std::isdigit(static_cast<unsigned char>(current())))
-            ++position_;
-        bool floating = false;
-        if (current() == '.' && position_ + 1 < source_.size() &&
-            std::isdigit(static_cast<unsigned char>(source_[position_ + 1])))
-        {
-            floating = true;
-            ++position_;
-            while (std::isdigit(static_cast<unsigned char>(current())))
-                ++position_;
-        }
-        if (current() == 'e' || current() == 'E')
-        {
-            floating = true;
-            ++position_;
-            matches('+');
-            matches('-');
-            const auto digits = position_;
-            while (std::isdigit(static_cast<unsigned char>(current())))
-                ++position_;
-            if (digits == position_)
-                return make_token(TokenKind::Identifier, start, source_.substr(start, position_ - start));
-        }
-        return make_token(floating ? TokenKind::Float : TokenKind::Integer, start,
-                          source_.substr(start, position_ - start));
-    }
-
-    Token Lexer::read_string(std::size_t start, char quote)
-    {
-        std::string value;
-        while (has_current())
-        {
-            const char c = bump();
-            if (c == quote)
-                return make_token(TokenKind::String, start, value);
-            if (c == '\n' || c == '\r')
-                fail("unterminated string literal", start);
-            if (c == '\\')
+            bool fail(const std::string &text, std::size_t start)
             {
-                if (!has_current())
-                    fail("unterminated string literal", start);
-                const char escaped = bump();
-                value += escaped == 'n' ? '\n' : escaped == 'r' ? '\r'
-                                             : escaped == 't'   ? '\t'
-                                             : escaped == '\\'  ? '\\'
-                                             : escaped == '\''  ? '\''
-                                             : escaped == '"'   ? '"'
-                                                                : escaped;
-            }
-            else
-                value += c;
-        }
-        fail("unterminated string literal", start);
-    }
-
-    std::optional<Token> Lexer::next()
-    {
-        for (;;)
-        {
-            if (!pending_.empty())
-            {
-                auto token = pending_.back();
-                pending_.pop_back();
-                return token;
-            }
-            if (at_line_start_)
-            {
-                const auto indent_start = position_;
-                std::size_t indent = 0;
-                while (current() == ' ' || current() == '\t')
+                if (message.empty())
                 {
-                    if (bump() == '\t')
-                        indent += 8 - indent % 8;
-                    else
-                        ++indent;
+                    message = text;
+                    error_line = line;
+                    error_column = column;
+                    error_start = start;
+                    error_end = pos > start ? pos : start + 1;
                 }
-                if (current() == '#')
+                return false;
+            }
+
+            char peek(std::size_t ahead = 0) const
+            {
+                if (pos + ahead >= source.size())
                 {
-                    while (has_current() && current() != '\n')
-                        ++position_;
-                    continue;
+                    return '\0';
                 }
-                if (current() != '\n' && has_current())
+                return source[pos + ahead];
+            }
+
+            void advance()
+            {
+                if (pos >= source.size())
                 {
-                    at_line_start_ = false;
-                    if (indent > indents_.back())
+                    return;
+                }
+                char c = source[pos++];
+                if (c == '\n')
+                {
+                    ++line;
+                    column = 1;
+                }
+                else
+                {
+                    ++column;
+                }
+            }
+
+            void push(TokenKind kind, std::string text, std::uint32_t start_line,
+                      std::uint32_t start_column, std::size_t start)
+            {
+                Token token;
+                token.kind = kind;
+                token.text = std::move(text);
+                token.line = start_line;
+                token.column = start_column;
+                token.start = start;
+                token.end = pos;
+                tokens.push_back(std::move(token));
+                line_has_tokens = true;
+            }
+
+            bool is_ident_start(char c) const
+            {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+            }
+
+            bool is_ident_continue(char c) const
+            {
+                return is_ident_start(c) || (c >= '0' && c <= '9');
+            }
+
+            static bool is_keyword(const std::string &text, TokenKind &kind)
+            {
+                static const std::unordered_map<std::string, TokenKind> keywords = {
+                    {"def", TokenKind::KwDef},
+                    {"export", TokenKind::KwExport},
+                    {"extern", TokenKind::KwExtern},
+                    {"state", TokenKind::KwState},
+                    {"if", TokenKind::KwIf},
+                    {"elif", TokenKind::KwElif},
+                    {"else", TokenKind::KwElse},
+                    {"while", TokenKind::KwWhile},
+                    {"break", TokenKind::KwBreak},
+                    {"continue", TokenKind::KwContinue},
+                    {"return", TokenKind::KwReturn},
+                    {"pass", TokenKind::KwPass},
+                    {"True", TokenKind::KwTrue},
+                    {"False", TokenKind::KwFalse},
+                    {"None", TokenKind::KwNone},
+                    {"and", TokenKind::KwAnd},
+                    {"or", TokenKind::KwOr},
+                    {"not", TokenKind::KwNot}};
+                auto it = keywords.find(text);
+                if (it == keywords.end())
+                {
+                    return false;
+                }
+                kind = it->second;
+                return true;
+            }
+
+            bool lex_string()
+            {
+                char quote = peek();
+                std::size_t start = pos;
+                std::uint32_t start_line = line;
+                std::uint32_t start_column = column;
+                advance();
+                std::string value;
+                while (true)
+                {
+                    char c = peek();
+                    if (c == '\0')
                     {
-                        indents_.push_back(indent);
-                        return Token{TokenKind::Indent, {}, {indent_start, position_}};
+                        return fail("unterminated string literal", start);
                     }
-                    if (indent < indents_.back())
+                    if (c == quote)
                     {
-                        while (indent < indents_.back())
+                        advance();
+                        break;
+                    }
+                    if (c == '\n' || c == '\r')
+                    {
+                        return fail("unterminated string literal", start);
+                    }
+                    if (c == '\\')
+                    {
+                        advance();
+                        char escape = peek();
+                        if (escape == '\0')
                         {
-                            indents_.pop_back();
-                            pending_.push_back({TokenKind::Dedent, {}, {position_, position_}});
+                            return fail("unterminated string escape", start);
                         }
-                        if (indent != indents_.back())
-                            fail("unindent does not match any outer indentation level", indent_start);
-                        auto token = pending_.back();
-                        pending_.pop_back();
-                        return token;
+                        advance();
+                        switch (escape)
+                        {
+                        case 'n':
+                            value.push_back('\n');
+                            break;
+                        case 'r':
+                            value.push_back('\r');
+                            break;
+                        case 't':
+                            value.push_back('\t');
+                            break;
+                        case '\\':
+                            value.push_back('\\');
+                            break;
+                        case '\'':
+                            value.push_back('\'');
+                            break;
+                        case '"':
+                            value.push_back('"');
+                            break;
+                        case '0':
+                            value.push_back('\0');
+                            break;
+                        case 'a':
+                            value.push_back('\a');
+                            break;
+                        case 'b':
+                            value.push_back('\b');
+                            break;
+                        case 'f':
+                            value.push_back('\f');
+                            break;
+                        case 'v':
+                            value.push_back('\v');
+                            break;
+                        case 'x':
+                        {
+                            int hi = hex_value(peek(0));
+                            int lo = hex_value(peek(1));
+                            if (hi < 0 || lo < 0)
+                            {
+                                return fail("invalid hexadecimal escape", start);
+                            }
+                            value.push_back(static_cast<char>((hi << 4) | lo));
+                            advance();
+                            advance();
+                            break;
+                        }
+                        case 'u':
+                        {
+                            std::uint32_t cp = 0;
+                            for (int i = 0; i < 4; ++i)
+                            {
+                                int digit = hex_value(peek(static_cast<std::size_t>(i)));
+                                if (digit < 0)
+                                {
+                                    return fail("invalid unicode escape", start);
+                                }
+                                cp = (cp << 4) | static_cast<std::uint32_t>(digit);
+                            }
+                            for (int i = 0; i < 4; ++i)
+                            {
+                                advance();
+                            }
+                            if (cp >= 0xD800 && cp <= 0xDFFF)
+                            {
+                                return fail("unicode escape is a surrogate", start);
+                            }
+                            append_utf8(value, cp);
+                            break;
+                        }
+                        default:
+                            return fail("invalid string escape", start);
+                        }
+                        continue;
+                    }
+                    if (static_cast<unsigned char>(c) < 0x20)
+                    {
+                        return fail("control character in string literal", start);
+                    }
+                    value.push_back(c);
+                    advance();
+                }
+                if (!is_valid_utf8(value))
+                {
+                    return fail("string literal is not valid UTF-8", start);
+                }
+                push(TokenKind::StringLiteral, std::move(value), start_line, start_column, start);
+                return true;
+            }
+
+            static int hex_value(char c)
+            {
+                if (c >= '0' && c <= '9')
+                {
+                    return c - '0';
+                }
+                if (c >= 'a' && c <= 'f')
+                {
+                    return c - 'a' + 10;
+                }
+                if (c >= 'A' && c <= 'F')
+                {
+                    return c - 'A' + 10;
+                }
+                return -1;
+            }
+
+            static void append_utf8(std::string &out, std::uint32_t cp)
+            {
+                if (cp <= 0x7F)
+                {
+                    out.push_back(static_cast<char>(cp));
+                }
+                else if (cp <= 0x7FF)
+                {
+                    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                }
+            }
+
+            bool lex_number()
+            {
+                std::size_t start = pos;
+                std::uint32_t start_line = line;
+                std::uint32_t start_column = column;
+                bool is_float = false;
+
+                if (peek() == '0' && (peek(1) == 'x' || peek(1) == 'X'))
+                {
+                    advance();
+                    advance();
+                    std::string digits;
+                    while (true)
+                    {
+                        char c = peek();
+                        if (c == '_')
+                        {
+                            advance();
+                            continue;
+                        }
+                        if (hex_value(c) >= 0)
+                        {
+                            digits.push_back(c);
+                            advance();
+                            continue;
+                        }
+                        break;
+                    }
+                    if (digits.empty())
+                    {
+                        return fail("expected hexadecimal digits", start);
+                    }
+                    unsigned long long value = 0;
+                    for (char c : digits)
+                    {
+                        unsigned long long digit = static_cast<unsigned long long>(hex_value(c));
+                        if (value > (std::numeric_limits<unsigned long long>::max() - digit) / 16ull)
+                        {
+                            return fail("integer literal is too large", start);
+                        }
+                        value = value * 16ull + digit;
+                    }
+                    if (value > static_cast<unsigned long long>(std::numeric_limits<std::int64_t>::max()))
+                    {
+                        return fail("integer literal is too large", start);
+                    }
+                    push(TokenKind::IntLiteral, std::to_string(value), start_line, start_column, start);
+                    return true;
+                }
+
+                std::string text;
+                while (true)
+                {
+                    char c = peek();
+                    if (c == '_')
+                    {
+                        advance();
+                        continue;
+                    }
+                    if (c >= '0' && c <= '9')
+                    {
+                        text.push_back(c);
+                        advance();
+                        continue;
+                    }
+                    break;
+                }
+
+                if (peek() == '.')
+                {
+                    is_float = true;
+                    text.push_back('.');
+                    advance();
+                    while (true)
+                    {
+                        char c = peek();
+                        if (c == '_')
+                        {
+                            advance();
+                            continue;
+                        }
+                        if (c >= '0' && c <= '9')
+                        {
+                            text.push_back(c);
+                            advance();
+                            continue;
+                        }
+                        break;
                     }
                 }
-            }
-            if (!has_current())
-            {
-                if (indents_.size() > 1)
+
+                if (peek() == 'e' || peek() == 'E')
                 {
-                    indents_.pop_back();
-                    return Token{TokenKind::Dedent, {}, {position_, position_}};
+                    is_float = true;
+                    text.push_back('e');
+                    advance();
+                    if (peek() == '+' || peek() == '-')
+                    {
+                        text.push_back(peek());
+                        advance();
+                    }
+                    std::string exponent;
+                    while (true)
+                    {
+                        char c = peek();
+                        if (c == '_')
+                        {
+                            advance();
+                            continue;
+                        }
+                        if (c >= '0' && c <= '9')
+                        {
+                            exponent.push_back(c);
+                            advance();
+                            continue;
+                        }
+                        break;
+                    }
+                    if (exponent.empty())
+                    {
+                        return fail("expected exponent digits", start);
+                    }
+                    text += exponent;
                 }
-                return std::nullopt;
-            }
-            const auto start = position_;
-            const char c = bump();
-            if (c == ' ' || c == '\t' || c == '\r')
-                continue;
-            if (c == '\n')
-            {
-                if (paren_level_ > 0)
-                    continue;
-                at_line_start_ = true;
-                return make_token(TokenKind::Newline, start);
-            }
-            if (c == '#')
-            {
-                while (has_current() && current() != '\n')
-                    ++position_;
-                continue;
-            }
-            if (std::isalpha(static_cast<unsigned char>(c)) || c == '_')
-                return read_identifier(start);
-            if (std::isdigit(static_cast<unsigned char>(c)))
-                return read_number(start);
-            if (c == '\'' || c == '"')
-                return read_string(start, c);
-            const auto simple = [&](TokenKind one, TokenKind equal)
-            { return make_token(matches('=') ? equal : one, start); };
-            switch (c)
-            {
-            case '+':
-                return simple(TokenKind::Plus, TokenKind::PlusEqual);
-            case '-':
-                if (matches('='))
-                    return make_token(TokenKind::MinusEqual, start);
-                if (matches('>'))
-                    return make_token(TokenKind::Arrow, start);
-                return make_token(TokenKind::Minus, start);
-            case '*':
-                if (matches('*'))
-                    return make_token(matches('=') ? TokenKind::DoubleStarEqual : TokenKind::DoubleStar, start);
-                return simple(TokenKind::Star, TokenKind::StarEqual);
-            case '/':
-                if (matches('/'))
-                    return make_token(matches('=') ? TokenKind::DoubleSlashEqual : TokenKind::DoubleSlash, start);
-                return simple(TokenKind::Slash, TokenKind::SlashEqual);
-            case '%':
-                return simple(TokenKind::Percent, TokenKind::PercentEqual);
-            case '=':
-                return simple(TokenKind::Equal, TokenKind::EqualEqual);
-            case '!':
-                if (matches('='))
-                    return make_token(TokenKind::NotEqual, start);
-                fail("unexpected '!'", start);
-            case '<':
-                return simple(TokenKind::Less, TokenKind::LessEqual);
-            case '>':
-                return simple(TokenKind::Greater, TokenKind::GreaterEqual);
-            case '(':
-                ++paren_level_;
-                return make_token(TokenKind::LeftParen, start);
-            case ')':
-                if (paren_level_ > 0)
-                    --paren_level_;
-                return make_token(TokenKind::RightParen, start);
-            case '[':
-                ++paren_level_;
-                return make_token(TokenKind::LeftBracket, start);
-            case ']':
-                if (paren_level_ > 0)
-                    --paren_level_;
-                return make_token(TokenKind::RightBracket, start);
-            case '{':
-                ++paren_level_;
-                return make_token(TokenKind::LeftBrace, start);
-            case '}':
-                if (paren_level_ > 0)
-                    --paren_level_;
-                return make_token(TokenKind::RightBrace, start);
-            case ',':
-                return make_token(TokenKind::Comma, start);
-            case ':':
-                return make_token(TokenKind::Colon, start);
-            case '.':
-                return make_token(TokenKind::Dot, start);
-            case ';':
-                return make_token(TokenKind::Semicolon, start);
-            default:
-                fail(std::string("unexpected character '") + c + "'", start);
-            }
-        }
-    }
 
-    std::vector<Token> Lexer::lex(const std::string &source)
+                if (is_float)
+                {
+                    errno = 0;
+                    char *end = nullptr;
+                    double value = std::strtod(text.c_str(), &end);
+                    if (end == text.c_str() || *end != '\0' || errno == ERANGE || !std::isfinite(value))
+                    {
+                        return fail("invalid floating-point literal", start);
+                    }
+                    push(TokenKind::FloatLiteral, text, start_line, start_column, start);
+                    return true;
+                }
+
+                if (text.empty())
+                {
+                    return fail("expected digits", start);
+                }
+                unsigned long long value = 0;
+                for (char c : text)
+                {
+                    unsigned long long digit = static_cast<unsigned long long>(c - '0');
+                    if (value > (std::numeric_limits<unsigned long long>::max() - digit) / 10ull)
+                    {
+                        return fail("integer literal is too large", start);
+                    }
+                    value = value * 10ull + digit;
+                }
+                if (value > static_cast<unsigned long long>(std::numeric_limits<std::int64_t>::max()))
+                {
+                    return fail("integer literal is too large", start);
+                }
+                push(TokenKind::IntLiteral, std::to_string(value), start_line, start_column, start);
+                return true;
+            }
+
+            bool lex_identifier()
+            {
+                std::size_t start = pos;
+                std::uint32_t start_line = line;
+                std::uint32_t start_column = column;
+                std::string text;
+                while (is_ident_continue(peek()))
+                {
+                    text.push_back(peek());
+                    advance();
+                }
+                TokenKind kind = TokenKind::Identifier;
+                if (is_keyword(text, kind))
+                {
+                    push(kind, text, start_line, start_column, start);
+                }
+                else
+                {
+                    push(TokenKind::Identifier, text, start_line, start_column, start);
+                }
+                return true;
+            }
+
+            bool run()
+            {
+                while (true)
+                {
+                    if (at_line_start)
+                    {
+                        at_line_start = false;
+                        std::uint32_t indent = 0;
+                        std::size_t indent_start = pos;
+                        while (true)
+                        {
+                            char c = peek();
+                            if (c == ' ')
+                            {
+                                ++indent;
+                                advance();
+                                continue;
+                            }
+                            if (c == '\t')
+                            {
+                                return fail("tabs are not allowed in indentation", indent_start);
+                            }
+                            break;
+                        }
+                        char c = peek();
+                        if (c == '\0')
+                        {
+                            break;
+                        }
+                        if (c == '\n' || c == '\r' || c == '#')
+                        {
+                            // Blank or comment-only line: consume it without
+                            // changing the indentation stack.
+                            while (peek() != '\0' && peek() != '\n')
+                            {
+                                advance();
+                            }
+                            if (peek() == '\n')
+                            {
+                                advance();
+                            }
+                            at_line_start = true;
+                            continue;
+                        }
+
+                        if (indent > indents.back())
+                        {
+                            indents.push_back(indent);
+                            push(TokenKind::Indent, "", line, 1, pos);
+                        }
+                        else if (indent < indents.back())
+                        {
+                            while (indent < indents.back())
+                            {
+                                indents.pop_back();
+                                push(TokenKind::Dedent, "", line, 1, pos);
+                            }
+                            if (indent != indents.back())
+                            {
+                                return fail("inconsistent indentation", indent_start);
+                            }
+                        }
+                        line_has_tokens = false;
+                        continue;
+                    }
+
+                    char c = peek();
+                    if (c == '\0')
+                    {
+                        break;
+                    }
+                    if (c == '\n')
+                    {
+                        if (line_has_tokens)
+                        {
+                            push(TokenKind::Newline, "", line, column, pos);
+                        }
+                        advance();
+                        at_line_start = true;
+                        continue;
+                    }
+                    if (c == '\r')
+                    {
+                        if (peek(1) == '\n')
+                        {
+                            if (line_has_tokens)
+                            {
+                                push(TokenKind::Newline, "", line, column, pos);
+                            }
+                            advance();
+                            advance();
+                            at_line_start = true;
+                            continue;
+                        }
+                        return fail("carriage return without newline", pos);
+                    }
+                    if (c == ' ' || c == '\t')
+                    {
+                        advance();
+                        continue;
+                    }
+                    if (c == '#')
+                    {
+                        while (peek() != '\0' && peek() != '\n')
+                        {
+                            advance();
+                        }
+                        continue;
+                    }
+                    if (c == '"' || c == '\'')
+                    {
+                        if (!lex_string())
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (is_ident_start(c))
+                    {
+                        if (!lex_identifier())
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (c >= '0' && c <= '9')
+                    {
+                        if (!lex_number())
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+
+                    std::size_t start = pos;
+                    std::uint32_t start_line = line;
+                    std::uint32_t start_column = column;
+                    switch (c)
+                    {
+                    case '(':
+                        advance();
+                        push(TokenKind::LParen, "(", start_line, start_column, start);
+                        break;
+                    case ')':
+                        advance();
+                        push(TokenKind::RParen, ")", start_line, start_column, start);
+                        break;
+                    case ':':
+                        advance();
+                        push(TokenKind::Colon, ":", start_line, start_column, start);
+                        break;
+                    case ',':
+                        advance();
+                        push(TokenKind::Comma, ",", start_line, start_column, start);
+                        break;
+                    case '+':
+                        advance();
+                        push(TokenKind::Plus, "+", start_line, start_column, start);
+                        break;
+                    case '-':
+                        advance();
+                        if (peek() == '>')
+                        {
+                            advance();
+                            push(TokenKind::Arrow, "->", start_line, start_column, start);
+                        }
+                        else
+                        {
+                            push(TokenKind::Minus, "-", start_line, start_column, start);
+                        }
+                        break;
+                    case '*':
+                        advance();
+                        push(TokenKind::Star, "*", start_line, start_column, start);
+                        break;
+                    case '/':
+                        advance();
+                        if (peek() == '/')
+                        {
+                            advance();
+                            push(TokenKind::SlashSlash, "//", start_line, start_column, start);
+                        }
+                        else
+                        {
+                            push(TokenKind::Slash, "/", start_line, start_column, start);
+                        }
+                        break;
+                    case '%':
+                        advance();
+                        push(TokenKind::Percent, "%", start_line, start_column, start);
+                        break;
+                    case '=':
+                        advance();
+                        if (peek() == '=')
+                        {
+                            advance();
+                            push(TokenKind::EqualEqual, "==", start_line, start_column, start);
+                        }
+                        else
+                        {
+                            push(TokenKind::Assign, "=", start_line, start_column, start);
+                        }
+                        break;
+                    case '!':
+                        advance();
+                        if (peek() == '=')
+                        {
+                            advance();
+                            push(TokenKind::BangEqual, "!=", start_line, start_column, start);
+                        }
+                        else
+                        {
+                            return fail("expected '=' after '!'", start);
+                        }
+                        break;
+                    case '<':
+                        advance();
+                        if (peek() == '=')
+                        {
+                            advance();
+                            push(TokenKind::LessEqual, "<=", start_line, start_column, start);
+                        }
+                        else
+                        {
+                            push(TokenKind::Less, "<", start_line, start_column, start);
+                        }
+                        break;
+                    case '>':
+                        advance();
+                        if (peek() == '=')
+                        {
+                            advance();
+                            push(TokenKind::GreaterEqual, ">=", start_line, start_column, start);
+                        }
+                        else
+                        {
+                            push(TokenKind::Greater, ">", start_line, start_column, start);
+                        }
+                        break;
+                    default:
+                        return fail("unexpected character in source", start);
+                    }
+                }
+
+                if (line_has_tokens)
+                {
+                    push(TokenKind::Newline, "", line, column, pos);
+                }
+                while (indents.size() > 1)
+                {
+                    indents.pop_back();
+                    push(TokenKind::Dedent, "", line, column, pos);
+                }
+                push(TokenKind::EndOfFile, "", line, column, pos);
+                return true;
+            }
+        };
+    } // namespace
+
+    LexResult lex(const std::string &source)
     {
-        Lexer lexer(source);
-        std::vector<Token> tokens;
-        while (auto token = lexer.next())
+        LexResult result;
+        LexerState state(source);
+        if (!state.run())
         {
-            tokens.push_back(std::move(*token));
+            result.ok = false;
+            result.message = state.message;
+            result.line = state.error_line;
+            result.column = state.error_column;
+            result.start = state.error_start;
+            result.end = state.error_end;
+            return result;
         }
-        return tokens;
+        result.ok = true;
+        result.tokens = std::move(state.tokens);
+        return result;
     }
 
-}
+    const char *token_kind_name(TokenKind kind)
+    {
+        switch (kind)
+        {
+        case TokenKind::EndOfFile:
+            return "end of file";
+        case TokenKind::Newline:
+            return "newline";
+        case TokenKind::Indent:
+            return "indent";
+        case TokenKind::Dedent:
+            return "dedent";
+        case TokenKind::Identifier:
+            return "identifier";
+        case TokenKind::IntLiteral:
+            return "integer literal";
+        case TokenKind::FloatLiteral:
+            return "float literal";
+        case TokenKind::StringLiteral:
+            return "string literal";
+        case TokenKind::KwDef:
+            return "'def'";
+        case TokenKind::KwExport:
+            return "'export'";
+        case TokenKind::KwExtern:
+            return "'extern'";
+        case TokenKind::KwState:
+            return "'state'";
+        case TokenKind::KwIf:
+            return "'if'";
+        case TokenKind::KwElif:
+            return "'elif'";
+        case TokenKind::KwElse:
+            return "'else'";
+        case TokenKind::KwWhile:
+            return "'while'";
+        case TokenKind::KwBreak:
+            return "'break'";
+        case TokenKind::KwContinue:
+            return "'continue'";
+        case TokenKind::KwReturn:
+            return "'return'";
+        case TokenKind::KwPass:
+            return "'pass'";
+        case TokenKind::KwTrue:
+            return "'True'";
+        case TokenKind::KwFalse:
+            return "'False'";
+        case TokenKind::KwNone:
+            return "'None'";
+        case TokenKind::KwAnd:
+            return "'and'";
+        case TokenKind::KwOr:
+            return "'or'";
+        case TokenKind::KwNot:
+            return "'not'";
+        case TokenKind::LParen:
+            return "'('";
+        case TokenKind::RParen:
+            return "')'";
+        case TokenKind::Colon:
+            return "':'";
+        case TokenKind::Comma:
+            return "','";
+        case TokenKind::Arrow:
+            return "'->'";
+        case TokenKind::Assign:
+            return "'='";
+        case TokenKind::Plus:
+            return "'+'";
+        case TokenKind::Minus:
+            return "'-'";
+        case TokenKind::Star:
+            return "'*'";
+        case TokenKind::Slash:
+            return "'/'";
+        case TokenKind::SlashSlash:
+            return "'//'";
+        case TokenKind::Percent:
+            return "'%'";
+        case TokenKind::EqualEqual:
+            return "'=='";
+        case TokenKind::BangEqual:
+            return "'!='";
+        case TokenKind::Less:
+            return "'<'";
+        case TokenKind::LessEqual:
+            return "'<='";
+        case TokenKind::Greater:
+            return "'>'";
+        case TokenKind::GreaterEqual:
+            return "'>='";
+        }
+        return "<invalid token>";
+    }
+
+} // namespace lucid

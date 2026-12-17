@@ -1,0 +1,105 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace lucid
+{
+
+    enum class ExprKind
+    {
+        IntLiteral,
+        FloatLiteral,
+        BoolLiteral,
+        NoneLiteral,
+        StringLiteral,
+        Name,
+        Unary,
+        Binary,
+        Call,
+        Group
+    };
+
+    struct Expr;
+    using ExprPtr = std::unique_ptr<Expr>;
+
+    struct Expr
+    {
+        ExprKind kind = ExprKind::NoneLiteral;
+        std::uint32_t line = 1;
+        std::uint32_t column = 1;
+        std::uint32_t start = 0;
+        std::uint32_t end = 0;
+
+        std::string text; // identifier, operator, or literal text
+        std::int64_t int_value = 0;
+        double float_value = 0.0;
+        bool bool_value = false;
+        std::vector<ExprPtr> children;
+    };
+
+    struct Param
+    {
+        std::string name;
+        std::string type_name;
+        std::uint32_t line = 1;
+        std::uint32_t column = 1;
+    };
+
+    enum class StmtKind
+    {
+        State,
+        ExternDef,
+        FunctionDef,
+        If,
+        While,
+        Break,
+        Continue,
+        Return,
+        Pass,
+        Assign,
+        ExprStmt
+    };
+
+    struct Stmt;
+    using StmtPtr = std::unique_ptr<Stmt>;
+
+    struct Stmt
+    {
+        StmtKind kind = StmtKind::Pass;
+        std::uint32_t line = 1;
+        std::uint32_t column = 1;
+        std::uint32_t start = 0;
+        std::uint32_t end = 0;
+
+        std::string name;
+        std::string type_name; // annotation or return type (empty if absent)
+        bool has_type = false;
+        bool exported = false;
+        bool is_extern = false;
+
+        ExprPtr expr;
+        std::vector<Param> params;
+        std::vector<StmtPtr> body;
+        std::vector<StmtPtr> else_body;
+    };
+
+    struct AstModule
+    {
+        std::vector<StmtPtr> items;
+    };
+
+    struct ParseResult
+    {
+        bool ok = false;
+        AstModule module;
+        std::string message;
+        std::uint32_t line = 1;
+        std::uint32_t column = 1;
+        std::uint32_t start = 0;
+        std::uint32_t end = 0;
+    };
+
+} // namespace lucid
