@@ -205,8 +205,10 @@ observable semantics are proven identical by the conformance suite.
 
 1. **Source manager** assigns file IDs and maps byte offsets to line, column,
    and UTF-8/UTF-16 positions when needed.
-2. **Lexer** produces tokens with spans, including indentation tokens. No
-   exceptions are used for user errors.
+2. **Lexer** produces tokens with spans. Canonical LucidScript blocks are
+   delimited by `end`; indentation is cosmetic. Legacy colon/indentation blocks
+   are still tokenized for the transition period. No exceptions are used for
+   user errors.
 3. **Parser** builds a lossless-enough syntax tree with a span on every node.
    It performs error recovery at statement and declaration boundaries so one
    run can report several errors. Syntax is parsed without knowing types.
@@ -419,62 +421,87 @@ types are classes, structs, enums, and extern handle types. `T?` is optional.
 
 ### 6.2 Declarations and control flow
 
-Source is a sequence of declarations: imports, externs, attributes, constants,
-state fields, structs, enums, classes, and functions. `export` makes a
-declaration visible to importers and, for root-module functions, to the host.
-There is no executable module body; the only module-level runtime state is
-declared with `state`.
+LucidScript uses a C-like declaration syntax with Lua-style `end`-terminated
+blocks. Indentation is cosmetic: a block ends at `end`, not at a change in
+indentation. Source is a sequence of declarations: imports, externs,
+attributes, constants, state fields, structs, enums, classes, and functions.
+`export` makes a declaration visible to importers and, for root-module
+functions, to the host. There is no executable module body. A module-level
+typed declaration is per-instance mutable state; `const` declares an immutable
+constant.
 
 ```
 extern handle Resource
 
-extern def host_write(id: Resource, message: String) -> Bool
+extern Bool hostWrite(Resource id, String message)
 
-state attempts: Int = 0
+Int attempts = 0
+const Int MAX_ATTEMPTS = 3
 
-export def record(id: Resource, message: String) -> Bool:
-    state.attempts += 1
-    if state.attempts > 3:
-        return false
-    return host_write(id, message)
+export Bool Record(Resource id, String message)
+    attempts = attempts + 1
+    if attempts > MAX_ATTEMPTS then
+        return False
+    end
+    return hostWrite(id, message)
+end
 ```
 
-`state` fields are per-instance and accessed as `state.attempts`; every field
-is host-visible. Imports are static and bundled at compile time. A module's
-exported functions can be called by the host; non-exported functions cannot.
+Top-level state fields are per-instance and accessed by name inside functions;
+every field is host-visible in metadata. Imports are static and bundled at
+compile time. A module's exported functions can be called by the host;
+non-exported functions cannot.
 
-Control flow is `if` / `elif` / `else`, `while`, `for name in expression`,
-`break`, `continue`, `return`, and `pass`. `for` iterates arrays, strings (code
-points), maps (keys), and ranges. Loop variables are fresh bindings on every
-iteration, so closures created in a loop do not all capture the last value.
-`assert` is available for development checks and is an ordinary trap when it
-fails. There is no `try`, `except`, `raise`, `with`, `async`, `await`, or
-`global` statement in the language.
+Function declarations are `Type name(Type param, ...)` followed by statements
+and `end`; `Void` is the source spelling of the `None` return type. Explicit
+local declarations use the same `Type name = expression` form as module state;
+locals without a type are inferred from the initializer.
+
+Control flow is `if condition then` / `elif condition then` / `else` / `end`,
+`while condition do` / `end`, `for name in expression do` / `end` (including
+the destructuring form `for i, n in expression do`), `break`, `continue`,
+`return`, and `pass`. `for` iterates arrays, strings (code points), maps
+(keys), and ranges. Loop variables are fresh bindings on every iteration, so
+closures created in a loop do not all capture the last value. `assert` is
+available for development checks and is an ordinary trap when it fails. There
+is no `try`, `except`, `raise`, `with`, `async`, `await`, or `global` statement
+in the language.
+
+Naming conventions are encouraged by compiler warnings rather than hard
+errors: `PascalCase` for types/classes and exported functions, `camelCase` for
+private and local functions, and `SCREAMING_SNAKE_CASE` for constants. The
+legacy `def`/colon/indentation syntax is accepted during the transition but is
+not the canonical style.
 
 ### 6.3 Classes, inheritance, and methods
 
 ```
-class Counter:
-    value: Int = 0
-    step: Int = 1
+class Counter
+    Int value = 0
+    Int step = 1
 
-    def init(self, start: Int = 0):
+    Void init(Int start = 0)
         self.value = start
+    end
 
-    def bump(self) -> Int:
-        self.value += self.step
+    Int bump()
+        self.value = self.value + self.step
         return self.value
+    end
+end
 
+class NamedCounter(Counter)
+    String name = ""
 
-class NamedCounter(Counter):
-    name: String = ""
-
-    def init(self, name: String, start: Int = 0):
+    Void init(String name, Int start = 0)
         super().init(start)
         self.name = name
+    end
 
-    def bump(self) -> Int:
+    Int bump()
         return super().bump()
+    end
+end
 ```
 
 - Single inheritance only. Fields are declared in the class body with a type
@@ -502,15 +529,17 @@ a change to existing class semantics.
 ### 6.4 Structs, enums, and tuples
 
 ```
-struct Vec3:
-    x: Float
-    y: Float
-    z: Float
+struct Vec3
+    Float x
+    Float y
+    Float z
+end
 
-enum Mode:
+enum Mode
     Idle
     Running
     Paused
+end
 ```
 
 - Structs are immutable value types with named fields. They are constructed
@@ -1261,36 +1290,77 @@ Tests are grouped by the guarantees they protect.
 
 ## 13. Syntax additions and compatibility
 
-New syntax, all additive to the arithmetic subset already accepted:
+The canonical syntax is C-like declarations with Lua-style `end` blocks:
 
-- typed declarations: `def f(x: T) -> R:`, `class`, `struct`, `enum`,
-  `attribute`, `const`, `state`;
-- `export`, `extern def`, `extern handle`;
-- type expressions: `Int`, `Float`, `Bool`, `String`, `None`, `T?`, `Array<T>`,
-  `Map<K, V>`, `Result<T, E>`, `Handle<T>`, tuples, function types;
-- blocks and control flow: `if`/`elif`/`else`, `while`, `for`, `break`,
+- declarations: `Type name = expression` (module state or typed local),
+  `const Type NAME = expression`, `Type name(Type param, ...)` functions
+  (body terminated by `end`), `class`, `struct`, `enum`, `attribute`;
+- `export`, `extern Type name(...)`, `extern handle`;
+- type expressions: `Int`, `Float`, `Bool`, `String`, `Void`/`None`, `T?`,
+  `Array<T>` or `T[]`, `Map<K, V>`, `Result<T, E>`, `Handle<T>`, tuples,
+  function types;
+- blocks and control flow: `if ... then` / `elif ... then` / `else` / `end`,
+  `while ... do` / `end`, `for x[, y] in ... do` / `end`, `break`,
   `continue`, `return`, `pass`, `assert`;
 - expressions: calls, field access, indexing, array/map/tuple literals,
-  lambdas, `is None`, `!`, `??`, `?`, `and`/`or`/`not`, compound assignment;
+  lambdas, `is None` / `is not None`, `!`, `??`, `?`, `#` length,
+  `and`/`or`/`not`, compound assignment;
+- standard methods and utilities are class/type methods where practical, for
+  example `array.len()`, `string.len()`, and `map.len()`, alongside `#value`;
 - `@attribute` lines and inline parameter attributes;
 - `wait` and `import` / `from ... import ...`.
 
-Changes that can invalidate old text:
+Canonical examples:
 
-- Module top level is declarations only. Statements must move into functions;
-  per-instance mutable values are declared with `state` and referenced through
-  `state.name`. The old arithmetic snippets remain valid inside a function.
-- Truthiness and implicit numeric conversions are not available. Conditions
-  must be `Bool`; mixed `Int`/`Float` arithmetic requires an explicit
-  conversion or float literals. No previously accepted program used these
-  features because the old parser had no control flow or numeric type system.
+```
+Int counter = 0
+String label = "ready"
+Float ratio = 1.5
+Bool flag = True
+Int[] numbers = [1, 2, 3, 4, 5, 6, 7, 8]
 
-The lexer currently reserves many Python keywords that LucidScript does not implement.
-Keeping them reserved is harmless and lets the parser give specific
-"not supported in LucidScript" diagnostics with the supported alternative (`Result`
-instead of exceptions, `wait` instead of async/await, and so on). There is no
-automatic migration tool in v1 because there are no existing declaration-level
-programs to migrate.
+Int bump()
+    counter = counter + 1
+    return counter
+end
+
+export Int Add(Int a, Int b)
+    return a + b
+end
+
+export String Greet(String name)
+    return "hello " + name
+end
+
+Void loop()
+    while True do
+        print("loop")
+    end
+    for x in numbers do
+        print(x * x)
+    end
+    for i in range(#numbers) do
+        print(i)
+    end
+    for i, n in enumerate(numbers) do
+        print(i, n)
+    end
+end
+```
+
+Indentation does not matter; blocks are closed by `end`. The legacy
+`def`/colon/indentation and `state name: Type = value` forms remain accepted
+during the transition so existing sources and tests keep working, but new code
+should use the canonical syntax. Naming conventions produce compiler warnings
+(not errors): `PascalCase` for types/classes and exported functions, `camelCase`
+for private and local functions, and `SCREAMING_SNAKE_CASE` for constants.
+
+Truthiness and implicit numeric conversions are not available. Conditions must
+be `Bool`; mixed `Int`/`Float` arithmetic requires an explicit conversion or
+float literals. Comments may be written with `#` when followed by whitespace or
+at the start of a line, or with `--`; `#value` with no space is the length
+operator. There is no automatic migration tool in v1 because there are no
+external declaration-level programs to migrate.
 
 ## 14. Effort and risk
 

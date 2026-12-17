@@ -105,6 +105,7 @@ function(lucid_add_cpp_test name)
 endfunction()
 
 lucid_add_cpp_test(compiler_tests)
+lucid_add_cpp_test(syntax_tests)
 lucid_add_cpp_test(runtime_tests)
 lucid_add_cpp_test(module_tests)
 lucid_add_cpp_test(snapshot_tests)

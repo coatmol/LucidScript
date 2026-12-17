@@ -17,8 +17,13 @@ namespace lucid
         StringLiteral,
         Name,
         Unary,
+        PostfixUnary,
         Binary,
         Call,
+        Member,
+        Index,
+        TupleLiteral,
+        ArrayLiteral,
         Group
     };
 
@@ -53,8 +58,11 @@ namespace lucid
         State,
         ExternDef,
         FunctionDef,
+        StructDef,
+        EnumDef,
         If,
         While,
+        For,
         Break,
         Continue,
         Return,
@@ -79,9 +87,11 @@ namespace lucid
         bool has_type = false;
         bool exported = false;
         bool is_extern = false;
+        bool is_const = false;
 
         ExprPtr expr;
-        std::vector<Param> params;
+        std::vector<Param> params; // function params or struct fields
+        std::vector<std::string> names; // for-loop vars, enum members, destructuring
         std::vector<StmtPtr> body;
         std::vector<StmtPtr> else_body;
     };

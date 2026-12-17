@@ -3,6 +3,7 @@
 #include "module.hpp"
 
 #include <string>
+#include <vector>
 
 namespace lucid
 {
@@ -10,6 +11,7 @@ namespace lucid
     struct CompileOptions
     {
         bool include_debug_lines = true;
+        bool naming_warnings = true;
     };
 
     struct CompileResult
@@ -17,6 +19,7 @@ namespace lucid
         bool ok = false;
         Module module;
         Diagnostic diagnostic;
+        std::vector<Diagnostic> warnings;
     };
 
     CompileResult compile_source(const std::string &source,

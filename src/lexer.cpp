@@ -106,6 +106,11 @@ namespace lucid
                     {"elif", TokenKind::KwElif},
                     {"else", TokenKind::KwElse},
                     {"while", TokenKind::KwWhile},
+                    {"for", TokenKind::KwFor},
+                    {"in", TokenKind::KwIn},
+                    {"do", TokenKind::KwDo},
+                    {"then", TokenKind::KwThen},
+                    {"end", TokenKind::KwEnd},
                     {"break", TokenKind::KwBreak},
                     {"continue", TokenKind::KwContinue},
                     {"return", TokenKind::KwReturn},
@@ -115,7 +120,12 @@ namespace lucid
                     {"None", TokenKind::KwNone},
                     {"and", TokenKind::KwAnd},
                     {"or", TokenKind::KwOr},
-                    {"not", TokenKind::KwNot}};
+                    {"not", TokenKind::KwNot},
+                    {"is", TokenKind::KwIs},
+                    {"struct", TokenKind::KwStruct},
+                    {"enum", TokenKind::KwEnum},
+                    {"const", TokenKind::KwConst},
+                    {"handle", TokenKind::KwHandle}};
                 auto it = keywords.find(text);
                 if (it == keywords.end())
                 {
@@ -353,7 +363,7 @@ namespace lucid
                     break;
                 }
 
-                if (peek() == '.')
+                if (peek() == '.' && peek(1) >= '0' && peek(1) <= '9')
                 {
                     is_float = true;
                     text.push_back('.');
@@ -476,7 +486,6 @@ namespace lucid
                     {
                         at_line_start = false;
                         std::uint32_t indent = 0;
-                        std::size_t indent_start = pos;
                         while (true)
                         {
                             char c = peek();
@@ -488,7 +497,14 @@ namespace lucid
                             }
                             if (c == '\t')
                             {
-                                return fail("tabs are not allowed in indentation", indent_start);
+                                // Canonical LucidScript blocks are delimited by
+                                // 'end', so indentation is cosmetic. Legacy
+                                // colon blocks still use indentation tokens;
+                                // treating a tab as four spaces keeps both
+                                // styles usable.
+                                indent += 4;
+                                advance();
+                                continue;
                             }
                             break;
                         }
@@ -525,9 +541,14 @@ namespace lucid
                                 indents.pop_back();
                                 push(TokenKind::Dedent, "", line, 1, pos);
                             }
-                            if (indent != indents.back())
+                            // A block written in the 'end' style may use any
+                            // indentation it likes. Re-establish a level rather
+                            // than rejecting the source; legacy parsers only
+                            // see sources whose indentation is consistent.
+                            if (indent > indents.back())
                             {
-                                return fail("inconsistent indentation", indent_start);
+                                indents.push_back(indent);
+                                push(TokenKind::Indent, "", line, 1, pos);
                             }
                         }
                         line_has_tokens = false;
@@ -570,6 +591,27 @@ namespace lucid
                         continue;
                     }
                     if (c == '#')
+                    {
+                        char next = peek(1);
+                        bool length_operator =
+                            is_ident_start(next) || (next >= '0' && next <= '9') ||
+                            next == '(' || next == '[' || next == '"' || next == '\'';
+                        if (length_operator)
+                        {
+                            std::size_t start = pos;
+                            std::uint32_t start_line = line;
+                            std::uint32_t start_column = column;
+                            advance();
+                            push(TokenKind::Hash, "#", start_line, start_column, start);
+                            continue;
+                        }
+                        while (peek() != '\0' && peek() != '\n')
+                        {
+                            advance();
+                        }
+                        continue;
+                    }
+                    if (c == '-' && peek(1) == '-')
                     {
                         while (peek() != '\0' && peek() != '\n')
                         {
@@ -614,6 +656,18 @@ namespace lucid
                     case ')':
                         advance();
                         push(TokenKind::RParen, ")", start_line, start_column, start);
+                        break;
+                    case '[':
+                        advance();
+                        push(TokenKind::LBracket, "[", start_line, start_column, start);
+                        break;
+                    case ']':
+                        advance();
+                        push(TokenKind::RBracket, "]", start_line, start_column, start);
+                        break;
+                    case '.':
+                        advance();
+                        push(TokenKind::Dot, ".", start_line, start_column, start);
                         break;
                     case ':':
                         advance();
@@ -680,7 +734,20 @@ namespace lucid
                         }
                         else
                         {
-                            return fail("expected '=' after '!'", start);
+                            push(TokenKind::Bang, "!", start_line, start_column, start);
+                        }
+                        break;
+                    case '?':
+                        advance();
+                        if (peek() == '?')
+                        {
+                            advance();
+                            push(TokenKind::QuestionQuestion, "??", start_line, start_column,
+                                 start);
+                        }
+                        else
+                        {
+                            push(TokenKind::Question, "?", start_line, start_column, start);
                         }
                         break;
                     case '<':
@@ -782,6 +849,16 @@ namespace lucid
             return "'else'";
         case TokenKind::KwWhile:
             return "'while'";
+        case TokenKind::KwFor:
+            return "'for'";
+        case TokenKind::KwIn:
+            return "'in'";
+        case TokenKind::KwDo:
+            return "'do'";
+        case TokenKind::KwThen:
+            return "'then'";
+        case TokenKind::KwEnd:
+            return "'end'";
         case TokenKind::KwBreak:
             return "'break'";
         case TokenKind::KwContinue:
@@ -802,14 +879,30 @@ namespace lucid
             return "'or'";
         case TokenKind::KwNot:
             return "'not'";
+        case TokenKind::KwIs:
+            return "'is'";
+        case TokenKind::KwStruct:
+            return "'struct'";
+        case TokenKind::KwEnum:
+            return "'enum'";
+        case TokenKind::KwConst:
+            return "'const'";
+        case TokenKind::KwHandle:
+            return "'handle'";
         case TokenKind::LParen:
             return "'('";
         case TokenKind::RParen:
             return "')'";
+        case TokenKind::LBracket:
+            return "'['";
+        case TokenKind::RBracket:
+            return "']'";
         case TokenKind::Colon:
             return "':'";
         case TokenKind::Comma:
             return "','";
+        case TokenKind::Dot:
+            return "'.'";
         case TokenKind::Arrow:
             return "'->'";
         case TokenKind::Assign:
@@ -830,6 +923,14 @@ namespace lucid
             return "'=='";
         case TokenKind::BangEqual:
             return "'!='";
+        case TokenKind::Bang:
+            return "'!'";
+        case TokenKind::Question:
+            return "'?'";
+        case TokenKind::QuestionQuestion:
+            return "'??'";
+        case TokenKind::Hash:
+            return "'#'";
         case TokenKind::Less:
             return "'<'";
         case TokenKind::LessEqual:

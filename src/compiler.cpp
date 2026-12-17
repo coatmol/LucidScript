@@ -38,12 +38,15 @@ namespace lucid
         {
             std::uint32_t index = 0;
             TypeKind type = TypeKind::None;
+            bool is_const = false;
         };
 
         struct Compiler
         {
             Module &module;
             Diagnostic &diag;
+            std::vector<Diagnostic> &warnings;
+            bool naming_warnings = true;
             bool failed = false;
 
             std::unordered_map<std::string, FunctionInfo> functions;
@@ -63,8 +66,9 @@ namespace lucid
             TypeKind current_return = TypeKind::None;
             std::uint32_t current_offset = 0;
 
-            Compiler(Module &out_module, Diagnostic &out_diag)
-                : module(out_module), diag(out_diag)
+            Compiler(Module &out_module, Diagnostic &out_diag,
+                     std::vector<Diagnostic> &out_warnings)
+                : module(out_module), diag(out_diag), warnings(out_warnings)
             {
             }
 
@@ -84,6 +88,88 @@ namespace lucid
                 return false;
             }
 
+            void warn(std::uint32_t line, std::uint32_t column, const std::string &message,
+                      std::uint32_t start = 0, std::uint32_t end = 0)
+            {
+                if (!naming_warnings)
+                {
+                    return;
+                }
+                Diagnostic warning;
+                warning.valid = true;
+                warning.message = message;
+                warning.line = line;
+                warning.column = column;
+                warning.start = start;
+                warning.end = end;
+                warnings.push_back(std::move(warning));
+            }
+
+            static bool is_pascal_case(const std::string &name)
+            {
+                if (name.empty() || name[0] < 'A' || name[0] > 'Z')
+                {
+                    return false;
+                }
+                for (char c : name)
+                {
+                    if (c == '_' || !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                      (c >= '0' && c <= '9')))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            static bool is_camel_case(const std::string &name)
+            {
+                if (name.empty() || name[0] < 'a' || name[0] > 'z')
+                {
+                    return false;
+                }
+                for (char c : name)
+                {
+                    if (c == '_' || !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                      (c >= '0' && c <= '9')))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            static bool is_screaming_snake_case(const std::string &name)
+            {
+                if (name.empty())
+                {
+                    return false;
+                }
+                bool has_letter = false;
+                for (char c : name)
+                {
+                    if (c >= 'A' && c <= 'Z')
+                    {
+                        has_letter = true;
+                        continue;
+                    }
+                    if ((c >= '0' && c <= '9') || c == '_')
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+                return has_letter;
+            }
+
+            void warn_identifier(const Stmt &stmt, const std::string &name,
+                                 const std::string &expected)
+            {
+                warn(stmt.line, stmt.column,
+                     "naming convention: " + expected + " expected for '" + name + "'",
+                     stmt.start, stmt.end);
+            }
+
             bool error_expr(const Expr &expr, const std::string &message)
             {
                 return error(expr.line, expr.column, message, expr.start, expr.end);
@@ -99,6 +185,23 @@ namespace lucid
             {
                 if (!lucid::parse_type_name(name, out))
                 {
+                    if (name.rfind("Array<", 0) == 0 || name.rfind("Map<", 0) == 0)
+                    {
+                        return error(line, column, "collection types arrive in milestone 2b");
+                    }
+                    if (!name.empty() && name.back() == '?')
+                    {
+                        return error(line, column,
+                                     "optional types arrive in milestone 2a");
+                    }
+                    if (name.rfind("Result<", 0) == 0)
+                    {
+                        return error(line, column, "Result types arrive in milestone 2a");
+                    }
+                    if (!name.empty() && name.front() == '(')
+                    {
+                        return error(line, column, "tuple types arrive in milestone 2a");
+                    }
                     return error(line, column, "unknown type '" + name + "'");
                 }
                 return true;
@@ -327,6 +430,28 @@ namespace lucid
                     return TypeKind::None;
                 case ExprKind::StringLiteral:
                     return TypeKind::String;
+                case ExprKind::TupleLiteral:
+                    error_expr(expr, "tuple values arrive in milestone 2a");
+                    return TypeKind::None;
+                case ExprKind::ArrayLiteral:
+                    error_expr(expr, "array literals arrive in milestone 2b");
+                    return TypeKind::None;
+                case ExprKind::Member:
+                    error_expr(expr, "member access is not available for this type yet");
+                    return TypeKind::None;
+                case ExprKind::Index:
+                    error_expr(expr, "indexing arrives in milestone 2b");
+                    return TypeKind::None;
+                case ExprKind::PostfixUnary:
+                    if (expr.text == "!")
+                    {
+                        error_expr(expr, "postfix '!' requires an optional or Result value (milestone 2a)");
+                    }
+                    else
+                    {
+                        error_expr(expr, "postfix '?' requires a Result value (milestone 2a)");
+                    }
+                    return TypeKind::None;
                 case ExprKind::Group:
                     if (expr.children.size() != 1)
                     {
@@ -370,6 +495,11 @@ namespace lucid
                         }
                         return TypeKind::Bool;
                     }
+                    if (expr.text == "#")
+                    {
+                        error_expr(expr, "the '#' length operator arrives in milestone 2b");
+                        return TypeKind::None;
+                    }
                     error_expr(expr, "unknown unary operator");
                     return TypeKind::None;
                 }
@@ -383,6 +513,16 @@ namespace lucid
                     Expr &left = *expr.children[0];
                     Expr &right = *expr.children[1];
                     const std::string &op = expr.text;
+                    if (op == "??")
+                    {
+                        error_expr(expr, "the '??' operator requires an optional value (milestone 2a)");
+                        return TypeKind::None;
+                    }
+                    if (op == "is None" || op == "is not None")
+                    {
+                        error_expr(expr, "'is None' narrowing arrives in milestone 2a");
+                        return TypeKind::None;
+                    }
                     if (op == "and" || op == "or")
                     {
                         TypeKind lt = infer_expr(left);
@@ -631,6 +771,12 @@ namespace lucid
                     emit(Op::PushConst, 0, 0, index, expr.line, expr.column);
                     return;
                 }
+                case ExprKind::TupleLiteral:
+                case ExprKind::ArrayLiteral:
+                case ExprKind::Member:
+                case ExprKind::Index:
+                case ExprKind::PostfixUnary:
+                    return;
                 case ExprKind::Group:
                     compile_expr(*expr.children[0], true, actual);
                     return;
@@ -672,8 +818,12 @@ namespace lucid
                              expr.line, expr.column);
                         return;
                     }
-                    compile_expr(*expr.children[0], true, TypeKind::Bool);
-                    emit(Op::NotBool, 0, 0, 0, expr.line, expr.column);
+                    if (expr.text == "not")
+                    {
+                        compile_expr(*expr.children[0], true, TypeKind::Bool);
+                        emit(Op::NotBool, 0, 0, 0, expr.line, expr.column);
+                        return;
+                    }
                     return;
                 }
                 case ExprKind::Binary:
@@ -906,6 +1056,10 @@ namespace lucid
                 }
                 case StmtKind::Assign:
                 {
+                    if (stmt.names.size() > 1)
+                    {
+                        return error_stmt(stmt, "tuple destructuring arrives in milestone 2a");
+                    }
                     bool target_local = false;
                     std::uint32_t slot = 0;
                     TypeKind target_type = TypeKind::None;
@@ -981,6 +1135,14 @@ namespace lucid
                             locals[stmt.name] = LocalSlot{slot, target_type};
                         }
                     }
+                    if (!target_local)
+                    {
+                        auto cs = states.find(stmt.name);
+                        if (cs != states.end() && cs->second.is_const)
+                        {
+                            return error_stmt(stmt, "cannot assign to constant '" + stmt.name + "'");
+                        }
+                    }
                     compile_expr(*stmt.expr, true, target_type);
                     if (target_local)
                     {
@@ -1039,6 +1201,11 @@ namespace lucid
                     loops.pop_back();
                     return true;
                 }
+                case StmtKind::For:
+                    return error_stmt(stmt, "for loops arrive in milestone 2b");
+                case StmtKind::StructDef:
+                case StmtKind::EnumDef:
+                    return error_stmt(stmt, "declaration is not allowed inside a function");
                 default:
                     return error_stmt(stmt, "declaration is not allowed inside a function");
                 }
@@ -1082,6 +1249,17 @@ namespace lucid
                             return error_stmt(
                                 item, "name '" + item.name + "' is already used by a function");
                         }
+                        if (item.is_const)
+                        {
+                            if (!is_screaming_snake_case(item.name))
+                            {
+                                warn_identifier(item, item.name, "SCREAMING_SNAKE_CASE");
+                            }
+                        }
+                        else if (!is_camel_case(item.name))
+                        {
+                            warn_identifier(item, item.name, "camelCase");
+                        }
                         TypeKind type = TypeKind::None;
                         if (!parse_type_name(item.type_name, type, item.line, item.column))
                         {
@@ -1109,7 +1287,7 @@ namespace lucid
                         field.abi_compatible = is_abi_type(type);
                         std::uint32_t index = static_cast<std::uint32_t>(module.states.size());
                         module.states.push_back(std::move(field));
-                        states[item.name] = StateInfo{index, type};
+                        states[item.name] = StateInfo{index, type, item.is_const};
                         continue;
                     }
                     if (item.kind == StmtKind::ExternDef)
@@ -1117,6 +1295,10 @@ namespace lucid
                         if (imports.find(item.name) != imports.end())
                         {
                             return error_stmt(item, "duplicate extern function '" + item.name + "'");
+                        }
+                        if (!is_camel_case(item.name))
+                        {
+                            warn_identifier(item, item.name, "camelCase");
                         }
                         if (functions.find(item.name) != functions.end())
                         {
@@ -1157,6 +1339,17 @@ namespace lucid
                             return error_stmt(item, "name '" + item.name +
                                                         "' is already used by a state field");
                         }
+                        if (item.exported)
+                        {
+                            if (!is_pascal_case(item.name))
+                            {
+                                warn_identifier(item, item.name, "PascalCase");
+                            }
+                        }
+                        else if (!is_camel_case(item.name))
+                        {
+                            warn_identifier(item, item.name, "camelCase");
+                        }
                         FunctionSig sig;
                         if (!parse_signature(item, sig))
                         {
@@ -1177,6 +1370,29 @@ namespace lucid
                         }
                         function_ast.push_back(&item);
                         continue;
+                    }
+                    if (item.kind == StmtKind::StructDef)
+                    {
+                        if (!is_pascal_case(item.name))
+                        {
+                            warn_identifier(item, item.name, "PascalCase");
+                        }
+                        return error_stmt(item, "struct definitions arrive in milestone 2a");
+                    }
+                    if (item.kind == StmtKind::EnumDef)
+                    {
+                        if (!is_pascal_case(item.name))
+                        {
+                            warn_identifier(item, item.name, "PascalCase");
+                        }
+                        for (const std::string &member : item.names)
+                        {
+                            if (!is_pascal_case(member))
+                            {
+                                warn_identifier(item, member, "PascalCase");
+                            }
+                        }
+                        return error_stmt(item, "enum definitions arrive in milestone 2a");
                     }
                     error_stmt(item, "declaration is not allowed at top level");
                     return false;
@@ -1436,7 +1652,9 @@ namespace lucid
         module.flags = 0;
 
         Diagnostic diag;
-        Compiler compiler(module, diag);
+        std::vector<Diagnostic> warnings;
+        Compiler compiler(module, diag, warnings);
+        compiler.naming_warnings = options.naming_warnings;
         if (!options.include_debug_lines)
         {
             // Line tables are still emitted; the flag only controls whether
@@ -1451,11 +1669,13 @@ namespace lucid
                 result.diagnostic.valid = true;
                 result.diagnostic.message = "compilation failed";
             }
+            result.warnings = std::move(warnings);
             return result;
         }
 
         result.ok = true;
         result.module = std::move(module);
+        result.warnings = std::move(warnings);
         return result;
     }
 

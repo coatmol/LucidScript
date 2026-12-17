@@ -60,6 +60,12 @@ namespace
                      diag.column, diag.message.c_str());
     }
 
+    void report_warning(const std::string &source_name, const lucid::Diagnostic &diag)
+    {
+        std::fprintf(stderr, "%s:%u:%u: warning: %s\n", source_name.c_str(), diag.line,
+                     diag.column, diag.message.c_str());
+    }
+
     bool compile_to_module(const std::string &path, lucid::Module &module)
     {
         std::string source;
@@ -73,7 +79,15 @@ namespace
         if (!result.ok)
         {
             report_diagnostic(path, result.diagnostic);
+            for (const lucid::Diagnostic &warning : result.warnings)
+            {
+                report_warning(path, warning);
+            }
             return false;
+        }
+        for (const lucid::Diagnostic &warning : result.warnings)
+        {
+            report_warning(path, warning);
         }
         module = std::move(result.module);
         return true;

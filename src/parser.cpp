@@ -76,7 +76,8 @@ namespace lucid
                     advance();
                     return true;
                 }
-                return fail(std::string("expected ") + what + " but found " + token_kind_name(peek().kind));
+                return fail(std::string("expected ") + what + " but found " +
+                            token_kind_name(peek().kind));
             }
 
             bool expect_newline()
@@ -86,23 +87,133 @@ namespace lucid
                     advance();
                     return true;
                 }
-                return fail(std::string("expected end of line but found ") + token_kind_name(peek().kind));
+                return fail(std::string("expected end of line but found " +
+                                        std::string(token_kind_name(peek().kind))));
+            }
+
+            // Layout tokens are still produced so that legacy colon/indent
+            // blocks keep working. The canonical 'end'-terminated syntax treats
+            // indentation as cosmetic and skips these tokens.
+            void skip_layout()
+            {
+                while (check(TokenKind::Newline) || check(TokenKind::Indent) ||
+                       check(TokenKind::Dedent))
+                {
+                    advance();
+                }
+            }
+
+            bool at_block_end() const
+            {
+                return check(TokenKind::KwEnd) || check(TokenKind::KwElif) ||
+                       check(TokenKind::KwElse) || check(TokenKind::EndOfFile);
             }
 
             bool parse_type(std::string &out)
             {
+                if (!parse_type_atom(out))
+                {
+                    return false;
+                }
+                while (true)
+                {
+                    if (match(TokenKind::Question))
+                    {
+                        out += "?";
+                        continue;
+                    }
+                    if (check(TokenKind::LBracket) && check(TokenKind::RBracket, 1))
+                    {
+                        advance();
+                        advance();
+                        out = "Array<" + out + ">";
+                        continue;
+                    }
+                    break;
+                }
+                return true;
+            }
+
+            bool parse_type_atom(std::string &out)
+            {
+                if (check(TokenKind::LParen))
+                {
+                    advance();
+                    if (match(TokenKind::RParen))
+                    {
+                        out = "()";
+                        return true;
+                    }
+                    std::string first;
+                    if (!parse_type(first))
+                    {
+                        return false;
+                    }
+                    if (match(TokenKind::Comma))
+                    {
+                        out = "(" + first + ",";
+                        while (!check(TokenKind::RParen) && !check(TokenKind::EndOfFile))
+                        {
+                            std::string item;
+                            if (!parse_type(item))
+                            {
+                                return false;
+                            }
+                            out += " " + item + ",";
+                            if (!match(TokenKind::Comma))
+                            {
+                                break;
+                            }
+                        }
+                        if (!expect(TokenKind::RParen, "')'"))
+                        {
+                            return false;
+                        }
+                        out += ")";
+                        return true;
+                    }
+                    if (!expect(TokenKind::RParen, "')'"))
+                    {
+                        return false;
+                    }
+                    out = first;
+                    return true;
+                }
+
                 if (!check(TokenKind::Identifier) && !check(TokenKind::KwNone))
                 {
                     return fail("expected a type name");
                 }
-                const Token &token = advance();
-                if (token.text != "Int" && token.text != "Float" && token.text != "Bool" &&
-                    token.text != "String" && token.text != "None")
+                std::string name = advance().text;
+                if (name == "Void")
                 {
-                    // Accept it here; the compiler reports unknown types with a
-                    // source location.
+                    name = "None";
                 }
-                out = token.text;
+                out = name;
+                if (match(TokenKind::Less))
+                {
+                    out += "<";
+                    while (true)
+                    {
+                        std::string arg;
+                        if (!parse_type(arg))
+                        {
+                            return false;
+                        }
+                        out += arg;
+                        if (match(TokenKind::Comma))
+                        {
+                            out += ", ";
+                            continue;
+                        }
+                        break;
+                    }
+                    if (!expect(TokenKind::Greater, "'>'"))
+                    {
+                        return false;
+                    }
+                    out += ">";
+                }
                 return true;
             }
 
@@ -119,7 +230,33 @@ namespace lucid
 
             ExprPtr parse_expr()
             {
-                return parse_or();
+                return parse_coalesce();
+            }
+
+            ExprPtr parse_coalesce()
+            {
+                ExprPtr left = parse_or();
+                if (!left)
+                {
+                    return nullptr;
+                }
+                if (check(TokenKind::QuestionQuestion))
+                {
+                    const Token &op = advance();
+                    ExprPtr right = parse_coalesce();
+                    if (!right)
+                    {
+                        return nullptr;
+                    }
+                    auto expr = make_expr(ExprKind::Binary, op);
+                    expr->text = "??";
+                    expr->start = left->start;
+                    expr->end = right->end;
+                    expr->children.push_back(std::move(left));
+                    expr->children.push_back(std::move(right));
+                    return expr;
+                }
+                return left;
             }
 
             ExprPtr parse_or()
@@ -203,10 +340,24 @@ namespace lucid
                 }
                 while (true)
                 {
+                    if (check(TokenKind::KwIs))
+                    {
+                        const Token &is_token = advance();
+                        bool negated = match(TokenKind::KwNot);
+                        if (!expect(TokenKind::KwNone, "'None'"))
+                        {
+                            return nullptr;
+                        }
+                        auto expr = make_expr(ExprKind::Binary, is_token);
+                        expr->text = negated ? "is not None" : "is None";
+                        expr->start = left->start;
+                        expr->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        expr->children.push_back(std::move(left));
+                        left = std::move(expr);
+                        continue;
+                    }
+
                     std::string op;
-                    std::uint32_t op_start = 0;
-                    std::uint32_t op_line = 0;
-                    std::uint32_t op_column = 0;
                     switch (peek().kind)
                     {
                     case TokenKind::EqualEqual:
@@ -231,9 +382,6 @@ namespace lucid
                         return left;
                     }
                     const Token &op_token = advance();
-                    op_start = static_cast<std::uint32_t>(op_token.start);
-                    op_line = op_token.line;
-                    op_column = op_token.column;
                     ExprPtr right = parse_additive();
                     if (!right)
                     {
@@ -243,9 +391,6 @@ namespace lucid
                     expr->text = op;
                     expr->start = left->start;
                     expr->end = right->end;
-                    (void)op_start;
-                    (void)op_line;
-                    (void)op_column;
                     expr->children.push_back(std::move(left));
                     expr->children.push_back(std::move(right));
                     left = std::move(expr);
@@ -307,7 +452,8 @@ namespace lucid
 
             ExprPtr parse_unary()
             {
-                if (check(TokenKind::Minus))
+                if (check(TokenKind::Minus) || check(TokenKind::KwNot) ||
+                    check(TokenKind::Hash))
                 {
                     const Token &op = advance();
                     ExprPtr operand = parse_unary();
@@ -316,13 +462,157 @@ namespace lucid
                         return nullptr;
                     }
                     auto expr = make_expr(ExprKind::Unary, op);
-                    expr->text = "-";
+                    expr->text = op.kind == TokenKind::Minus
+                                     ? "-"
+                                     : (op.kind == TokenKind::KwNot ? "not" : "#");
                     expr->start = static_cast<std::uint32_t>(op.start);
                     expr->end = operand->end;
                     expr->children.push_back(std::move(operand));
                     return expr;
                 }
                 return parse_primary();
+            }
+
+            ExprPtr parse_call_arguments(ExprPtr call)
+            {
+                if (!check(TokenKind::RParen))
+                {
+                    while (true)
+                    {
+                        ExprPtr arg = parse_expr();
+                        if (!arg)
+                        {
+                            return nullptr;
+                        }
+                        call->children.push_back(std::move(arg));
+                        if (match(TokenKind::Comma))
+                        {
+                            if (check(TokenKind::RParen))
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                if (!expect(TokenKind::RParen, "')'"))
+                {
+                    return nullptr;
+                }
+                call->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                return call;
+            }
+
+            ExprPtr parse_postfix(ExprPtr base)
+            {
+                if (!base)
+                {
+                    return nullptr;
+                }
+                while (true)
+                {
+                    if (check(TokenKind::LParen))
+                    {
+                        const Token &open = advance();
+                        if (base->kind == ExprKind::Name)
+                        {
+                            auto call = make_expr(ExprKind::Call, open);
+                            call->line = base->line;
+                            call->column = base->column;
+                            call->start = base->start;
+                            call->text = base->text;
+                            ExprPtr result = parse_call_arguments(std::move(call));
+                            if (!result)
+                            {
+                                return nullptr;
+                            }
+                            base = std::move(result);
+                        }
+                        else
+                        {
+                            auto call = make_expr(ExprKind::Call, open);
+                            call->line = base->line;
+                            call->column = base->column;
+                            call->start = base->start;
+                            call->text.clear();
+                            call->children.push_back(std::move(base));
+                            ExprPtr result = parse_call_arguments(std::move(call));
+                            if (!result)
+                            {
+                                return nullptr;
+                            }
+                            base = std::move(result);
+                        }
+                        continue;
+                    }
+                    if (check(TokenKind::Dot))
+                    {
+                        advance();
+                        if (!check(TokenKind::Identifier))
+                        {
+                            fail("expected a member name after '.'");
+                            return nullptr;
+                        }
+                        const Token &name = advance();
+                        auto member = make_expr(ExprKind::Member, name);
+                        member->line = base->line;
+                        member->column = base->column;
+                        member->start = base->start;
+                        member->text = name.text;
+                        member->children.push_back(std::move(base));
+                        base = std::move(member);
+                        continue;
+                    }
+                    if (check(TokenKind::LBracket))
+                    {
+                        const Token &open = advance();
+                        ExprPtr index_expr = parse_expr();
+                        if (!index_expr)
+                        {
+                            return nullptr;
+                        }
+                        if (!expect(TokenKind::RBracket, "']'"))
+                        {
+                            return nullptr;
+                        }
+                        auto index_node = make_expr(ExprKind::Index, open);
+                        index_node->line = base->line;
+                        index_node->column = base->column;
+                        index_node->start = base->start;
+                        index_node->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        index_node->children.push_back(std::move(base));
+                        index_node->children.push_back(std::move(index_expr));
+                        base = std::move(index_node);
+                        continue;
+                    }
+                    if (check(TokenKind::Bang))
+                    {
+                        const Token &op = advance();
+                        auto postfix = make_expr(ExprKind::PostfixUnary, op);
+                        postfix->line = base->line;
+                        postfix->column = base->column;
+                        postfix->start = base->start;
+                        postfix->text = "!";
+                        postfix->children.push_back(std::move(base));
+                        base = std::move(postfix);
+                        continue;
+                    }
+                    if (check(TokenKind::Question))
+                    {
+                        const Token &op = advance();
+                        auto postfix = make_expr(ExprKind::PostfixUnary, op);
+                        postfix->line = base->line;
+                        postfix->column = base->column;
+                        postfix->start = base->start;
+                        postfix->text = "?";
+                        postfix->children.push_back(std::move(base));
+                        base = std::move(postfix);
+                        continue;
+                    }
+                    break;
+                }
+                return base;
             }
 
             ExprPtr parse_primary()
@@ -342,7 +632,7 @@ namespace lucid
                         return nullptr;
                     }
                     expr->text = token.text;
-                    return expr;
+                    return parse_postfix(std::move(expr));
                 }
                 if (token.kind == TokenKind::FloatLiteral)
                 {
@@ -351,53 +641,62 @@ namespace lucid
                     char *end = nullptr;
                     expr->float_value = std::strtod(token.text.c_str(), &end);
                     expr->text = token.text;
-                    return expr;
+                    return parse_postfix(std::move(expr));
                 }
                 if (token.kind == TokenKind::StringLiteral)
                 {
                     advance();
                     auto expr = make_expr(ExprKind::StringLiteral, token);
                     expr->text = token.text;
-                    return expr;
+                    return parse_postfix(std::move(expr));
                 }
                 if (token.kind == TokenKind::KwTrue || token.kind == TokenKind::KwFalse)
                 {
                     advance();
                     auto expr = make_expr(ExprKind::BoolLiteral, token);
                     expr->bool_value = token.kind == TokenKind::KwTrue;
-                    return expr;
+                    return parse_postfix(std::move(expr));
                 }
                 if (token.kind == TokenKind::KwNone)
                 {
                     advance();
-                    return make_expr(ExprKind::NoneLiteral, token);
+                    return parse_postfix(make_expr(ExprKind::NoneLiteral, token));
                 }
                 if (token.kind == TokenKind::Identifier)
                 {
                     advance();
-                    if (check(TokenKind::LParen))
+                    auto expr = make_expr(ExprKind::Name, token);
+                    expr->text = token.text;
+                    return parse_postfix(std::move(expr));
+                }
+                if (token.kind == TokenKind::LParen)
+                {
+                    advance();
+                    if (match(TokenKind::RParen))
                     {
-                        advance();
-                        auto expr = make_expr(ExprKind::Call, token);
-                        expr->text = token.text;
-                        if (!check(TokenKind::RParen))
+                        auto tuple = make_expr(ExprKind::TupleLiteral, token);
+                        tuple->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        return parse_postfix(std::move(tuple));
+                    }
+                    ExprPtr first = parse_expr();
+                    if (!first)
+                    {
+                        return nullptr;
+                    }
+                    if (match(TokenKind::Comma))
+                    {
+                        auto tuple = make_expr(ExprKind::TupleLiteral, token);
+                        tuple->children.push_back(std::move(first));
+                        while (!check(TokenKind::RParen) && !check(TokenKind::EndOfFile))
                         {
-                            while (true)
+                            ExprPtr item = parse_expr();
+                            if (!item)
                             {
-                                ExprPtr arg = parse_expr();
-                                if (!arg)
-                                {
-                                    return nullptr;
-                                }
-                                expr->children.push_back(std::move(arg));
-                                if (match(TokenKind::Comma))
-                                {
-                                    if (check(TokenKind::RParen))
-                                    {
-                                        break;
-                                    }
-                                    continue;
-                                }
+                                return nullptr;
+                            }
+                            tuple->children.push_back(std::move(item));
+                            if (!match(TokenKind::Comma))
+                            {
                                 break;
                             }
                         }
@@ -405,32 +704,53 @@ namespace lucid
                         {
                             return nullptr;
                         }
-                        expr->end = static_cast<std::uint32_t>(tokens[index - 1].end);
-                        return expr;
-                    }
-                    auto expr = make_expr(ExprKind::Name, token);
-                    expr->text = token.text;
-                    return expr;
-                }
-                if (token.kind == TokenKind::LParen)
-                {
-                    advance();
-                    ExprPtr inner = parse_expr();
-                    if (!inner)
-                    {
-                        return nullptr;
+                        tuple->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        return parse_postfix(std::move(tuple));
                     }
                     if (!expect(TokenKind::RParen, "')'"))
                     {
                         return nullptr;
                     }
-                    auto expr = make_expr(ExprKind::Group, token);
-                    expr->start = static_cast<std::uint32_t>(token.start);
-                    expr->end = static_cast<std::uint32_t>(tokens[index - 1].end);
-                    expr->children.push_back(std::move(inner));
-                    return expr;
+                    auto group = make_expr(ExprKind::Group, token);
+                    group->start = static_cast<std::uint32_t>(token.start);
+                    group->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                    group->children.push_back(std::move(first));
+                    return parse_postfix(std::move(group));
                 }
-                fail(std::string("expected an expression but found ") + token_kind_name(token.kind));
+                if (token.kind == TokenKind::LBracket)
+                {
+                    advance();
+                    auto array = make_expr(ExprKind::ArrayLiteral, token);
+                    if (!check(TokenKind::RBracket))
+                    {
+                        while (true)
+                        {
+                            ExprPtr item = parse_expr();
+                            if (!item)
+                            {
+                                return nullptr;
+                            }
+                            array->children.push_back(std::move(item));
+                            if (match(TokenKind::Comma))
+                            {
+                                if (check(TokenKind::RBracket))
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    if (!expect(TokenKind::RBracket, "']'"))
+                    {
+                        return nullptr;
+                    }
+                    array->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                    return parse_postfix(std::move(array));
+                }
+                fail(std::string("expected an expression but found " +
+                                 std::string(token_kind_name(token.kind))));
                 return nullptr;
             }
 
@@ -442,24 +762,43 @@ namespace lucid
                 }
                 if (!check(TokenKind::RParen))
                 {
+                    bool legacy = check(TokenKind::Identifier) && check(TokenKind::Colon, 1);
                     while (true)
                     {
-                        if (!check(TokenKind::Identifier))
-                        {
-                            return fail("expected a parameter name");
-                        }
-                        const Token &name = advance();
                         Param param;
-                        param.name = name.text;
-                        param.line = name.line;
-                        param.column = name.column;
-                        if (!expect(TokenKind::Colon, "':'"))
+                        if (legacy)
                         {
-                            return false;
+                            if (!check(TokenKind::Identifier))
+                            {
+                                return fail("expected a parameter name");
+                            }
+                            const Token &name = advance();
+                            param.name = name.text;
+                            param.line = name.line;
+                            param.column = name.column;
+                            if (!expect(TokenKind::Colon, "':'"))
+                            {
+                                return false;
+                            }
+                            if (!parse_type(param.type_name))
+                            {
+                                return false;
+                            }
                         }
-                        if (!parse_type(param.type_name))
+                        else
                         {
-                            return false;
+                            if (!parse_type(param.type_name))
+                            {
+                                return false;
+                            }
+                            if (!check(TokenKind::Identifier))
+                            {
+                                return fail("expected a parameter name");
+                            }
+                            const Token &name = advance();
+                            param.name = name.text;
+                            param.line = name.line;
+                            param.column = name.column;
                         }
                         params.push_back(std::move(param));
                         if (match(TokenKind::Comma))
@@ -480,7 +819,23 @@ namespace lucid
                 return true;
             }
 
-            bool parse_block(std::vector<StmtPtr> &body)
+            bool parse_body_until_end(std::vector<StmtPtr> &body)
+            {
+                skip_layout();
+                while (!at_block_end())
+                {
+                    StmtPtr stmt = parse_statement();
+                    if (!stmt)
+                    {
+                        return false;
+                    }
+                    body.push_back(std::move(stmt));
+                    skip_layout();
+                }
+                return true;
+            }
+
+            bool parse_legacy_block(std::vector<StmtPtr> &body)
             {
                 if (!expect(TokenKind::Colon, "':'"))
                 {
@@ -516,7 +871,7 @@ namespace lucid
                 return true;
             }
 
-            StmtPtr parse_if(const Token &if_token)
+            StmtPtr parse_if_legacy(const Token &if_token)
             {
                 auto stmt = std::make_unique<Stmt>();
                 stmt->kind = StmtKind::If;
@@ -528,7 +883,7 @@ namespace lucid
                 {
                     return nullptr;
                 }
-                if (!parse_block(stmt->body))
+                if (!parse_legacy_block(stmt->body))
                 {
                     return nullptr;
                 }
@@ -537,7 +892,7 @@ namespace lucid
                 if (check(TokenKind::KwElif))
                 {
                     const Token &elif_token = advance();
-                    StmtPtr nested = parse_if(elif_token);
+                    StmtPtr nested = parse_if_legacy(elif_token);
                     if (!nested)
                     {
                         return nullptr;
@@ -549,7 +904,7 @@ namespace lucid
                 if (check(TokenKind::KwElse))
                 {
                     advance();
-                    if (!parse_block(stmt->else_body))
+                    if (!parse_legacy_block(stmt->else_body))
                     {
                         return nullptr;
                     }
@@ -558,8 +913,366 @@ namespace lucid
                 return stmt;
             }
 
+            bool expect_then_or_newline()
+            {
+                if (match(TokenKind::KwThen))
+                {
+                    return true;
+                }
+                if (check(TokenKind::Newline))
+                {
+                    return true;
+                }
+                return fail("expected 'then' or end of line");
+            }
+
+            StmtPtr parse_if_new(const Token &if_token)
+            {
+                auto stmt = std::make_unique<Stmt>();
+                stmt->kind = StmtKind::If;
+                stmt->line = if_token.line;
+                stmt->column = if_token.column;
+                stmt->start = static_cast<std::uint32_t>(if_token.start);
+                stmt->expr = parse_expr();
+                if (!stmt->expr)
+                {
+                    return nullptr;
+                }
+                if (!expect_then_or_newline())
+                {
+                    return nullptr;
+                }
+                if (!parse_body_until_end(stmt->body))
+                {
+                    return nullptr;
+                }
+
+                Stmt *tail = stmt.get();
+                while (match(TokenKind::KwElif))
+                {
+                    const Token &elif_token = tokens[index - 1];
+                    auto nested = std::make_unique<Stmt>();
+                    nested->kind = StmtKind::If;
+                    nested->line = elif_token.line;
+                    nested->column = elif_token.column;
+                    nested->start = static_cast<std::uint32_t>(elif_token.start);
+                    nested->expr = parse_expr();
+                    if (!nested->expr)
+                    {
+                        return nullptr;
+                    }
+                    if (!expect_then_or_newline())
+                    {
+                        return nullptr;
+                    }
+                    if (!parse_body_until_end(nested->body))
+                    {
+                        return nullptr;
+                    }
+                    tail->else_body.push_back(std::move(nested));
+                    tail = tail->else_body.back().get();
+                }
+                if (match(TokenKind::KwElse))
+                {
+                    if (!expect_newline())
+                    {
+                        return nullptr;
+                    }
+                    if (!parse_body_until_end(tail->else_body))
+                    {
+                        return nullptr;
+                    }
+                }
+                if (!expect(TokenKind::KwEnd, "'end'"))
+                {
+                    return nullptr;
+                }
+                stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                if (check(TokenKind::Newline))
+                {
+                    advance();
+                }
+                return stmt;
+            }
+
+            StmtPtr parse_if(const Token &if_token)
+            {
+                // Legacy form: if cond: <indented block>
+                std::size_t save = index;
+                ExprPtr condition = parse_expr();
+                if (!condition)
+                {
+                    return nullptr;
+                }
+                bool legacy = check(TokenKind::Colon);
+                index = save;
+                if (legacy)
+                {
+                    return parse_if_legacy(if_token);
+                }
+                return parse_if_new(if_token);
+            }
+
+            StmtPtr parse_while(const Token &while_token)
+            {
+                auto stmt = std::make_unique<Stmt>();
+                stmt->kind = StmtKind::While;
+                stmt->line = while_token.line;
+                stmt->column = while_token.column;
+                stmt->start = static_cast<std::uint32_t>(while_token.start);
+                stmt->expr = parse_expr();
+                if (!stmt->expr)
+                {
+                    return nullptr;
+                }
+                if (check(TokenKind::Colon))
+                {
+                    if (!parse_legacy_block(stmt->body))
+                    {
+                        return nullptr;
+                    }
+                    stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                    return stmt;
+                }
+                if (!match(TokenKind::KwDo))
+                {
+                    if (!check(TokenKind::Newline))
+                    {
+                        fail("expected 'do' or end of line");
+                        return nullptr;
+                    }
+                }
+                if (!parse_body_until_end(stmt->body))
+                {
+                    return nullptr;
+                }
+                if (!expect(TokenKind::KwEnd, "'end'"))
+                {
+                    return nullptr;
+                }
+                stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                if (check(TokenKind::Newline))
+                {
+                    advance();
+                }
+                return stmt;
+            }
+
+            StmtPtr parse_for(const Token &for_token)
+            {
+                auto stmt = std::make_unique<Stmt>();
+                stmt->kind = StmtKind::For;
+                stmt->line = for_token.line;
+                stmt->column = for_token.column;
+                stmt->start = static_cast<std::uint32_t>(for_token.start);
+                while (true)
+                {
+                    if (!check(TokenKind::Identifier))
+                    {
+                        fail("expected a loop variable name");
+                        return nullptr;
+                    }
+                    stmt->names.push_back(advance().text);
+                    if (!match(TokenKind::Comma))
+                    {
+                        break;
+                    }
+                }
+                if (!expect(TokenKind::KwIn, "'in'"))
+                {
+                    return nullptr;
+                }
+                stmt->expr = parse_expr();
+                if (!stmt->expr)
+                {
+                    return nullptr;
+                }
+                if (!match(TokenKind::KwDo) && !check(TokenKind::Newline))
+                {
+                    fail("expected 'do' or end of line");
+                    return nullptr;
+                }
+                if (!parse_body_until_end(stmt->body))
+                {
+                    return nullptr;
+                }
+                if (!expect(TokenKind::KwEnd, "'end'"))
+                {
+                    return nullptr;
+                }
+                stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                if (check(TokenKind::Newline))
+                {
+                    advance();
+                }
+                return stmt;
+            }
+
+            StmtPtr parse_local_or_assignment()
+            {
+                std::size_t save = index;
+                std::string saved_message = message;
+                std::uint32_t saved_line = error_line;
+                std::uint32_t saved_column = error_column;
+                std::uint32_t saved_start = error_start;
+                std::uint32_t saved_end = error_end;
+
+                // Canonical typed local: Type name = expression
+                std::string type;
+                if (parse_type(type) && check(TokenKind::Identifier) &&
+                    check(TokenKind::Assign, 1))
+                {
+                    const Token &name = advance();
+                    advance(); // '='
+                    auto stmt = std::make_unique<Stmt>();
+                    stmt->kind = StmtKind::Assign;
+                    stmt->line = name.line;
+                    stmt->column = name.column;
+                    stmt->start = static_cast<std::uint32_t>(name.start);
+                    stmt->name = name.text;
+                    stmt->type_name = type;
+                    stmt->has_type = true;
+                    stmt->expr = parse_expr();
+                    if (!stmt->expr)
+                    {
+                        return nullptr;
+                    }
+                    if (!expect_newline())
+                    {
+                        return nullptr;
+                    }
+                    stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                    return stmt;
+                }
+
+                index = save;
+                message = saved_message;
+                error_line = saved_line;
+                error_column = saved_column;
+                error_start = saved_start;
+                error_end = saved_end;
+
+                // Destructuring: a, b = expression
+                if (check(TokenKind::Identifier))
+                {
+                    std::vector<std::string> names;
+                    while (check(TokenKind::Identifier))
+                    {
+                        names.push_back(advance().text);
+                        if (!match(TokenKind::Comma))
+                        {
+                            break;
+                        }
+                    }
+                    if (names.size() >= 2 && match(TokenKind::Assign))
+                    {
+                        auto stmt = std::make_unique<Stmt>();
+                        stmt->kind = StmtKind::Assign;
+                        stmt->line = peek().line;
+                        stmt->column = peek().column;
+                        stmt->start = static_cast<std::uint32_t>(peek().start);
+                        stmt->name = names.front();
+                        stmt->names = std::move(names);
+                        stmt->expr = parse_expr();
+                        if (!stmt->expr)
+                        {
+                            return nullptr;
+                        }
+                        if (!expect_newline())
+                        {
+                            return nullptr;
+                        }
+                        stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        return stmt;
+                    }
+                    index = save;
+                    message = saved_message;
+                    error_line = saved_line;
+                    error_column = saved_column;
+                    error_start = saved_start;
+                    error_end = saved_end;
+                }
+
+                // Legacy typed local: name: Type = expression
+                if (check(TokenKind::Identifier) && check(TokenKind::Colon, 1))
+                {
+                    const Token &name = advance();
+                    advance(); // ':'
+                    auto stmt = std::make_unique<Stmt>();
+                    stmt->kind = StmtKind::Assign;
+                    stmt->line = name.line;
+                    stmt->column = name.column;
+                    stmt->start = static_cast<std::uint32_t>(name.start);
+                    stmt->name = name.text;
+                    stmt->has_type = true;
+                    if (!parse_type(stmt->type_name))
+                    {
+                        return nullptr;
+                    }
+                    if (!expect(TokenKind::Assign, "'='"))
+                    {
+                        return nullptr;
+                    }
+                    stmt->expr = parse_expr();
+                    if (!stmt->expr)
+                    {
+                        return nullptr;
+                    }
+                    if (!expect_newline())
+                    {
+                        return nullptr;
+                    }
+                    stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                    return stmt;
+                }
+
+                // Assignment: name = expression
+                if (check(TokenKind::Identifier) && check(TokenKind::Assign, 1))
+                {
+                    const Token &name = advance();
+                    advance(); // '='
+                    auto stmt = std::make_unique<Stmt>();
+                    stmt->kind = StmtKind::Assign;
+                    stmt->line = name.line;
+                    stmt->column = name.column;
+                    stmt->start = static_cast<std::uint32_t>(name.start);
+                    stmt->name = name.text;
+                    stmt->expr = parse_expr();
+                    if (!stmt->expr)
+                    {
+                        return nullptr;
+                    }
+                    if (!expect_newline())
+                    {
+                        return nullptr;
+                    }
+                    stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                    return stmt;
+                }
+
+                // Expression statement.
+                ExprPtr expr = parse_expr();
+                if (!expr)
+                {
+                    return nullptr;
+                }
+                if (!expect_newline())
+                {
+                    return nullptr;
+                }
+                auto stmt = std::make_unique<Stmt>();
+                stmt->kind = StmtKind::ExprStmt;
+                stmt->line = expr->line;
+                stmt->column = expr->column;
+                stmt->start = expr->start;
+                stmt->end = expr->end;
+                stmt->expr = std::move(expr);
+                return stmt;
+            }
+
             StmtPtr parse_statement()
             {
+                skip_layout();
                 const Token &token = peek();
                 if (token.kind == TokenKind::KwIf)
                 {
@@ -569,22 +1282,12 @@ namespace lucid
                 if (token.kind == TokenKind::KwWhile)
                 {
                     advance();
-                    auto stmt = std::make_unique<Stmt>();
-                    stmt->kind = StmtKind::While;
-                    stmt->line = token.line;
-                    stmt->column = token.column;
-                    stmt->start = static_cast<std::uint32_t>(token.start);
-                    stmt->expr = parse_expr();
-                    if (!stmt->expr)
-                    {
-                        return nullptr;
-                    }
-                    if (!parse_block(stmt->body))
-                    {
-                        return nullptr;
-                    }
-                    stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
-                    return stmt;
+                    return parse_while(token);
+                }
+                if (token.kind == TokenKind::KwFor)
+                {
+                    advance();
+                    return parse_for(token);
                 }
                 if (token.kind == TokenKind::KwBreak || token.kind == TokenKind::KwContinue ||
                     token.kind == TokenKind::KwPass)
@@ -613,7 +1316,9 @@ namespace lucid
                     stmt->line = token.line;
                     stmt->column = token.column;
                     stmt->start = static_cast<std::uint32_t>(token.start);
-                    if (!check(TokenKind::Newline))
+                    if (!check(TokenKind::Newline) && !check(TokenKind::KwEnd) &&
+                        !check(TokenKind::EndOfFile) && !check(TokenKind::KwElif) &&
+                        !check(TokenKind::KwElse))
                     {
                         stmt->expr = parse_expr();
                         if (!stmt->expr)
@@ -628,41 +1333,18 @@ namespace lucid
                     stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
                     return stmt;
                 }
-                if (token.kind == TokenKind::Identifier)
+                if (token.kind == TokenKind::Identifier || token.kind == TokenKind::KwNone)
                 {
-                    if (check(TokenKind::Colon, 1) || check(TokenKind::Assign, 1))
-                    {
-                        const Token &name = advance();
-                        auto stmt = std::make_unique<Stmt>();
-                        stmt->kind = StmtKind::Assign;
-                        stmt->line = name.line;
-                        stmt->column = name.column;
-                        stmt->start = static_cast<std::uint32_t>(name.start);
-                        stmt->name = name.text;
-                        if (match(TokenKind::Colon))
-                        {
-                            stmt->has_type = true;
-                            if (!parse_type(stmt->type_name))
-                            {
-                                return nullptr;
-                            }
-                        }
-                        if (!expect(TokenKind::Assign, "'='"))
-                        {
-                            return nullptr;
-                        }
-                        stmt->expr = parse_expr();
-                        if (!stmt->expr)
-                        {
-                            return nullptr;
-                        }
-                        if (!expect_newline())
-                        {
-                            return nullptr;
-                        }
-                        stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
-                        return stmt;
-                    }
+                    return parse_local_or_assignment();
+                }
+                if (token.kind == TokenKind::LParen || token.kind == TokenKind::LBracket ||
+                    token.kind == TokenKind::IntLiteral ||
+                    token.kind == TokenKind::FloatLiteral ||
+                    token.kind == TokenKind::StringLiteral ||
+                    token.kind == TokenKind::KwTrue || token.kind == TokenKind::KwFalse ||
+                    token.kind == TokenKind::Minus || token.kind == TokenKind::KwNot ||
+                    token.kind == TokenKind::Hash)
+                {
                     ExprPtr expr = parse_expr();
                     if (!expr)
                     {
@@ -681,11 +1363,13 @@ namespace lucid
                     stmt->expr = std::move(expr);
                     return stmt;
                 }
-                fail(std::string("expected a statement but found ") + token_kind_name(token.kind));
+                fail(std::string("expected a statement but found " +
+                                 std::string(token_kind_name(token.kind))));
                 return nullptr;
             }
 
-            StmtPtr parse_function(bool exported, bool is_extern, const Token &start_token)
+            StmtPtr parse_legacy_function(bool exported, bool is_extern,
+                                          const Token &start_token)
             {
                 if (!expect(TokenKind::KwDef, "'def'"))
                 {
@@ -727,7 +1411,7 @@ namespace lucid
                     stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
                     return stmt;
                 }
-                if (!parse_block(stmt->body))
+                if (!parse_legacy_block(stmt->body))
                 {
                     return nullptr;
                 }
@@ -735,15 +1419,196 @@ namespace lucid
                 return stmt;
             }
 
-            bool parse_module(AstModule &module)
+            StmtPtr parse_new_declaration(bool exported, bool is_extern, bool is_const,
+                                          const Token &start_token)
             {
-                while (!check(TokenKind::EndOfFile))
+                std::string type;
+                if (!parse_type(type))
                 {
+                    return nullptr;
+                }
+                if (!check(TokenKind::Identifier))
+                {
+                    fail("expected a declaration name");
+                    return nullptr;
+                }
+                const Token &name = advance();
+                auto stmt = std::make_unique<Stmt>();
+                stmt->line = start_token.line;
+                stmt->column = start_token.column;
+                stmt->start = static_cast<std::uint32_t>(start_token.start);
+                stmt->name = name.text;
+                stmt->type_name = type;
+                stmt->has_type = true;
+                stmt->exported = exported;
+                stmt->is_extern = is_extern;
+                stmt->is_const = is_const;
+
+                if (check(TokenKind::LParen))
+                {
+                    stmt->kind = is_extern ? StmtKind::ExternDef : StmtKind::FunctionDef;
+                    if (!parse_params(stmt->params))
+                    {
+                        return nullptr;
+                    }
+                    if (is_extern)
+                    {
+                        if (!expect_newline())
+                        {
+                            return nullptr;
+                        }
+                        stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        return stmt;
+                    }
+                    if (!expect_newline())
+                    {
+                        return nullptr;
+                    }
+                    if (!parse_body_until_end(stmt->body))
+                    {
+                        return nullptr;
+                    }
+                    if (!expect(TokenKind::KwEnd, "'end'"))
+                    {
+                        return nullptr;
+                    }
+                    stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
                     if (check(TokenKind::Newline))
                     {
                         advance();
-                        continue;
                     }
+                    return stmt;
+                }
+
+                if (is_extern)
+                {
+                    fail("expected '(' after an extern declaration");
+                    return nullptr;
+                }
+                stmt->kind = StmtKind::State;
+                if (match(TokenKind::Assign))
+                {
+                    stmt->expr = parse_expr();
+                    if (!stmt->expr)
+                    {
+                        return nullptr;
+                    }
+                }
+                if (!expect_newline())
+                {
+                    return nullptr;
+                }
+                stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                return stmt;
+            }
+
+            StmtPtr parse_struct(const Token &start_token, bool exported)
+            {
+                if (!check(TokenKind::Identifier))
+                {
+                    fail("expected a struct name");
+                    return nullptr;
+                }
+                const Token &name = advance();
+                auto stmt = std::make_unique<Stmt>();
+                stmt->kind = StmtKind::StructDef;
+                stmt->line = start_token.line;
+                stmt->column = start_token.column;
+                stmt->start = static_cast<std::uint32_t>(start_token.start);
+                stmt->name = name.text;
+                stmt->exported = exported;
+                if (!expect_newline())
+                {
+                    return nullptr;
+                }
+                skip_layout();
+                while (!check(TokenKind::KwEnd) && !check(TokenKind::EndOfFile))
+                {
+                    Param field;
+                    if (!parse_type(field.type_name))
+                    {
+                        return nullptr;
+                    }
+                    if (!check(TokenKind::Identifier))
+                    {
+                        fail("expected a field name");
+                        return nullptr;
+                    }
+                    const Token &field_name = advance();
+                    field.name = field_name.text;
+                    field.line = field_name.line;
+                    field.column = field_name.column;
+                    stmt->params.push_back(std::move(field));
+                    if (!expect_newline())
+                    {
+                        return nullptr;
+                    }
+                    skip_layout();
+                }
+                if (!expect(TokenKind::KwEnd, "'end'"))
+                {
+                    return nullptr;
+                }
+                stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                if (check(TokenKind::Newline))
+                {
+                    advance();
+                }
+                return stmt;
+            }
+
+            StmtPtr parse_enum(const Token &start_token, bool exported)
+            {
+                if (!check(TokenKind::Identifier))
+                {
+                    fail("expected an enum name");
+                    return nullptr;
+                }
+                const Token &name = advance();
+                auto stmt = std::make_unique<Stmt>();
+                stmt->kind = StmtKind::EnumDef;
+                stmt->line = start_token.line;
+                stmt->column = start_token.column;
+                stmt->start = static_cast<std::uint32_t>(start_token.start);
+                stmt->name = name.text;
+                stmt->exported = exported;
+                if (!expect_newline())
+                {
+                    return nullptr;
+                }
+                skip_layout();
+                while (!check(TokenKind::KwEnd) && !check(TokenKind::EndOfFile))
+                {
+                    if (!check(TokenKind::Identifier))
+                    {
+                        fail("expected an enum member name");
+                        return nullptr;
+                    }
+                    stmt->names.push_back(advance().text);
+                    (void)match(TokenKind::Comma);
+                    if (!expect_newline())
+                    {
+                        return nullptr;
+                    }
+                    skip_layout();
+                }
+                if (!expect(TokenKind::KwEnd, "'end'"))
+                {
+                    return nullptr;
+                }
+                stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                if (check(TokenKind::Newline))
+                {
+                    advance();
+                }
+                return stmt;
+            }
+
+            bool parse_module(AstModule &module)
+            {
+                skip_layout();
+                while (!check(TokenKind::EndOfFile))
+                {
                     const Token &token = peek();
                     if (token.kind == TokenKind::KwState)
                     {
@@ -782,21 +1647,29 @@ namespace lucid
                         }
                         stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
                         module.items.push_back(std::move(stmt));
+                        skip_layout();
                         continue;
                     }
                     if (token.kind == TokenKind::KwExtern)
                     {
                         advance();
+                        if (check(TokenKind::KwHandle))
+                        {
+                            return fail("extern handle declarations arrive in milestone 2e");
+                        }
                         if (check(TokenKind::KwExport))
                         {
                             return fail("'extern' functions cannot be exported");
                         }
-                        StmtPtr stmt = parse_function(false, true, token);
+                        StmtPtr stmt = check(TokenKind::KwDef)
+                                           ? parse_legacy_function(false, true, token)
+                                           : parse_new_declaration(false, true, false, token);
                         if (!stmt)
                         {
                             return false;
                         }
                         module.items.push_back(std::move(stmt));
+                        skip_layout();
                         continue;
                     }
                     if (token.kind == TokenKind::KwExport)
@@ -806,26 +1679,101 @@ namespace lucid
                         {
                             return fail("'extern' functions cannot be exported");
                         }
-                        StmtPtr stmt = parse_function(true, false, token);
+                        if (check(TokenKind::KwDef))
+                        {
+                            StmtPtr stmt = parse_legacy_function(true, false, token);
+                            if (!stmt)
+                            {
+                                return false;
+                            }
+                            module.items.push_back(std::move(stmt));
+                            skip_layout();
+                            continue;
+                        }
+                        bool is_const = match(TokenKind::KwConst);
+                        StmtPtr stmt;
+                        if (check(TokenKind::KwStruct))
+                        {
+                            const Token &struct_token = advance();
+                            stmt = parse_struct(struct_token, true);
+                        }
+                        else if (check(TokenKind::KwEnum))
+                        {
+                            const Token &enum_token = advance();
+                            stmt = parse_enum(enum_token, true);
+                        }
+                        else
+                        {
+                            stmt = parse_new_declaration(true, false, is_const, token);
+                        }
                         if (!stmt)
                         {
                             return false;
                         }
                         module.items.push_back(std::move(stmt));
+                        skip_layout();
                         continue;
                     }
                     if (token.kind == TokenKind::KwDef)
                     {
-                        StmtPtr stmt = parse_function(false, false, token);
+                        StmtPtr stmt = parse_legacy_function(false, false, token);
                         if (!stmt)
                         {
                             return false;
                         }
                         module.items.push_back(std::move(stmt));
+                        skip_layout();
                         continue;
                     }
-                    fail(std::string("expected a top-level declaration but found ") +
-                         token_kind_name(token.kind));
+                    if (token.kind == TokenKind::KwStruct)
+                    {
+                        advance();
+                        StmtPtr stmt = parse_struct(token, false);
+                        if (!stmt)
+                        {
+                            return false;
+                        }
+                        module.items.push_back(std::move(stmt));
+                        skip_layout();
+                        continue;
+                    }
+                    if (token.kind == TokenKind::KwEnum)
+                    {
+                        advance();
+                        StmtPtr stmt = parse_enum(token, false);
+                        if (!stmt)
+                        {
+                            return false;
+                        }
+                        module.items.push_back(std::move(stmt));
+                        skip_layout();
+                        continue;
+                    }
+                    if (token.kind == TokenKind::KwConst)
+                    {
+                        advance();
+                        StmtPtr stmt = parse_new_declaration(false, false, true, token);
+                        if (!stmt)
+                        {
+                            return false;
+                        }
+                        module.items.push_back(std::move(stmt));
+                        skip_layout();
+                        continue;
+                    }
+                    if (token.kind == TokenKind::Identifier || token.kind == TokenKind::KwNone)
+                    {
+                        StmtPtr stmt = parse_new_declaration(false, false, false, token);
+                        if (!stmt)
+                        {
+                            return false;
+                        }
+                        module.items.push_back(std::move(stmt));
+                        skip_layout();
+                        continue;
+                    }
+                    fail(std::string("expected a top-level declaration but found " +
+                                     std::string(token_kind_name(token.kind))));
                     return false;
                 }
                 return true;

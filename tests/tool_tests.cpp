@@ -75,6 +75,17 @@ namespace
         }
         return text;
     }
+
+    std::string last_line(const std::string &text)
+    {
+        std::string trimmed = trim(text);
+        std::size_t pos = trimmed.find_last_of('\n');
+        if (pos == std::string::npos)
+        {
+            return trimmed;
+        }
+        return trim(trimmed.substr(pos + 1));
+    }
 } // namespace
 
 int main(int argc, char **argv)
@@ -137,21 +148,21 @@ int main(int argc, char **argv)
                                           " add 20 22",
                                       log);
         CHECK(r.exit_code == 0);
-        CHECK(trim(r.output) == "42");
+        CHECK(last_line(r.output) == "42");
     }
     {
         ProcessResult r = run_process(quote(lucid) + " run " + quote(compiled.string()) +
                                           " greet world",
                                       log);
         CHECK(r.exit_code == 0);
-        CHECK(trim(r.output) == "hello world");
+        CHECK(last_line(r.output) == "hello world");
     }
     {
         ProcessResult r = run_process(quote(lucid) + " run " + quote(compiled.string()) +
                                           " floor_mod -7 3",
                                       log);
         CHECK(r.exit_code == 0);
-        CHECK(trim(r.output) == "2");
+        CHECK(last_line(r.output) == "2");
     }
     {
         ProcessResult r = run_process(quote(lucid) + " run " + quote(compiled.string()) +
