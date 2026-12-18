@@ -77,7 +77,10 @@ namespace
         }
         lucid::CompileOptions options = extra;
         std::filesystem::path file(path);
-        options.base_directory = file.parent_path().string();
+        if (options.base_directory.empty())
+        {
+            options.base_directory = file.parent_path().string();
+        }
         lucid::CompileResult result =
             lucid::compile_source(source, module_name_from_path(path), path, options);
         if (!result.ok)
@@ -153,16 +156,105 @@ namespace
         }
     }
 
+    std::string json_quote(const std::string &text)
+    {
+        std::string out = "\"";
+        for (unsigned char c : text)
+        {
+            if (c == '\\' || c == '"')
+            {
+                out.push_back('\\');
+                out.push_back(static_cast<char>(c));
+            }
+            else if (c == '\n')
+            {
+                out += "\\n";
+            }
+            else if (c == '\r')
+            {
+                out += "\\r";
+            }
+            else
+            {
+                out.push_back(static_cast<char>(c));
+            }
+        }
+        out.push_back('"');
+        return out;
+    }
+
+    bool check_source(const std::string &path, const lucid::CompileOptions &options, bool json,
+                      std::string &json_items)
+    {
+        std::string source;
+        if (!read_file(path, source))
+        {
+            std::fprintf(stderr, "lucid: cannot read '%s'\n", path.c_str());
+            return false;
+        }
+        lucid::CompileOptions local = options;
+        if (local.base_directory.empty())
+        {
+            local.base_directory = std::filesystem::path(path).parent_path().string();
+        }
+        lucid::CompileResult result =
+            lucid::compile_source(source, module_name_from_path(path), path, local);
+        std::vector<lucid::Diagnostic> diagnostics = result.diagnostics;
+        if (diagnostics.empty() && result.diagnostic.valid)
+        {
+            diagnostics.push_back(result.diagnostic);
+        }
+        diagnostics.insert(diagnostics.end(), result.warnings.begin(), result.warnings.end());
+        if (json)
+        {
+            for (const lucid::Diagnostic &diag : diagnostics)
+            {
+                if (!diag.valid && diag.message.empty())
+                {
+                    continue;
+                }
+                if (!json_items.empty())
+                {
+                    json_items.push_back(',');
+                }
+                json_items += "{\"file\":" + json_quote(path) +
+                              ",\"diagnostic\":" + lucid::diagnostic_json(diag) + "}";
+            }
+        }
+        else if (!result.ok)
+        {
+            report_diagnostic(path, source, result.diagnostic);
+            for (std::size_t i = 1; i < result.diagnostics.size(); ++i)
+            {
+                report_diagnostic(path, source, result.diagnostics[i]);
+            }
+            for (const lucid::Diagnostic &warning : result.warnings)
+            {
+                report_warning(path, warning);
+            }
+        }
+        else
+        {
+            for (const lucid::Diagnostic &warning : result.warnings)
+            {
+                report_warning(path, warning);
+            }
+        }
+        return result.ok;
+    }
+
     int command_check(int argc, char **argv)
     {
         if (argc < 3)
         {
             std::fprintf(stderr,
-                         "usage: lucid check <file.luc> [--previous-manifest <file.json>]\n");
+                         "usage: lucid check <file.luc>... [--json] [--previous-manifest <file.json>]\n");
             return 2;
         }
         lucid::CompileOptions options;
-        for (int i = 3; i < argc; ++i)
+        std::vector<std::string> paths;
+        bool json = false;
+        for (int i = 2; i < argc; ++i)
         {
             std::string arg = argv[i];
             if (arg == "--previous-manifest" && i + 1 < argc)
@@ -175,18 +267,83 @@ namespace
                 }
                 options.previous_manifest = std::move(manifest);
             }
-            else
+            else if (arg == "--json")
+            {
+                json = true;
+            }
+            else if (!arg.empty() && arg[0] == '-')
             {
                 std::fprintf(stderr, "lucid: unknown or incomplete option '%s'\n", arg.c_str());
                 return 2;
             }
+            else
+            {
+                paths.push_back(arg);
+            }
         }
-        lucid::Module module;
-        if (!compile_to_module(argv[2], module, options))
+        if (paths.empty())
         {
-            return 1;
+            std::fprintf(stderr,
+                         "usage: lucid check <file.luc>... [--json] [--previous-manifest <file.json>]\n");
+            return 2;
         }
-        return 0;
+        std::string json_items;
+        int status = 0;
+        for (const std::string &path : paths)
+        {
+            if (!check_source(path, options, json, json_items))
+            {
+                status = 1;
+            }
+        }
+        if (json)
+        {
+            std::printf("[%s]\n", json_items.c_str());
+        }
+        return status;
+    }
+
+    bool manifest_text(const std::vector<std::uint8_t> &bytes, std::string &out)
+    {
+        lucid_runtime *runtime = nullptr;
+        lucid_error error;
+        std::memset(&error, 0, sizeof(error));
+        if (lucid_runtime_create(&runtime, &error) != LUCID_OK)
+        {
+            print_error(error);
+            return false;
+        }
+        lucid_module module{0};
+        if (lucid_module_load(runtime, bytes.data(), bytes.size(), &module, &error) != LUCID_OK)
+        {
+            print_error(error);
+            lucid_runtime_destroy(runtime);
+            return false;
+        }
+        lucid_bytes json{nullptr, 0};
+        if (lucid_module_manifest_json(runtime, module, 0, &json, &error) != LUCID_OK)
+        {
+            print_error(error);
+            lucid_module_release(runtime, module, nullptr);
+            lucid_runtime_destroy(runtime);
+            return false;
+        }
+        if (json.data != nullptr && json.length > 0)
+        {
+            out.assign(reinterpret_cast<const char *>(json.data), json.length);
+        }
+        else
+        {
+            out.clear();
+        }
+        if (out.empty() || out.back() != '\n')
+        {
+            out.push_back('\n');
+        }
+        lucid_bytes_release(runtime, &json);
+        lucid_module_release(runtime, module, nullptr);
+        lucid_runtime_destroy(runtime);
+        return true;
     }
 
     int command_build(int argc, char **argv)
@@ -194,11 +351,13 @@ namespace
         if (argc < 3)
         {
             std::fprintf(stderr,
-                         "usage: lucid build <file.luc> [-o <out.lux>] [--cache <dir>] [--strip-locals]\n");
+                         "usage: lucid build <file.luc> [-o <out.lux>] [--manifest <out.json>] "
+                         "[--source-root <dir>] [--cache <dir>] [--strip-locals]\n");
             return 2;
         }
         std::string input = argv[2];
         std::string output;
+        std::string manifest_path;
         lucid::CompileOptions options;
         for (int i = 3; i < argc; ++i)
         {
@@ -206,6 +365,14 @@ namespace
             if (arg == "-o" && i + 1 < argc)
             {
                 output = argv[++i];
+            }
+            else if (arg == "--manifest" && i + 1 < argc)
+            {
+                manifest_path = argv[++i];
+            }
+            else if (arg == "--source-root" && i + 1 < argc)
+            {
+                options.base_directory = argv[++i];
             }
             else if (arg == "--cache" && i + 1 < argc)
             {
@@ -248,51 +415,64 @@ namespace
             std::fprintf(stderr, "lucid: cannot write '%s'\n", output.c_str());
             return 1;
         }
+        if (!manifest_path.empty())
+        {
+            std::string json;
+            if (!manifest_text(bytes, json))
+            {
+                return 1;
+            }
+            if (!write_file(manifest_path, json.data(), json.size()))
+            {
+                std::fprintf(stderr, "lucid: cannot write '%s'\n", manifest_path.c_str());
+                return 1;
+            }
+        }
         return 0;
     }
 
     int command_emit_manifest(int argc, char **argv)
     {
-        if (argc != 3)
+        if (argc < 3)
         {
-            std::fprintf(stderr, "usage: lucid emit-manifest <file.luc|file.lux>\n");
+            std::fprintf(stderr, "usage: lucid emit-manifest <file.luc|file.lux> [-o <out.json>]\n");
             return 2;
         }
+        std::string input = argv[2];
+        std::string output;
+        for (int i = 3; i < argc; ++i)
+        {
+            std::string arg = argv[i];
+            if (arg == "-o" && i + 1 < argc)
+            {
+                output = argv[++i];
+            }
+            else
+            {
+                std::fprintf(stderr, "lucid: unknown or incomplete option '%s'\n", arg.c_str());
+                return 2;
+            }
+        }
         std::vector<std::uint8_t> bytes;
-        if (!produce_module_bytes(argv[2], bytes))
+        if (!produce_module_bytes(input, bytes))
         {
             return 1;
         }
-        lucid_runtime *runtime = nullptr;
-        lucid_error error;
-        if (lucid_runtime_create(&runtime, &error) != LUCID_OK)
+        std::string json;
+        if (!manifest_text(bytes, json))
         {
-            print_error(error);
             return 1;
         }
-        lucid_module module{0};
-        if (lucid_module_load(runtime, bytes.data(), bytes.size(), &module, &error) != LUCID_OK)
+        if (output.empty())
         {
-            print_error(error);
-            lucid_runtime_destroy(runtime);
+            std::fwrite(json.data(), 1, json.size(), stdout);
+            return 0;
+        }
+        if (!write_file(output, json.data(), json.size()))
+        {
+            std::fprintf(stderr, "lucid: cannot write '%s'\n", output.c_str());
             return 1;
         }
-        lucid_bytes json{nullptr, 0};
-        if (lucid_module_manifest_json(runtime, module, 0, &json, &error) != LUCID_OK)
-        {
-            print_error(error);
-            lucid_module_release(runtime, module, nullptr);
-            lucid_runtime_destroy(runtime);
-            return 1;
-        }
-        if (json.data && json.length > 0)
-        {
-            std::fwrite(json.data, 1, json.length, stdout);
-        }
-        std::fputc('\n', stdout);
-        lucid_bytes_release(runtime, &json);
-        lucid_module_release(runtime, module, nullptr);
-        lucid_runtime_destroy(runtime);
         return 0;
     }
 

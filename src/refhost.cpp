@@ -644,6 +644,89 @@ namespace
         return 0;
     }
 
+    int command_reload(const std::string &from_path, const std::string &to_path)
+    {
+        Session session;
+        if (!session.open(from_path))
+        {
+            return 1;
+        }
+        lucid_snapshot snapshot{0};
+        if (lucid_snapshot_take(session.runtime, session.instance, &snapshot, nullptr,
+                                &session.error) != LUCID_OK)
+        {
+            print_error(session.error);
+            return 1;
+        }
+        std::string bytes;
+        if (!read_file(to_path, bytes))
+        {
+            std::fprintf(stderr, "lucid_refhost: cannot read '%s'\n", to_path.c_str());
+            lucid_snapshot_release(session.runtime, snapshot, nullptr);
+            return 1;
+        }
+        lucid_module next{0};
+        if (lucid_module_load(session.runtime, bytes.data(), bytes.size(), &next,
+                              &session.error) != LUCID_OK)
+        {
+            print_error(session.error);
+            lucid_snapshot_release(session.runtime, snapshot, nullptr);
+            return 1;
+        }
+        lucid_host::GenericHost host;
+        if (lucid_host::setup_generic_host(session.runtime, next, stdout, host) != LUCID_OK)
+        {
+            std::fprintf(stderr, "lucid_refhost: failed to inspect module imports\n");
+            lucid_module_release(session.runtime, next, nullptr);
+            lucid_snapshot_release(session.runtime, snapshot, nullptr);
+            return 1;
+        }
+        lucid_instance destination{0};
+        if (lucid_instance_create(session.runtime, next, nullptr,
+                                  host.imports.empty() ? nullptr : host.imports.data(),
+                                  static_cast<uint32_t>(host.imports.size()), &destination,
+                                  &session.error) != LUCID_OK)
+        {
+            print_error(session.error);
+            lucid_module_release(session.runtime, next, nullptr);
+            lucid_snapshot_release(session.runtime, snapshot, nullptr);
+            return 1;
+        }
+        lucid_restore_report report{0};
+        if (lucid_instance_restore(session.runtime, destination, snapshot, 0, &report,
+                                   &session.error) != LUCID_OK)
+        {
+            print_error(session.error);
+            lucid_instance_destroy(session.runtime, destination, nullptr);
+            lucid_module_release(session.runtime, next, nullptr);
+            lucid_snapshot_release(session.runtime, snapshot, nullptr);
+            return 1;
+        }
+        uint32_t count = 0;
+        lucid_restore_report_count(session.runtime, report, &count, nullptr);
+        std::printf("reloaded fields: %u\n", count);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            lucid_restore_entry entry;
+            if (lucid_restore_report_info(session.runtime, report, i, &entry, nullptr) != LUCID_OK)
+            {
+                continue;
+            }
+            std::printf("  %s: %s", str_std(entry.field_name).c_str(),
+                        outcome_name(entry.outcome));
+            if (entry.reason.length > 0)
+            {
+                std::printf(" (%s)", str_std(entry.reason).c_str());
+            }
+            std::fputc('\n', stdout);
+        }
+        lucid_restore_report_release(session.runtime, report, nullptr);
+        lucid_instance_destroy(session.runtime, destination, nullptr);
+        lucid_module_release(session.runtime, next, nullptr);
+        lucid_snapshot_release(session.runtime, snapshot, nullptr);
+        return 0;
+    }
+
     const char *run_name(lucid_run_outcome outcome)
     {
         switch (outcome)
@@ -1147,7 +1230,7 @@ int main(int argc, char **argv)
         std::fprintf(stderr,
                      "usage: lucid_refhost <module.lux> <command> [args]\n"
                      "commands: inspect, manifest, call, get-state, set-state, snapshot, "
-                     "restore, debug\n");
+                     "restore, reload, debug\n");
         return 2;
     }
     std::string path = argv[1];
@@ -1202,6 +1285,16 @@ int main(int argc, char **argv)
             return 2;
         }
         return command_restore(path, argv[3]);
+    }
+    if (command == "reload")
+    {
+        if (argc != 4)
+        {
+            std::fprintf(stderr,
+                         "usage: lucid_refhost <old.lux> reload <new.lux>\n");
+            return 2;
+        }
+        return command_reload(path, argv[3]);
     }
     if (command == "debug")
     {

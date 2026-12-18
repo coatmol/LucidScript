@@ -341,6 +341,86 @@ int main(int argc, char **argv)
             CHECK(contains(r.output, "locals unavailable"));
         }
     }
+    {
+        std::filesystem::path manifest = temp / "tool_demo.json";
+        ProcessResult r = run_process(quote(lucid) + " build " + quote(source.string()) +
+                                          " -o " + quote(compiled.string()) + " --manifest " +
+                                          quote(manifest.string()),
+                                      log);
+        CHECK(r.exit_code == 0);
+        std::ifstream stream(manifest, std::ios::binary);
+        std::ostringstream buffer;
+        buffer << stream.rdbuf();
+        CHECK(contains(buffer.str(), "\"schema\":\"lucid.manifest/1\""));
+        std::filesystem::path emitted = temp / "emitted.json";
+        ProcessResult written = run_process(quote(lucid) + " emit-manifest " +
+                                                quote(compiled.string()) + " -o " +
+                                                quote(emitted.string()),
+                                            log);
+        CHECK(written.exit_code == 0);
+        std::ifstream emitted_stream(emitted, std::ios::binary);
+        std::ostringstream emitted_buffer;
+        emitted_buffer << emitted_stream.rdbuf();
+        CHECK(contains(emitted_buffer.str(), "\"schema\":\"lucid.manifest/1\""));
+    }
+    {
+        std::filesystem::path bad = temp / "missing_colon.luc";
+        write_text(bad, "state attempts Int = 0\n");
+        ProcessResult r = run_process(quote(lucid) + " check --json " + quote(bad.string()) +
+                                          " " + quote(source.string()),
+                                      log);
+        CHECK(r.exit_code != 0);
+        CHECK(contains(r.output, "\"code\":\"missing-colon\""));
+        CHECK(contains(r.output, "missing_colon.luc"));
+    }
+    {
+        std::filesystem::path modules = temp / "modules";
+        std::filesystem::path app = temp / "app";
+        std::filesystem::create_directories(modules, ec);
+        std::filesystem::create_directories(app, ec);
+        std::filesystem::path util = modules / "util.luc";
+        std::filesystem::path main_source = app / "main.luc";
+        std::filesystem::path bundled = temp / "bundled.lux";
+        write_text(util, "export Int answer()\n    return 7\nend\n");
+        write_text(main_source, "import util\nexport Int go()\n    return util.answer()\nend\n");
+        ProcessResult built = run_process(quote(lucid) + " build " + quote(main_source.string()) +
+                                              " -o " + quote(bundled.string()) +
+                                              " --source-root " + quote(modules.string()),
+                                          log);
+        CHECK(built.exit_code == 0);
+        ProcessResult r = run_process(quote(refhost) + " " + quote(bundled.string()) + " call go",
+                                      log);
+        CHECK(r.exit_code == 0);
+        CHECK(trim(r.output) == "7");
+    }
+    {
+        std::filesystem::path old_dir = temp / "reload_old";
+        std::filesystem::path new_dir = temp / "reload_new";
+        std::filesystem::create_directories(old_dir, ec);
+        std::filesystem::create_directories(new_dir, ec);
+        std::filesystem::path old_source = old_dir / "state.luc";
+        std::filesystem::path new_source = new_dir / "state.luc";
+        std::filesystem::path old_module = temp / "reload_old.lux";
+        std::filesystem::path new_module = temp / "reload_new.lux";
+        write_text(old_source, "state counter: Int = 4\nexport Int read()\n    return counter\nend\n");
+        write_text(new_source,
+                   "@formerly(\"counter\")\nstate attempts: Int = 0\nexport Int read()\n"
+                   "    return attempts\nend\n");
+        ProcessResult old_built = run_process(quote(lucid) + " build " + quote(old_source.string()) +
+                                                  " -o " + quote(old_module.string()),
+                                              log);
+        ProcessResult new_built = run_process(quote(lucid) + " build " + quote(new_source.string()) +
+                                                  " -o " + quote(new_module.string()),
+                                              log);
+        CHECK(old_built.exit_code == 0);
+        CHECK(new_built.exit_code == 0);
+        ProcessResult r = run_process(quote(refhost) + " " + quote(old_module.string()) +
+                                          " reload " + quote(new_module.string()),
+                                      log);
+        CHECK(r.exit_code == 0);
+        CHECK(contains(r.output, "reloaded fields:"));
+        CHECK(contains(r.output, "restored"));
+    }
 
     std::filesystem::remove_all(temp, ec);
     std::printf("tool_tests passed\n");

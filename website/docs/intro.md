@@ -21,6 +21,6 @@ build\Debug\lucid.exe run program.luc Main
 build\Debug\lucid.exe emit-manifest program.luc
 ```
 
-`lucid run` compiles `.luc` source or loads a `.lux` module, calls the named export (the first export when the name is omitted), and prints the result. `emit-manifest` prints manifest JSON and does not run the module.
+`lucid run` compiles `.luc` source or loads a `.lux` module, calls the named export (the first export when the name is omitted), and prints the result. `lucid check` accepts several files and `--json` writes machine-readable diagnostics. `lucid build --manifest` writes the manifest beside the module, and `--source-root` selects the directory searched for imports. `emit-manifest` prints manifest JSON, or writes it with `-o`, and does not run the module.
 
 The pages here match the language that currently compiles and runs. `lucid lsp` answers diagnostics, hover, completion, and semantic tokens over stdio. Go to definition resolves functions, locals, parameters, fields, methods, types, imports, enum members, and attributes, including a name imported from another open file. `lucid build --cache DIR` reuses a content-addressed module cache, and `--strip-locals` omits local names from the debug tables. Breakpoints and step into, over, and out pause a task without giving up fuel or memory limits.
