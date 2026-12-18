@@ -83,7 +83,8 @@ namespace lucid
         Less,
         LessEqual,
         Greater,
-        GreaterEqual
+        GreaterEqual,
+        Comment
     };
 
     struct Token
@@ -100,6 +101,7 @@ namespace lucid
     {
         bool ok = false;
         std::vector<Token> tokens;
+        std::vector<Token> comments;
         std::string message;
         std::uint32_t line = 1;
         std::uint32_t column = 1;
@@ -107,7 +109,7 @@ namespace lucid
         std::size_t end = 0;
     };
 
-    LexResult lex(const std::string &source);
+    LexResult lex(const std::string &source, bool recover_lines = false);
 
     const char *token_kind_name(TokenKind kind);
 

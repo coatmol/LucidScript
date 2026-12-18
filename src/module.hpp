@@ -425,6 +425,7 @@ namespace lucid
         std::uint32_t column = 0;
         std::vector<DiagnosticNote> notes;
         std::vector<DiagnosticEdit> suggestions;
+        std::string source_name; // internal source analysis provenance
     };
 
     // Limits applied by the loader so that hostile modules cannot force

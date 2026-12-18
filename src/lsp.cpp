@@ -1,1714 +1,2385 @@
 #include "compiler.hpp"
-
 #include "lexer.hpp"
 #include "parser.hpp"
 
+#include <algorithm>
+#include <charconv>
 #include <cctype>
+#include <deque>
 #include <filesystem>
 #include <fstream>
-#include <functional>
-#include <iostream>
 #include <map>
+#include <optional>
+#include <set>
 #include <sstream>
-#include <string>
-#include <utility>
-#include <vector>
+#include <string_view>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <iostream>
+#endif
 
 namespace lucid
 {
     namespace
     {
+        namespace fs = std::filesystem;
+        using Bytes = std::size_t;
+        struct Span
+        {
+            Bytes start = 0, end = 0;
+            bool contains(Bytes at) const { return start <= at && at < end; }
+        };
+
+        int hex(char c)
+        {
+            if ('0' <= c && c <= '9') return c - '0';
+            if ('a' <= c && c <= 'f') return c - 'a' + 10;
+            if ('A' <= c && c <= 'F') return c - 'A' + 10;
+            return -1;
+        }
+
+        void append_utf8(std::string &out, unsigned cp)
+        {
+            if (cp < 0x80)
+            {
+                out += static_cast<char>(cp);
+                return;
+            }
+            const int count = cp < 0x800 ? 1 : cp < 0x10000 ? 2 : 3;
+            static constexpr unsigned prefix[] = {0, 0xC0, 0xE0, 0xF0};
+            out += static_cast<char>(prefix[count] | (cp >> (6 * count)));
+            for (int i = count - 1; i >= 0; --i) out += static_cast<char>(0x80 | ((cp >> (6 * i)) & 63));
+        }
+
         struct Json
         {
             enum class Kind
             {
                 Null,
-                Bool,
+                Boolean,
                 Number,
                 String,
                 Array,
                 Object
             };
             Kind kind = Kind::Null;
-            bool boolean = false;
-            double number = 0;
             std::string text;
             std::vector<Json> items;
-            std::vector<std::pair<std::string, Json>> fields;
+            std::map<std::string, Json> fields;
 
-            const Json *field(const std::string &name) const
+            const Json &operator[](std::string_view key) const
             {
-                for (const auto &entry : fields)
-                {
-                    if (entry.first == name)
-                    {
-                        return &entry.second;
-                    }
-                }
-                return nullptr;
+                static const Json missing;
+                auto it = fields.find(std::string(key));
+                return it == fields.end() ? missing : it->second;
+            }
+
+            std::optional<Bytes> integer() const
+            {
+                Bytes n = 0;
+                auto end = text.data() + text.size();
+                auto parsed = std::from_chars(text.data(), end, n);
+                if (kind == Kind::Number && parsed.ec == std::errc{} && parsed.ptr == end) return n;
+                return std::nullopt;
+            }
+
+            std::optional<std::int64_t> signed_integer() const
+            {
+                std::int64_t n = 0;
+                auto end = text.data() + text.size();
+                auto parsed = std::from_chars(text.data(), end, n);
+                if (kind == Kind::Number && parsed.ec == std::errc{} && parsed.ptr == end) return n;
+                return std::nullopt;
             }
         };
 
-        class JsonParser
+        class JsonReader
         {
-        public:
-            explicit JsonParser(const std::string &text) : text(text)
+            std::string_view input;
+            Bytes at = 0;
+
+            char peek() const { return at < input.size() ? input[at] : '\0'; }
+            bool take(char c)
             {
+                if (peek() != c || at == input.size()) return false;
+                ++at;
+                return true;
             }
-
-            bool parse(Json &out)
+            void space()
             {
-                skip();
-                if (!value(out))
-                {
-                    return false;
-                }
-                skip();
-                return index == text.size();
+                while (std::isspace(static_cast<unsigned char>(peek()))) ++at;
             }
-
-        private:
-            const std::string &text;
-            std::size_t index = 0;
-
-            void skip()
+            bool hex4(unsigned &cp)
             {
-                while (index < text.size() && std::isspace(static_cast<unsigned char>(text[index])))
+                cp = 0;
+                for (int i = 0; i < 4; ++i)
                 {
-                    ++index;
-                }
-            }
-
-            bool value(Json &out)
-            {
-                skip();
-                if (index >= text.size())
-                {
-                    return false;
-                }
-                char c = text[index];
-                if (c == '{')
-                {
-                    return object(out);
-                }
-                if (c == '[')
-                {
-                    return array(out);
-                }
-                if (c == '"')
-                {
-                    return string(out.text) && (out.kind = Json::Kind::String, true);
-                }
-                if (c == 't' || c == 'f')
-                {
-                    return boolean(out);
-                }
-                if (c == 'n')
-                {
-                    return literal("null") && (out.kind = Json::Kind::Null, true);
-                }
-                return number(out);
-            }
-
-            bool literal(const char *word)
-            {
-                for (std::size_t i = 0; word[i] != '\0'; ++i)
-                {
-                    if (index >= text.size() || text[index] != word[i])
-                    {
-                        return false;
-                    }
-                    ++index;
+                    int digit = hex(peek());
+                    if (digit < 0) return false;
+                    cp = (cp << 4) | static_cast<unsigned>(digit);
+                    ++at;
                 }
                 return true;
             }
-
-            bool boolean(Json &out)
-            {
-                if (literal("true"))
-                {
-                    out.kind = Json::Kind::Bool;
-                    out.boolean = true;
-                    return true;
-                }
-                return literal("false") && (out.kind = Json::Kind::Bool, out.boolean = false, true);
-            }
-
-            bool number(Json &out)
-            {
-                std::size_t start = index;
-                if (index < text.size() && text[index] == '-')
-                {
-                    ++index;
-                }
-                if (index >= text.size() || !std::isdigit(static_cast<unsigned char>(text[index])))
-                {
-                    return false;
-                }
-                while (index < text.size() && std::isdigit(static_cast<unsigned char>(text[index])))
-                {
-                    ++index;
-                }
-                out.kind = Json::Kind::Number;
-                out.number = std::stod(text.substr(start, index - start));
-                return true;
-            }
-
             bool string(std::string &out)
             {
-                if (index >= text.size() || text[index] != '"')
+                if (!take('"')) return false;
+                while (at < input.size())
                 {
-                    return false;
-                }
-                ++index;
-                out.clear();
-                while (index < text.size())
-                {
-                    char c = text[index++];
-                    if (c == '"')
+                    unsigned char c = static_cast<unsigned char>(input[at++]);
+                    if (c == '"') return true;
+                    if (c < 32) return false;
+                    if (c != '\\')
                     {
-                        return true;
+                        out += static_cast<char>(c);
+                        continue;
                     }
-                    if (c == '\\' && index < text.size())
+                    if (at == input.size()) return false;
+                    switch (input[at++])
                     {
-                        char escaped = text[index++];
-                        if (escaped == 'n')
+                    case '"':
+                        out += '"';
+                        break;
+                    case '\\':
+                        out += '\\';
+                        break;
+                    case '/':
+                        out += '/';
+                        break;
+                    case 'b':
+                        out += '\b';
+                        break;
+                    case 'f':
+                        out += '\f';
+                        break;
+                    case 'n':
+                        out += '\n';
+                        break;
+                    case 'r':
+                        out += '\r';
+                        break;
+                    case 't':
+                        out += '\t';
+                        break;
+                    case 'u': {
+                        unsigned cp;
+                        if (!hex4(cp)) return false;
+                        if (cp >= 0xD800 && cp <= 0xDBFF)
                         {
-                            out.push_back('\n');
+                            unsigned low;
+                            if (!take('\\') || !take('u') || !hex4(low) || low < 0xDC00 || low > 0xDFFF)
+                                return false;
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
                         }
-                        else if (escaped == 'r')
+                        if (cp >= 0xDC00 && cp <= 0xDFFF) return false;
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default:
+                        return false;
+                    }
+                }
+                return false;
+            }
+            bool value(Json &out, unsigned depth)
+            {
+                if (depth > 128) return false;
+                space();
+                if (take('{') || take('['))
+                {
+                    const bool object = input[at - 1] == '{';
+                    out.kind = object ? Json::Kind::Object : Json::Kind::Array;
+                    const char close = object ? '}' : ']';
+                    space();
+                    if (take(close)) return true;
+                    do
+                    {
+                        space();
+                        std::string key;
+                        if (object)
                         {
-                            out.push_back('\r');
+                            if (!string(key)) return false;
+                            space();
+                            if (!take(':')) return false;
                         }
-                        else if (escaped == 't')
-                        {
-                            out.push_back('\t');
-                        }
+                        Json child;
+                        if (!value(child, depth + 1)) return false;
+                        if (object)
+                            out.fields.emplace(std::move(key), std::move(child));
                         else
-                        {
-                            out.push_back(escaped);
-                        }
-                    }
-                    else
-                    {
-                        out.push_back(c);
-                    }
+                            out.items.push_back(std::move(child));
+                        space();
+                    } while (take(','));
+                    return take(close);
                 }
-                return false;
-            }
-
-            bool object(Json &out)
-            {
-                ++index;
-                out.kind = Json::Kind::Object;
-                skip();
-                if (index < text.size() && text[index] == '}')
+                if (peek() == '"')
                 {
-                    ++index;
-                    return true;
+                    out.kind = Json::Kind::String;
+                    return string(out.text);
                 }
-                while (index < text.size())
+                for (std::string_view literal : {"true", "false", "null"})
                 {
-                    std::string key;
-                    Json child;
-                    if (!string(key))
+                    if (input.substr(at, literal.size()) == literal)
                     {
-                        return false;
-                    }
-                    skip();
-                    if (index >= text.size() || text[index++] != ':')
-                    {
-                        return false;
-                    }
-                    if (!value(child))
-                    {
-                        return false;
-                    }
-                    out.fields.emplace_back(std::move(key), std::move(child));
-                    skip();
-                    if (index < text.size() && text[index] == ',')
-                    {
-                        ++index;
-                        continue;
-                    }
-                    if (index < text.size() && text[index] == '}')
-                    {
-                        ++index;
+                        at += literal.size();
+                        out.kind = literal == "null" ? Json::Kind::Null : Json::Kind::Boolean;
+                        out.text = literal;
                         return true;
                     }
-                    return false;
                 }
-                return false;
+                const Bytes start = at;
+                take('-');
+                auto digits = [&] {
+                    const Bytes first = at;
+                    while ('0' <= peek() && peek() <= '9') ++at;
+                    return at != first;
+                };
+                if (!take('0') && !digits()) return false;
+                if (take('.') && !digits()) return false;
+                if (take('e') || take('E'))
+                {
+                    if (!take('+')) take('-');
+                    if (!digits()) return false;
+                }
+                out.kind = Json::Kind::Number;
+                out.text = input.substr(start, at - start);
+                return true;
             }
 
-            bool array(Json &out)
+          public:
+            explicit JsonReader(std::string_view body) : input(body) {}
+            bool parse(Json &out)
             {
-                ++index;
-                out.kind = Json::Kind::Array;
-                skip();
-                if (index < text.size() && text[index] == ']')
-                {
-                    ++index;
-                    return true;
-                }
-                while (index < text.size())
-                {
-                    Json child;
-                    if (!value(child))
-                    {
-                        return false;
-                    }
-                    out.items.push_back(std::move(child));
-                    skip();
-                    if (index < text.size() && text[index] == ',')
-                    {
-                        ++index;
-                        continue;
-                    }
-                    if (index < text.size() && text[index] == ']')
-                    {
-                        ++index;
-                        return true;
-                    }
-                    return false;
-                }
-                return false;
+                if (!value(out, 0)) return false;
+                space();
+                return at == input.size();
             }
         };
 
-        std::string json_escape(const std::string &text)
+        std::string quote(std::string_view text)
         {
-            std::string out;
-            out.push_back('"');
+            std::string out = "\"";
             for (unsigned char c : text)
             {
-                if (c == '"' || c == '\\')
+                switch (c)
                 {
-                    out.push_back('\\');
-                    out.push_back(static_cast<char>(c));
-                }
-                else if (c == '\n')
-                {
+                case '"':
+                    out += "\\\"";
+                    break;
+                case '\\':
+                    out += "\\\\";
+                    break;
+                case '\n':
                     out += "\\n";
-                }
-                else if (c < 0x20)
-                {
-                    out.push_back(' ');
-                }
-                else
-                {
-                    out.push_back(static_cast<char>(c));
+                    break;
+                case '\r':
+                    out += "\\r";
+                    break;
+                case '\t':
+                    out += "\\t";
+                    break;
+                default:
+                    if (c < 32)
+                    {
+                        constexpr char digits[] = "0123456789abcdef";
+                        out += "\\u00";
+                        out += digits[c >> 4];
+                        out += digits[c & 15];
+                    }
+                    else
+                        out += static_cast<char>(c);
+                    break;
                 }
             }
-            out.push_back('"');
-            return out;
+            return out + '"';
         }
 
-        void write_message(std::ostream &output, const std::string &body)
+        void append_item(std::string &array, const std::string &item)
         {
-            output << "Content-Length: " << body.size() << "\r\n\r\n" << body;
-            output.flush();
+            if (array.size() > 1) array += ',';
+            array += item;
         }
 
         bool read_message(std::istream &input, std::string &body)
         {
             std::string line;
-            std::size_t length = 0;
+            Bytes size = 0;
+            constexpr std::string_view prefix = "Content-Length:";
             while (std::getline(input, line))
             {
-                if (!line.empty() && line.back() == '\r')
-                {
-                    line.pop_back();
-                }
-                if (line.empty())
-                {
-                    break;
-                }
-                const std::string prefix = "Content-Length:";
-                if (line.compare(0, prefix.size(), prefix) == 0)
-                {
-                    length = static_cast<std::size_t>(std::stoul(line.substr(prefix.size())));
-                }
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) break;
+                if (line.compare(0, prefix.size(), prefix) != 0) continue;
+                const auto begin = line.find_first_not_of(" \t", prefix.size());
+                if (begin == std::string::npos) return false;
+                auto parsed = std::from_chars(line.data() + begin, line.data() + line.size(), size);
+                if (parsed.ec != std::errc{} || size > 64 * 1024 * 1024) return false;
             }
-            if (!input || length == 0)
-            {
-                return false;
-            }
-            body.assign(length, '\0');
-            input.read(&body[0], static_cast<std::streamsize>(length));
-            return static_cast<std::size_t>(input.gcount()) == length;
+            if (!input || size == 0) return false;
+            body.resize(size);
+            return static_cast<bool>(input.read(body.data(), static_cast<std::streamsize>(size)));
         }
 
-        std::uint32_t utf16_length(const std::string &text, std::size_t begin, std::size_t end)
+        void send(std::ostream &out, const std::string &body)
         {
-            std::uint32_t count = 0;
-            for (std::size_t i = begin; i < end && i < text.size();)
-            {
-                unsigned char c = static_cast<unsigned char>(text[i]);
-                std::size_t width = 1;
-                if ((c & 0x80u) == 0)
-                {
-                    width = 1;
-                }
-                else if ((c & 0xE0u) == 0xC0u)
-                {
-                    width = 2;
-                }
-                else if ((c & 0xF0u) == 0xE0u)
-                {
-                    width = 3;
-                }
-                else
-                {
-                    width = 4;
-                    count += 1;
-                }
-                count += 1;
-                i += width;
-            }
-            return count;
+            out << "Content-Length: " << body.size() << "\r\n\r\n" << body << std::flush;
         }
 
-        std::size_t byte_at(const std::string &text, std::uint32_t line, std::uint32_t character)
+        struct Position
         {
-            std::uint32_t current = 0;
-            std::size_t index = 0;
-            while (index < text.size() && current + 1 < line)
-            {
-                if (text[index++] == '\n')
-                {
-                    ++current;
-                }
-            }
-            std::size_t line_end = text.find('\n', index);
-            if (line_end == std::string::npos)
-            {
-                line_end = text.size();
-            }
-            std::uint32_t seen = 0;
-            while (index < line_end && seen < character)
-            {
-                unsigned char c = static_cast<unsigned char>(text[index]);
-                std::size_t width = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
-                index += width;
-                seen += c >= 0xF0 ? 2 : 1;
-            }
-            return index;
-        }
-
-        std::string word_at(const std::string &text, std::size_t index)
-        {
-            if (index > text.size())
-            {
-                return {};
-            }
-            if (index == text.size() ||
-                !std::isalnum(static_cast<unsigned char>(text[index])) && text[index] != '_')
-            {
-                if (index == 0)
-                {
-                    return {};
-                }
-                --index;
-            }
-            while (index > 0 && (std::isalnum(static_cast<unsigned char>(text[index - 1])) ||
-                                 text[index - 1] == '_'))
-            {
-                --index;
-            }
-            std::size_t end = index;
-            while (end < text.size() &&
-                   (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '_'))
-            {
-                ++end;
-            }
-            return text.substr(index, end - index);
-        }
-
-        struct Document
-        {
-            std::string text;
-            Module module;
-            bool compiled = false;
-            Diagnostic diagnostic;
-            std::vector<Diagnostic> diagnostics;
+            Bytes line = 0, character = 0;
         };
 
-        std::string file_path_from_uri(const std::string &uri)
+        // All protocol offsets pass through this index. The compiler and
+        // symbol index exclusively use half-open UTF-8 byte spans.
+        struct LineIndex
         {
-            std::string path = uri;
-            if (path.compare(0, 8, "file:///") == 0)
+            std::vector<Bytes> starts{0};
+            explicit LineIndex(std::string_view text = {})
             {
-                path = path.substr(8);
-            }
-            else if (path.compare(0, 7, "file://") == 0)
-            {
-                path = path.substr(7);
-            }
-            else
-            {
-                return {};
-            }
-            std::string decoded;
-            decoded.reserve(path.size());
-            for (std::size_t i = 0; i < path.size(); ++i)
-            {
-                if (path[i] == '%' && i + 2 < path.size())
+                for (Bytes i = 0; i < text.size(); ++i)
                 {
-                    auto hex = [](char c) -> int {
-                        if (c >= '0' && c <= '9')
-                        {
-                            return c - '0';
-                        }
-                        if (c >= 'a' && c <= 'f')
-                        {
-                            return c - 'a' + 10;
-                        }
-                        if (c >= 'A' && c <= 'F')
-                        {
-                            return c - 'A' + 10;
-                        }
-                        return -1;
-                    };
-                    const int hi = hex(path[i + 1]);
-                    const int lo = hex(path[i + 2]);
-                    if (hi >= 0 && lo >= 0)
+                    if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') ++i;
+                    if (text[i] == '\n' || text[i] == '\r') starts.push_back(i + 1);
+                }
+            }
+
+            static Bytes width(std::string_view text, Bytes i)
+            {
+                const auto c = static_cast<unsigned char>(text[i]);
+                const Bytes n = c < 0xC2 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c <= 0xF4 ? 4 : 1;
+                if (n > text.size() - i) return 1;
+                for (Bytes j = 1; j < n; ++j)
+                    if ((static_cast<unsigned char>(text[i + j]) & 0xC0) != 0x80) return 1;
+                return n;
+            }
+
+            Bytes line_end(std::string_view text, Bytes line) const
+            {
+                Bytes end = line + 1 < starts.size() ? starts[line + 1] : text.size();
+                while (end > starts[line] && (text[end - 1] == '\n' || text[end - 1] == '\r')) --end;
+                return end;
+            }
+
+            std::optional<Bytes> offset(std::string_view text, const Json &at) const
+            {
+                auto line = at["line"].integer(), character = at["character"].integer();
+                if (!line || !character || *line >= starts.size()) return {};
+                const Bytes end = line_end(text, *line);
+                Bytes i = starts[*line], units = 0;
+                while (i < end && units < *character)
+                {
+                    const Bytes n = width(text, i);
+                    units += n == 4 ? 2 : 1;
+                    if (units > *character) return {}; // middle of a surrogate pair
+                    i += n;
+                }
+                return i;
+            }
+
+            Position position(std::string_view text, Bytes at) const
+            {
+                at = std::min(at, text.size());
+                const Bytes line = std::upper_bound(starts.begin(), starts.end(), at) - starts.begin() - 1;
+                const Bytes end = std::min(at, line_end(text, line));
+                Bytes units = 0;
+                for (Bytes i = starts[line]; i < end;)
+                {
+                    const Bytes n = width(text, i);
+                    if (n > end - i) break;
+                    units += n == 4 ? 2 : 1;
+                    i += n;
+                }
+                return {line, units};
+            }
+
+            Bytes compiler_offset(std::string_view text, Bytes line, Bytes byte_column) const
+            {
+                if (!line || line > starts.size()) return text.size();
+                const Bytes start = starts[line - 1], end = line_end(text, line - 1);
+                return start + std::min(byte_column ? byte_column - 1 : 0, end - start);
+            }
+        };
+
+        std::string position_json(Position pos)
+        {
+            return "{\"line\":" + std::to_string(pos.line) +
+                   ",\"character\":" + std::to_string(pos.character) + "}";
+        }
+
+        fs::path path_for_uri(std::string_view uri)
+        {
+            constexpr std::string_view protocol = "file://";
+            if (uri.substr(0, protocol.size()) != protocol) return {};
+            uri.remove_prefix(protocol.size());
+            std::string path;
+            for (Bytes i = 0; i < uri.size(); ++i)
+            {
+                if (uri[i] == '%' && i + 2 < uri.size())
+                {
+                    const int a = hex(uri[i + 1]), b = hex(uri[i + 2]);
+                    if (a >= 0 && b >= 0)
                     {
-                        decoded.push_back(static_cast<char>((hi << 4) | lo));
+                        if (a == 0 && b == 0) return {};
+                        path += static_cast<char>(a * 16 + b);
                         i += 2;
                         continue;
                     }
                 }
-                decoded.push_back(path[i]);
+                path += uri[i];
             }
-            return decoded;
+            if (path.compare(0, 10, "localhost/") == 0) path.erase(0, 9);
+            if (!path.empty() && path.front() != '/') path.insert(0, "//");
+            if (path.size() > 2 && path[0] == '/' && path[2] == ':') path.erase(0, 1);
+            if (!is_valid_utf8(path)) return {};
+            return fs::path(std::u8string(path.begin(), path.end())).lexically_normal();
         }
 
-        std::string uri_for_path(const std::filesystem::path &path)
+        std::string path_string(const fs::path &path)
         {
-            return "file:///" + path.generic_string();
+            const auto utf8 = path.generic_u8string();
+            return std::string(utf8.begin(), utf8.end());
         }
 
-        bool read_text_file(const std::filesystem::path &path, std::string &text)
+        std::string uri_for_path(const fs::path &path)
         {
-            std::ifstream stream(path, std::ios::binary);
-            if (!stream)
+            const auto text = path_string(path);
+            std::string uri = text.compare(0, 2, "//") == 0     ? "file:"
+                              : !text.empty() && text[0] == '/' ? "file://"
+                                                                : "file:///";
+            constexpr char digits[] = "0123456789ABCDEF";
+            for (unsigned char c : text)
             {
-                return false;
-            }
-            std::ostringstream buffer;
-            buffer << stream.rdbuf();
-            text = buffer.str();
-            return true;
-        }
-
-        void analyze(Document &document, const std::string &name, const std::string &uri)
-        {
-            CompileOptions options;
-            const std::string path = file_path_from_uri(uri);
-            std::string source_name = name + ".luc";
-            if (!path.empty())
-            {
-                const std::filesystem::path file(path);
-                source_name = path;
-                if (file.has_parent_path())
-                {
-                    options.base_directory = file.parent_path().string();
-                }
-            }
-            CompileResult result = compile_source(document.text, name, source_name, options);
-            document.compiled = result.ok;
-            document.module = std::move(result.module);
-            document.diagnostic = result.diagnostic;
-            document.diagnostics = std::move(result.diagnostics);
-            if (document.diagnostics.empty() && result.diagnostic.valid)
-            {
-                document.diagnostics.push_back(result.diagnostic);
-            }
-            document.diagnostics.insert(document.diagnostics.end(), result.warnings.begin(),
-                                        result.warnings.end());
-        }
-
-        std::string diagnostics_json(const Document &document)
-        {
-            std::string out = "[";
-            bool first = true;
-            for (const Diagnostic &diagnostic : document.diagnostics)
-            {
-                if (!diagnostic.valid && diagnostic.message.empty())
-                {
-                    continue;
-                }
-                if (!first)
-                {
-                    out.push_back(',');
-                }
-                first = false;
-                const bool warning = diagnostic.severity == "warning";
-                out += "{\"range\":{\"start\":{\"line\":";
-                out += std::to_string(diagnostic.line > 0 ? diagnostic.line - 1 : 0);
-                out += ",\"character\":";
-                out += std::to_string(diagnostic.column > 0 ? diagnostic.column - 1 : 0);
-                out += "},\"end\":{\"line\":";
-                out += std::to_string(diagnostic.line > 0 ? diagnostic.line - 1 : 0);
-                out += ",\"character\":";
-                out += std::to_string(diagnostic.column > 0 ? diagnostic.column : 1);
-                out += "}},\"severity\":";
-                out += warning ? "2" : "1";
-                out += ",\"source\":\"lucid\",\"message\":";
-                out += json_escape(diagnostic.message);
-                out += ",\"code\":";
-                out += json_escape(diagnostic.code);
-                out += "}";
-            }
-            out.push_back(']');
-            return out;
-        }
-
-        std::string signature_of(const Module &module, const Function &fn)
-        {
-            std::string out = type_name(module, fn.signature.ret);
-            out.push_back(' ');
-            out += fn.name;
-            out.push_back('(');
-            for (std::size_t i = 0; i < fn.signature.params.size(); ++i)
-            {
-                if (i > 0)
-                {
-                    out += ", ";
-                }
-                out += type_name(module, fn.signature.params[i]);
-                if (i < fn.parameters.size())
-                {
-                    out.push_back(' ');
-                    out += fn.parameters[i].name;
-                }
-            }
-            out.push_back(')');
-            return out;
-        }
-
-        struct SourceLocation
-        {
-            std::string uri;
-            std::uint32_t line = 1;
-            std::uint32_t column = 1;
-        };
-
-        void line_column_at(const std::string &text, std::size_t offset, std::uint32_t &line,
-                            std::uint32_t &column)
-        {
-            line = 1;
-            column = 1;
-            for (std::size_t i = 0; i < offset && i < text.size(); ++i)
-            {
-                if (text[i] == '\n')
-                {
-                    ++line;
-                    column = 1;
-                }
+                if ((std::isalnum(c) && c < 128) || c == '/' || c == ':' || c == '-' || c == '_' ||
+                    c == '.' || c == '~')
+                    uri += static_cast<char>(c);
                 else
                 {
-                    ++column;
+                    uri += '%';
+                    uri += digits[c >> 4];
+                    uri += digits[c & 15];
                 }
             }
+            return uri;
         }
 
-        std::size_t find_word(const std::string &text, std::size_t from, std::size_t to,
-                              const std::string &word)
+        std::string path_key(const fs::path &path)
         {
-            for (std::size_t i = from; i + word.size() <= to && i + word.size() <= text.size(); ++i)
-            {
-                if (text.compare(i, word.size(), word) != 0)
-                {
-                    continue;
-                }
-                bool left = i == 0 || !(std::isalnum(static_cast<unsigned char>(text[i - 1])) ||
-                                        text[i - 1] == '_');
-                bool right = i + word.size() >= text.size() ||
-                             !(std::isalnum(static_cast<unsigned char>(text[i + word.size()])) ||
-                               text[i + word.size()] == '_');
-                if (left && right)
-                {
-                    return i;
-                }
-            }
-            return std::string::npos;
+            std::string key = path_string(path);
+#ifdef _WIN32
+            for (char &c : key)
+                if ('A' <= c && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+#endif
+            return key;
         }
 
-        std::string qualifier_before(const std::string &text, std::size_t word_offset)
+        enum class Kind
         {
-            if (word_offset == 0)
-            {
-                return {};
-            }
-            std::size_t dot = word_offset;
-            while (dot > 0 && std::isspace(static_cast<unsigned char>(text[dot - 1])))
-            {
-                --dot;
-            }
-            if (dot == 0 || text[dot - 1] != '.')
-            {
-                return {};
-            }
-            --dot;
-            while (dot > 0 && std::isspace(static_cast<unsigned char>(text[dot - 1])))
-            {
-                --dot;
-            }
-            std::size_t end = dot;
-            while (dot > 0 && (std::isalnum(static_cast<unsigned char>(text[dot - 1])) ||
-                               text[dot - 1] == '_'))
-            {
-                --dot;
-            }
-            return text.substr(dot, end - dot);
-        }
+            Import,
+            Type,
+            Class,
+            Enum,
+            Struct,
+            Parameter,
+            Local,
+            Field,
+            EnumMember,
+            Function,
+            Method,
+            Attribute,
+            State,
+            External,
+            Self
+        };
 
-        const Document *document_named(const std::map<std::string, Document> &documents,
-                                       const std::string &module_name)
-        {
-            const std::string suffix = "/" + module_name + ".luc";
-            for (const auto &entry : documents)
-            {
-                if (entry.first.size() >= suffix.size() &&
-                    entry.first.compare(entry.first.size() - suffix.size(), suffix.size(),
-                                        suffix) == 0)
-                {
-                    return &entry.second;
-                }
-                if (entry.first == "file:///" + module_name + ".luc")
-                {
-                    return &entry.second;
-                }
-            }
-            return nullptr;
-        }
+        constexpr std::string_view token_legend =
+            R"(["namespace","type","class","enum","interface","struct","typeParameter","parameter","variable","property","enumMember","function","method","keyword","modifier","comment","string","number","decorator"])";
 
-        bool lookup_in_module(const std::string &text, const std::string &uri, const AstModule &ast,
-                              const std::string &name, const std::string &qualifier,
-                              std::size_t offset, SourceLocation &out)
-        {
-            const Stmt *enclosing_fn = nullptr;
-            const Stmt *enclosing_class = nullptr;
-            const Stmt *enclosing_enum = nullptr;
-            std::function<void(const std::vector<StmtPtr> &)> visit;
-            visit = [&](const std::vector<StmtPtr> &body) {
-                for (const StmtPtr &stmt : body)
-                {
-                    if (!stmt)
-                    {
-                        continue;
-                    }
-                    if (offset >= stmt->start && offset <= stmt->end)
-                    {
-                        if (stmt->kind == StmtKind::FunctionDef)
-                        {
-                            enclosing_fn = stmt.get();
-                        }
-                        else if (stmt->kind == StmtKind::ClassDef)
-                        {
-                            enclosing_class = stmt.get();
-                        }
-                        else if (stmt->kind == StmtKind::EnumDef)
-                        {
-                            enclosing_enum = stmt.get();
-                        }
-                    }
-                    visit(stmt->body);
-                    visit(stmt->else_body);
-                }
-            };
-            visit(ast.items);
-            auto accept = [&](std::uint32_t line, std::uint32_t column) {
-                out.uri = uri;
-                out.line = line;
-                out.column = column;
-                return true;
-            };
-            auto accept_offset = [&](std::size_t at) {
-                std::uint32_t line = 1;
-                std::uint32_t column = 1;
-                line_column_at(text, at, line, column);
-                return accept(line, column);
-            };
-            if (qualifier == "self" && enclosing_class)
-            {
-                for (const StmtPtr &member : enclosing_class->body)
-                {
-                    if (member && member->name == name)
-                    {
-                        return accept(member->line, member->column);
-                    }
-                }
-            }
-            if (!qualifier.empty())
-            {
-                for (const StmtPtr &item : ast.items)
-                {
-                    if (!item)
-                    {
-                        continue;
-                    }
-                    if (item->kind == StmtKind::EnumDef && item->name == qualifier)
-                    {
-                        std::size_t at = find_word(text, item->start, item->end, name);
-                        if (at != std::string::npos)
-                        {
-                            return accept_offset(at);
-                        }
-                    }
-                    if ((item->kind == StmtKind::ClassDef || item->kind == StmtKind::StructDef) &&
-                        item->name == qualifier)
-                    {
-                        for (const StmtPtr &member : item->body)
-                        {
-                            if (member && member->name == name)
-                            {
-                                return accept(member->line, member->column);
-                            }
-                        }
-                        for (const Param &field : item->params)
-                        {
-                            if (field.name == name)
-                            {
-                                return accept(field.line, field.column);
-                            }
-                        }
-                    }
-                }
-            }
-            if (qualifier.empty() && enclosing_fn)
-            {
-                for (const Param &param : enclosing_fn->params)
-                {
-                    if (param.name == name)
-                    {
-                        return accept(param.line, param.column);
-                    }
-                }
-                std::function<bool(const std::vector<StmtPtr> &)> find_local;
-                find_local = [&](const std::vector<StmtPtr> &body) {
-                    for (const StmtPtr &stmt : body)
-                    {
-                        if (!stmt || stmt->start > offset)
-                        {
-                            continue;
-                        }
-                        if (stmt->kind == StmtKind::Assign && stmt->has_type && stmt->name == name)
-                        {
-                            return accept(stmt->line, stmt->column);
-                        }
-                        if (stmt->kind == StmtKind::For)
-                        {
-                            for (const std::string &loop_name : stmt->names)
-                            {
-                                if (loop_name == name)
-                                {
-                                    std::size_t at = find_word(text, stmt->start, stmt->end, name);
-                                    if (at != std::string::npos)
-                                    {
-                                        return accept_offset(at);
-                                    }
-                                }
-                            }
-                        }
-                        if (find_local(stmt->body) || find_local(stmt->else_body))
-                        {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-                if (find_local(enclosing_fn->body))
-                {
-                    return true;
-                }
-            }
-            if (qualifier.empty())
-            {
-                for (const StmtPtr &item : ast.items)
-                {
-                    if (!item)
-                    {
-                        continue;
-                    }
-                    if (item->kind == StmtKind::AttributeDef && item->name == name)
-                    {
-                        return accept(item->line, item->column);
-                    }
-                    if (item->kind == StmtKind::Import && item->name == name)
-                    {
-                        return accept(item->line, item->column);
-                    }
-                    if ((item->kind == StmtKind::ClassDef || item->kind == StmtKind::StructDef ||
-                         item->kind == StmtKind::EnumDef || item->kind == StmtKind::HandleDef ||
-                         item->kind == StmtKind::FunctionDef) &&
-                        item->name == name)
-                    {
-                        return accept(item->line, item->column);
-                    }
-                    if (item->kind == StmtKind::EnumDef)
-                    {
-                        for (const std::string &member : item->names)
-                        {
-                            if (member == name)
-                            {
-                                std::size_t at = find_word(text, item->start, item->end, name);
-                                if (at != std::string::npos)
-                                {
-                                    return accept_offset(at);
-                                }
-                            }
-                        }
-                    }
-                    if (item->kind == StmtKind::ClassDef || item->kind == StmtKind::StructDef)
-                    {
-                        for (const StmtPtr &member : item->body)
-                        {
-                            if (member && member->name == name &&
-                                (member->kind == StmtKind::State ||
-                                 member->kind == StmtKind::FunctionDef))
-                            {
-                                return accept(member->line, member->column);
-                            }
-                        }
-                        for (const Param &field : item->params)
-                        {
-                            if (field.name == name)
-                            {
-                                return accept(field.line, field.column);
-                            }
-                        }
-                    }
-                }
-            }
-            (void)enclosing_enum;
-            return false;
-        }
-
-        const Function *find_function(const Module &module, const std::string &name)
-        {
-            for (const Function &fn : module.functions)
-            {
-                if (fn.name == name ||
-                    (fn.name.size() > name.size() &&
-                     fn.name.compare(fn.name.size() - name.size(), name.size(), name) == 0 &&
-                     fn.name[fn.name.size() - name.size() - 1] == '.'))
-                {
-                    return &fn;
-                }
-            }
-            return nullptr;
-        }
-
-        std::string qualify_name(const std::string &module_name, const std::string &name)
-        {
-            if (module_name.empty())
-            {
-                return name;
-            }
-            if (name.empty())
-            {
-                return module_name;
-            }
-            return module_name + "." + name;
-        }
-
-        std::string expr_text(const Expr *expr)
-        {
-            if (!expr)
-            {
-                return {};
-            }
-            if (!expr->text.empty())
-            {
-                return expr->text;
-            }
-            if (expr->kind == ExprKind::IntLiteral)
-            {
-                return std::to_string(expr->int_value);
-            }
-            if (expr->kind == ExprKind::BoolLiteral)
-            {
-                return expr->bool_value ? "True" : "False";
-            }
-            if (expr->kind == ExprKind::NoneLiteral)
-            {
-                return "None";
-            }
-            return {};
-        }
-
-        std::string attribute_text(const AttrUse &attr)
-        {
-            std::string out = "@" + attr.name + "(";
-            for (std::size_t i = 0; i < attr.args.size(); ++i)
-            {
-                if (i > 0)
-                {
-                    out += ", ";
-                }
-                if (!attr.args[i].name.empty())
-                {
-                    out += attr.args[i].name + ": ";
-                }
-                out += expr_text(attr.args[i].expr.get());
-            }
-            out.push_back(')');
-            return out;
-        }
-
-        std::string literal_type(ExprKind kind)
+        int semantic_kind(Kind kind)
         {
             switch (kind)
             {
-            case ExprKind::IntLiteral:
-                return "Int";
-            case ExprKind::FloatLiteral:
-                return "Float";
-            case ExprKind::BoolLiteral:
-                return "Bool";
-            case ExprKind::StringLiteral:
-                return "String";
-            case ExprKind::NoneLiteral:
-                return "None";
-            default:
-                return {};
+            case Kind::Import:
+                return 0;
+            case Kind::Type:
+                return 1;
+            case Kind::Class:
+                return 2;
+            case Kind::Enum:
+                return 3;
+            case Kind::Struct:
+                return 5;
+            case Kind::Parameter:
+            case Kind::Self:
+                return 7;
+            case Kind::Local:
+            case Kind::State:
+                return 8;
+            case Kind::Field:
+                return 9;
+            case Kind::EnumMember:
+                return 10;
+            case Kind::Function:
+            case Kind::External:
+                return 11;
+            case Kind::Method:
+                return 12;
+            case Kind::Attribute:
+                return 18;
             }
+            return -1;
         }
 
-        struct HoverInfo
+        bool type_kind(Kind kind)
         {
-            std::string qualified;
-            std::string type_name;
-            std::string signature;
-            std::vector<const AttrUse *> attributes;
+            return kind == Kind::Type || kind == Kind::Class || kind == Kind::Enum || kind == Kind::Struct;
+        }
+
+        bool call_kind(Kind kind)
+        {
+            return kind == Kind::Function || kind == Kind::External || kind == Kind::Method ||
+                   kind == Kind::Attribute;
+        }
+
+        bool primitive(std::string_view name)
+        {
+            return name == "Int" || name == "Float" || name == "String" || name == "Bool" || name == "Void" ||
+                   name == "None" || name == "Array" || name == "Map" || name == "Result";
+        }
+
+        struct BuiltinMethod
+        {
+            std::string name, result, parameter;
+
+            std::string signature() const { return result + " " + name + "(" + parameter + ")"; }
         };
 
-        std::string render_hover(const HoverInfo &info)
+        std::vector<BuiltinMethod> builtin_methods(const std::string &type)
         {
-            std::string out = info.signature;
-            if (out.empty())
+            if (type == "String") return {{"len", "Int", {}}};
+            if (type.starts_with("Array<") && type.ends_with('>'))
+                return {{"len", "Int", {}}, {"push", "Void", type.substr(6, type.size() - 7) + " value"}};
+            if (type.starts_with("Map<") && type.ends_with('>'))
             {
-                out = info.qualified;
-                if (!info.type_name.empty())
+                Bytes depth = 0;
+                for (Bytes i = 4; i + 1 < type.size(); ++i)
                 {
-                    if (!out.empty())
+                    if (type[i] == '(' || type[i] == '<')
+                        ++depth;
+                    else if ((type[i] == ')' || (type[i] == '>' && type[i - 1] != '-')) && depth)
+                        --depth;
+                    else if (type[i] == ',' && !depth)
                     {
-                        out += ": ";
+                        const auto value = type.find_first_not_of(' ', i + 1);
+                        return {{"len", "Int", {}},
+                                {"get", type.substr(value, type.size() - value - 1) + "?",
+                                 type.substr(4, i - 4) + " key"}};
                     }
-                    out += info.type_name;
-                }
-            }
-            else if (!info.qualified.empty())
-            {
-                out.push_back('\n');
-                out += info.qualified;
-            }
-            for (const AttrUse *attr : info.attributes)
-            {
-                if (!attr)
-                {
-                    continue;
-                }
-                out.push_back('\n');
-                out += attribute_text(*attr);
-            }
-            return out;
-        }
-
-        void add_attributes(HoverInfo &info, const std::vector<AttrUse> &attributes)
-        {
-            for (const AttrUse &attr : attributes)
-            {
-                info.attributes.push_back(&attr);
-            }
-        }
-
-        std::string function_signature(const Stmt &fn)
-        {
-            std::string out = fn.type_name.empty() ? "Void" : fn.type_name;
-            out.push_back(' ');
-            out += fn.name;
-            out.push_back('(');
-            for (std::size_t i = 0; i < fn.params.size(); ++i)
-            {
-                if (i > 0)
-                {
-                    out += ", ";
-                }
-                if (!fn.params[i].type_name.empty())
-                {
-                    out += fn.params[i].type_name;
-                    out.push_back(' ');
-                }
-                out += fn.params[i].name;
-            }
-            out.push_back(')');
-            return out;
-        }
-
-        const Expr *smallest_expr(const Expr *expr, std::size_t offset, const Expr *best)
-        {
-            if (!expr)
-            {
-                return best;
-            }
-            if (offset >= expr->start && offset < expr->end)
-            {
-                if (!best || expr->end - expr->start <= best->end - best->start)
-                {
-                    best = expr;
-                }
-            }
-            for (const ExprPtr &child : expr->children)
-            {
-                best = smallest_expr(child.get(), offset, best);
-            }
-            return best;
-        }
-
-        const Expr *expr_at(const std::vector<StmtPtr> &body, std::size_t offset)
-        {
-            const Expr *best = nullptr;
-            for (const StmtPtr &stmt : body)
-            {
-                if (!stmt)
-                {
-                    continue;
-                }
-                best = smallest_expr(stmt->expr.get(), offset, best);
-                best = smallest_expr(stmt->target.get(), offset, best);
-                for (const Param &param : stmt->params)
-                {
-                    best = smallest_expr(param.default_value.get(), offset, best);
-                }
-                const Expr *inner = expr_at(stmt->body, offset);
-                if (inner &&
-                    (!best || inner->end - inner->start <= best->end - best->start))
-                {
-                    best = inner;
-                }
-                const Expr *otherwise = expr_at(stmt->else_body, offset);
-                if (otherwise &&
-                    (!best || otherwise->end - otherwise->start <= best->end - best->start))
-                {
-                    best = otherwise;
-                }
-            }
-            return best;
-        }
-
-        std::string hover_text(const std::string &module_name, const AstModule &ast,
-                               const Module *compiled, const std::string &name,
-                               const std::string &qualifier, std::size_t offset)
-        {
-            const Stmt *enclosing_fn = nullptr;
-            const Stmt *enclosing_class = nullptr;
-            std::function<void(const std::vector<StmtPtr> &)> visit;
-            visit = [&](const std::vector<StmtPtr> &body) {
-                for (const StmtPtr &stmt : body)
-                {
-                    if (!stmt)
-                    {
-                        continue;
-                    }
-                    if (offset >= stmt->start && offset <= stmt->end)
-                    {
-                        if (stmt->kind == StmtKind::FunctionDef ||
-                            stmt->kind == StmtKind::ExternDef)
-                        {
-                            enclosing_fn = stmt.get();
-                        }
-                        else if (stmt->kind == StmtKind::ClassDef)
-                        {
-                            enclosing_class = stmt.get();
-                        }
-                    }
-                    visit(stmt->body);
-                    visit(stmt->else_body);
-                }
-            };
-            visit(ast.items);
-
-            HoverInfo info;
-            auto finish = [&]() { return render_hover(info); };
-            if (qualifier == "self" && enclosing_class)
-            {
-                for (const StmtPtr &member : enclosing_class->body)
-                {
-                    if (!member || member->name != name)
-                    {
-                        continue;
-                    }
-                    info.qualified =
-                        qualify_name(module_name, enclosing_class->name + "." + member->name);
-                    info.type_name = member->type_name;
-                    if (member->kind == StmtKind::FunctionDef)
-                    {
-                        info.signature = function_signature(*member);
-                    }
-                    add_attributes(info, member->attributes);
-                    return finish();
-                }
-            }
-            if (!qualifier.empty() && qualifier != "self")
-            {
-                for (const StmtPtr &item : ast.items)
-                {
-                    if (!item || item->name != qualifier)
-                    {
-                        continue;
-                    }
-                    if (item->kind == StmtKind::EnumDef)
-                    {
-                        for (const std::string &member : item->names)
-                        {
-                            if (member == name)
-                            {
-                                info.qualified =
-                                    qualify_name(module_name, item->name + "." + name);
-                                info.type_name = item->name;
-                                return finish();
-                            }
-                        }
-                    }
-                    if (item->kind == StmtKind::ClassDef)
-                    {
-                        for (const StmtPtr &member : item->body)
-                        {
-                            if (member && member->name == name)
-                            {
-                                info.qualified =
-                                    qualify_name(module_name, item->name + "." + name);
-                                info.type_name = member->type_name;
-                                if (member->kind == StmtKind::FunctionDef)
-                                {
-                                    info.signature = function_signature(*member);
-                                }
-                                add_attributes(info, member->attributes);
-                                return finish();
-                            }
-                        }
-                    }
-                    if (item->kind == StmtKind::StructDef)
-                    {
-                        for (const Param &field : item->params)
-                        {
-                            if (field.name == name)
-                            {
-                                info.qualified =
-                                    qualify_name(module_name, item->name + "." + name);
-                                info.type_name = field.type_name;
-                                add_attributes(info, field.attributes);
-                                return finish();
-                            }
-                        }
-                    }
-                }
-            }
-            if (qualifier.empty() && enclosing_fn)
-            {
-                for (const Param &param : enclosing_fn->params)
-                {
-                    if (param.name == name)
-                    {
-                        info.qualified = qualify_name(
-                            module_name, enclosing_fn->name + "." + param.name);
-                        info.type_name = param.type_name;
-                        add_attributes(info, param.attributes);
-                        return finish();
-                    }
-                }
-                const Stmt *local = nullptr;
-                std::function<void(const std::vector<StmtPtr> &)> find_local;
-                find_local = [&](const std::vector<StmtPtr> &body) {
-                    for (const StmtPtr &stmt : body)
-                    {
-                        if (!stmt || stmt->start > offset)
-                        {
-                            continue;
-                        }
-                        if (stmt->kind == StmtKind::Assign && stmt->name == name)
-                        {
-                            local = stmt.get();
-                        }
-                        find_local(stmt->body);
-                        find_local(stmt->else_body);
-                    }
-                };
-                find_local(enclosing_fn->body);
-                if (local)
-                {
-                    info.qualified =
-                        qualify_name(module_name, enclosing_fn->name + "." + local->name);
-                    info.type_name = local->type_name;
-                    add_attributes(info, local->attributes);
-                    return finish();
-                }
-                if (enclosing_fn->name == name)
-                {
-                    info.qualified = qualify_name(module_name, enclosing_fn->name);
-                    info.type_name = enclosing_fn->type_name;
-                    info.signature = function_signature(*enclosing_fn);
-                    if (compiled)
-                    {
-                        if (const Function *fn = find_function(*compiled, name))
-                        {
-                            info.signature = signature_of(*compiled, *fn);
-                        }
-                    }
-                    add_attributes(info, enclosing_fn->attributes);
-                    return finish();
-                }
-            }
-            if (qualifier.empty())
-            {
-                for (const StmtPtr &item : ast.items)
-                {
-                    if (!item || item->name != name)
-                    {
-                        continue;
-                    }
-                    info.qualified = qualify_name(module_name, item->name);
-                    info.type_name = item->type_name;
-                    if (item->kind == StmtKind::FunctionDef || item->kind == StmtKind::ExternDef)
-                    {
-                        info.signature = function_signature(*item);
-                        if (compiled)
-                        {
-                            if (const Function *fn = find_function(*compiled, name))
-                            {
-                                info.signature = signature_of(*compiled, *fn);
-                            }
-                        }
-                    }
-                    else if (item->kind == StmtKind::ClassDef || item->kind == StmtKind::StructDef ||
-                             item->kind == StmtKind::EnumDef || item->kind == StmtKind::HandleDef)
-                    {
-                        info.type_name = item->name;
-                    }
-                    add_attributes(info, item->attributes);
-                    return finish();
-                }
-            }
-            if (const Expr *expr = expr_at(ast.items, offset))
-            {
-                const std::string kind = literal_type(expr->kind);
-                if (!kind.empty())
-                {
-                    info.type_name = kind;
-                    info.qualified = expr_text(expr);
-                    return finish();
-                }
-            }
-            if (compiled)
-            {
-                if (const Function *fn = find_function(*compiled, name))
-                {
-                    info.signature = signature_of(*compiled, *fn);
-                    info.qualified = fn->name;
-                    return finish();
                 }
             }
             return {};
         }
 
-        int token_type_for(TokenKind kind, const std::string &text, const Module *module)
+        struct Document;
+        struct Symbol
         {
-            if (kind == TokenKind::StringLiteral)
+            Document *document = nullptr;
+            Symbol *parent = nullptr;
+            Document *imported = nullptr;
+            const Stmt *statement = nullptr;
+            const std::vector<AttrUse> *attributes = nullptr;
+            std::string name, qualified, type;
+            Kind kind = Kind::Local;
+            Span name_span, extent, scope;
+            Bytes visible = 0;
+            bool exported = false;
+            bool inferred = false;
+            bool state_namespace = false;
+            std::vector<Symbol *> children;
+        };
+
+        struct Occurrence
+        {
+            Span span;
+            Symbol *symbol = nullptr;
+            bool declaration = false;
+            bool qualified = false;
+        };
+
+        struct Expression
+        {
+            const Expr *expr;
+            std::string type;
+            Symbol *symbol;
+        };
+
+        struct Call
+        {
+            const Expr *expr;
+            Symbol *callee;
+            Bytes first_arg;
+        };
+
+        struct Document
+        {
+            fs::path path;
+            std::string key, uri, name, text;
+            std::optional<std::int64_t> version;
+            bool open = false, disk_present = false;
+            fs::file_time_type mtime{};
+            std::uintmax_t size = 0;
+            Bytes revision = 0;
+            LineIndex lines;
+            LexResult lexed;
+            ParseResult parsed;
+            Diagnostic lex_error;
+            std::vector<const Token *> tokens; // no layout; points into cached lexed tokens
+            std::map<std::string, Document *> dependencies;
+            std::map<std::string, Bytes> analysis_key;
+            SourceAnalysis analysis;
+            std::map<std::string, Symbol *> globals;
+            std::map<std::string, Symbol *> imported_names;
+            std::vector<Symbol *> roots, locals;
+            std::map<Bytes, Occurrence> occurrences;
+            std::map<Bytes, BuiltinMethod> builtin_members;
+            std::set<Bytes> type_tokens;
+            std::vector<Span> annotations;
+            std::vector<Span> loops;
+            std::vector<Expression> expressions;
+            std::vector<Call> calls;
+            Symbol *state_ns = nullptr;
+
+            void parse_text(std::string contents, Bytes serial)
             {
-                return 17;
-            }
-            if (kind == TokenKind::IntLiteral || kind == TokenKind::FloatLiteral)
-            {
-                return 18;
-            }
-            if (kind >= TokenKind::KwDef && kind <= TokenKind::KwAttribute)
-            {
-                return 14;
-            }
-            if (kind == TokenKind::At)
-            {
-                return 19;
-            }
-            if (kind == TokenKind::Identifier && module)
-            {
-                for (const Function &fn : module->functions)
+                text = std::move(contents);
+                revision = serial;
+                lines = LineIndex(text);
+                lexed = lex(text, true);
+                lex_error = {};
+                if (!lexed.ok || !is_valid_utf8(text))
                 {
-                    if (fn.name == text)
+                    lex_error.valid = true;
+                    lex_error.code = "lex-error";
+                    lex_error.message = lexed.ok ? "source is not valid UTF-8" : lexed.message;
+                    lex_error.line = lexed.line;
+                    lex_error.column = lexed.column;
+                    lex_error.start = static_cast<std::uint32_t>(lexed.start);
+                    lex_error.end = static_cast<std::uint32_t>(lexed.end);
+                }
+                parsed = parse(lexed.tokens, true);
+                tokens.clear();
+                for (const Token &token : lexed.tokens)
+                    if (token.kind >= TokenKind::Identifier && token.end > token.start)
+                        tokens.push_back(&token);
+            }
+
+            std::string range(Span span) const
+            {
+                return "{\"start\":" + position_json(lines.position(text, span.start)) +
+                       ",\"end\":" + position_json(lines.position(text, span.end)) + "}";
+            }
+
+            std::string location(Span span) const
+            {
+                return "{\"uri\":" + quote(uri) + ",\"range\":" + range(span) + "}";
+            }
+
+            std::string edit(Span span, std::string_view replacement) const
+            {
+                return "{\"range\":" + range(span) + ",\"newText\":" + quote(replacement) + "}";
+            }
+
+            Bytes token_after(Bytes at) const
+            {
+                return std::lower_bound(tokens.begin(), tokens.end(), at,
+                                        [](const Token *token, Bytes pos) { return token->start < pos; }) -
+                       tokens.begin();
+            }
+
+            const Occurrence *at(Bytes pos) const
+            {
+                auto it = occurrences.upper_bound(pos);
+                if (it == occurrences.begin()) return nullptr;
+                const auto &entry = std::prev(it)->second;
+                return entry.span.contains(pos) ? &entry : nullptr;
+            }
+
+            std::string inferred_type(const Expr &expr) const
+            {
+                auto found = analysis.expression_types.find(&expr);
+                if (found == analysis.expression_types.end()) return {};
+                return type_name(analysis.compilation.module, found->second);
+            }
+
+            const ModuleType *expression_type(const Expr *expr) const
+            {
+                auto found = analysis.expression_types.find(expr);
+                const auto &module = analysis.compilation.module;
+                if (found == analysis.expression_types.end() || !type_index_valid(module, found->second))
+                    return nullptr;
+                return &module.types[found->second.value];
+            }
+        };
+
+        Span span_of(const Token &token)
+        {
+            return {token.start, token.end};
+        }
+        Span name_span(Bytes offset, std::string_view name)
+        {
+            return {offset, offset + name.size()};
+        }
+
+        Span diagnostic_span(const Document &doc, Bytes start, Bytes end, Bytes line, Bytes byte_column)
+        {
+            if (start == 0 && end == 0 && line)
+            {
+                start = doc.lines.compiler_offset(doc.text, line, byte_column);
+                const Bytes i = doc.token_after(start);
+                end = i < doc.tokens.size() && doc.tokens[i]->start == start ? doc.tokens[i]->end : start;
+            }
+            return {start, std::max(start, end)};
+        }
+
+        std::string signature(const Symbol &symbol)
+        {
+            if (!symbol.statement || (!call_kind(symbol.kind) && symbol.kind != Kind::Struct)) return {};
+            const auto &stmt = *symbol.statement;
+            std::string result = symbol.kind == Kind::Attribute ? "@"
+                                 : symbol.kind == Kind::Struct
+                                     ? ""
+                                     : (stmt.type_name.empty() ? "Void" : stmt.type_name) + " ";
+            result += symbol.name + "(";
+            for (Bytes i = 0; i < stmt.params.size(); ++i)
+            {
+                if (i) result += ", ";
+                result += stmt.params[i].type_name + " " + stmt.params[i].name;
+            }
+            return result + ")";
+        }
+
+        class Workspace
+        {
+            Bytes serial = 0;
+            bool dirty = false;
+            std::deque<Symbol> symbols;
+
+            Document &store(const fs::path &path, const std::string &uri)
+            {
+                const auto key = path.empty() ? uri : path_key(path);
+                auto [it, fresh] = documents.try_emplace(key);
+                Document &doc = it->second;
+                if (fresh)
+                {
+                    doc.path = path;
+                    doc.key = key;
+                    doc.uri = uri;
+                    doc.name = path.empty() ? "main" : path_string(path.stem());
+                }
+                return doc;
+            }
+
+            Document *disk(const fs::path &path)
+            {
+                const auto key = path_key(path);
+                auto old = documents.find(key);
+                if (old != documents.end() && old->second.open) return &old->second;
+                std::error_code error;
+                if (!fs::is_regular_file(path, error)) return nullptr;
+                const auto time = fs::last_write_time(path, error);
+                if (error) return nullptr;
+                const auto size = fs::file_size(path, error);
+                if (error) return nullptr;
+                Document &doc = store(path, uri_for_path(path));
+                if (doc.disk_present && doc.mtime == time && doc.size == size) return &doc;
+                std::ifstream input(path, std::ios::binary);
+                if (!input) return nullptr;
+                std::ostringstream buffer;
+                buffer << input.rdbuf();
+                std::string contents = buffer.str();
+                doc.disk_present = true;
+                doc.mtime = time;
+                doc.size = size;
+                if (!doc.revision || contents != doc.text)
+                {
+                    doc.parse_text(std::move(contents), ++serial);
+                    dirty = true;
+                }
+                return &doc;
+            }
+
+            void discover(Document &doc, std::set<Document *> &reachable)
+            {
+                if (!reachable.insert(&doc).second) return;
+                std::map<std::string, Document *> dependencies;
+                for (const auto &stmt : doc.parsed.module.items)
+                {
+                    if (stmt->kind != StmtKind::Import || doc.path.empty()) continue;
+                    Document *dep = disk(doc.path.parent_path() / (stmt->name + ".luc"));
+                    if (dep)
                     {
-                        return 12;
+                        dependencies.emplace(stmt->name, dep);
+                        discover(*dep, reachable);
                     }
                 }
-                for (const ModuleType &type : module->types)
+                dirty |= dependencies != doc.dependencies;
+                doc.dependencies = std::move(dependencies);
+            }
+
+            void compile(Document &doc)
+            {
+                std::map<std::string, Document *> units;
+                std::function<void(const std::string &, Document &)> collect;
+                collect = [&](const std::string &name, Document &unit) {
+                    if (!units.emplace(name, &unit).second) return;
+                    for (auto &[dep_name, dep] : unit.dependencies) collect(dep_name, *dep);
+                };
+                collect(doc.name, doc);
+                std::map<std::string, Bytes> key;
+                for (const auto &[name, unit] : units) key.emplace(unit->key + '\n' + name, unit->revision);
+                if (doc.analysis_key == key) return;
+                doc.analysis_key = std::move(key);
+                doc.analysis = analyze_source(doc.name, [&](const std::string &name) -> ParsedSource {
+                    auto unit = units.find(name);
+                    if (unit == units.end()) return {};
+                    Document &source = *unit->second;
+                    return {source.key, &source.parsed, source.lex_error.valid ? &source.lex_error : nullptr};
+                });
+            }
+
+            static void bind(Document &doc, Span span, Symbol *symbol, bool decl = false,
+                             bool qualified = false)
+            {
+                if (symbol && span.start < span.end)
+                    doc.occurrences[span.start] = {span, symbol, decl, qualified};
+            }
+
+            Symbol *add(Document &doc, Symbol *parent, std::string name, Kind kind, Span at, Span extent,
+                        std::string type = {}, const Stmt *stmt = nullptr,
+                        const std::vector<AttrUse> *attrs = nullptr, bool exported = false)
+            {
+                auto &symbol = symbols.emplace_back();
+                symbol.document = &doc;
+                symbol.parent = parent;
+                symbol.name = std::move(name);
+                symbol.qualified = (parent ? parent->qualified : doc.name) + "." + symbol.name;
+                symbol.kind = kind;
+                symbol.name_span = at;
+                symbol.extent = {std::min(at.start, extent.start), std::max(at.end, extent.end)};
+                symbol.type = std::move(type);
+                symbol.statement = stmt;
+                symbol.attributes = attrs;
+                symbol.exported = exported;
+                bind(doc, at, &symbol, true);
+                if (parent) parent->children.push_back(&symbol);
+                return &symbol;
+            }
+
+            void declare(Document &doc, const Stmt &stmt, Symbol *owner = nullptr)
+            {
+                Kind kind;
+                switch (stmt.kind)
                 {
-                    if (type.name == text)
+                case StmtKind::Import:
+                    kind = Kind::Import;
+                    break;
+                case StmtKind::ClassDef:
+                    kind = Kind::Class;
+                    break;
+                case StmtKind::StructDef:
+                    kind = Kind::Struct;
+                    break;
+                case StmtKind::EnumDef:
+                    kind = Kind::Enum;
+                    break;
+                case StmtKind::HandleDef:
+                    kind = Kind::Type;
+                    break;
+                case StmtKind::AttributeDef:
+                    kind = Kind::Attribute;
+                    break;
+                case StmtKind::State:
+                    kind = owner ? Kind::Field : Kind::State;
+                    break;
+                case StmtKind::FunctionDef:
+                    kind = owner ? Kind::Method : Kind::Function;
+                    break;
+                case StmtKind::ExternDef:
+                    kind = Kind::External;
+                    break;
+                default:
+                    return;
+                }
+                Bytes start = stmt.attributes.empty() ? stmt.start : stmt.attributes.front().start - 1;
+                if (stmt.type_span.end && stmt.type_span.start < start) start = stmt.type_span.start;
+                auto *symbol = add(doc, owner, stmt.name, kind, name_span(stmt.name_start, stmt.name),
+                                   {start, stmt.end}, type_kind(kind) ? stmt.name : stmt.type_name, &stmt,
+                                   &stmt.attributes, stmt.exported || (owner && owner->exported));
+                if (!owner)
+                {
+                    if (kind != Kind::Import || stmt.names.empty())
+                        doc.globals.try_emplace(symbol->name, symbol);
+                    if (kind != Kind::Import) doc.roots.push_back(symbol);
+                }
+                if (kind == Kind::Import)
+                {
+                    auto dep = doc.dependencies.find(stmt.name);
+                    if (dep != doc.dependencies.end()) symbol->imported = dep->second;
+                    symbol->type = "module";
+                }
+                if (kind == Kind::Class)
+                {
+                    for (const auto &member : stmt.body) declare(doc, *member, symbol);
+                }
+                if (kind == Kind::Enum)
+                {
+                    for (Bytes i = 0; i < stmt.names.size() && i < stmt.name_starts.size(); ++i)
                     {
-                        return type.form == TypeForm::Class ? 2 : 1;
+                        const auto span = name_span(stmt.name_starts[i], stmt.names[i]);
+                        const auto *attrs =
+                            i < stmt.member_attributes.size() ? &stmt.member_attributes[i] : nullptr;
+                        add(doc, symbol, stmt.names[i], Kind::EnumMember, span, span, stmt.name, nullptr,
+                            attrs, symbol->exported);
+                    }
+                }
+                if (kind == Kind::Struct || call_kind(kind))
+                {
+                    for (const Param &param : stmt.params)
+                    {
+                        const bool field = kind == Kind::Struct;
+                        const auto span = name_span(param.name_start, param.name);
+                        auto *child = add(doc, symbol, param.name, field ? Kind::Field : Kind::Parameter,
+                                          span, {param.type_span.start, span.end}, param.type_name, nullptr,
+                                          &param.attributes,
+                                          (field || kind == Kind::Attribute) && symbol->exported);
+                        if (!field)
+                        {
+                            child->scope = body_scope(doc, stmt);
+                            doc.locals.push_back(child);
+                        }
+                    }
+                }
+                if (kind == Kind::Method)
+                {
+                    auto *self = add(doc, symbol, "self", Kind::Self, {}, symbol->name_span, owner->name);
+                    self->scope = body_scope(doc, stmt);
+                    doc.locals.push_back(self);
+                }
+            }
+
+            static Symbol *global(const Document &doc, const std::string &name)
+            {
+                auto symbol = doc.globals.find(name);
+                if (symbol != doc.globals.end()) return symbol->second;
+                auto imported = doc.imported_names.find(name);
+                return imported == doc.imported_names.end() ? nullptr : imported->second;
+            }
+
+            static Symbol *local(const Document &doc, const std::string &name, Bytes at)
+            {
+                for (auto it = doc.locals.rbegin(); it != doc.locals.rend(); ++it)
+                    if ((*it)->name == name && (*it)->scope.contains(at) && (*it)->visible <= at) return *it;
+                return nullptr;
+            }
+
+            static Symbol *lookup(const Document &doc, const std::string &name, Bytes at)
+            {
+                if (auto *symbol = local(doc, name, at)) return symbol;
+                if (auto *symbol = global(doc, name)) return symbol;
+                return name == "state" ? doc.state_ns : nullptr;
+            }
+
+            static Symbol *exported(const Document &doc, const std::string &name)
+            {
+                auto symbol = doc.globals.find(name);
+                return symbol != doc.globals.end() && symbol->second->exported ? symbol->second : nullptr;
+            }
+
+            static Symbol *named_type(const Document &doc, const std::string &name)
+            {
+                auto dot = name.find('.');
+                Symbol *symbol = nullptr;
+                if (dot == std::string::npos)
+                    symbol = global(doc, name);
+                else
+                {
+                    const auto mod = name.substr(0, dot);
+                    if (mod == doc.name)
+                        symbol = global(doc, name.substr(dot + 1));
+                    else
+                    {
+                        auto dep = doc.dependencies.find(mod);
+                        if (dep != doc.dependencies.end())
+                            symbol = exported(*dep->second, name.substr(dot + 1));
+                    }
+                }
+                return symbol && type_kind(symbol->kind) ? symbol : nullptr;
+            }
+
+            static std::map<std::string, Symbol *> members(Symbol *receiver)
+            {
+                std::map<std::string, Symbol *> result;
+                if (!receiver) return result;
+                if (receiver->kind == Kind::Import)
+                {
+                    if (receiver->imported)
+                    {
+                        for (const auto &[name, symbol] : receiver->imported->globals)
+                        {
+                            if (receiver->state_namespace ? symbol->kind == Kind::State
+                                                          : symbol->exported && symbol->kind != Kind::State)
+                                result.emplace(name, symbol);
+                        }
+                        if (!receiver->state_namespace) result.emplace("state", receiver->imported->state_ns);
+                    }
+                    return result;
+                }
+                std::set<Symbol *> seen;
+                for (auto *type = receiver; type && seen.insert(type).second;)
+                {
+                    for (auto *child : type->children)
+                        if (child->kind == Kind::Field || child->kind == Kind::Method ||
+                            child->kind == Kind::EnumMember)
+                            result.try_emplace(child->name, child);
+                    type = type->kind == Kind::Class && type->statement
+                               ? named_type(*type->document, type->statement->type_name)
+                               : nullptr;
+                }
+                return result;
+            }
+
+            static Symbol *member(Symbol *receiver, const std::string &name)
+            {
+                auto choices = members(receiver);
+                auto result = choices.find(name);
+                return result == choices.end() ? nullptr : result->second;
+            }
+
+            static Span body_scope(const Document &doc, const Stmt &stmt)
+            {
+                return {stmt.start, stmt.end + (stmt.end == doc.text.size() ? 1u : 0u)};
+            }
+
+            void import_names(Document &doc)
+            {
+                for (const auto &item : doc.parsed.module.items)
+                {
+                    if (item->kind != StmtKind::Import || item->names.empty()) continue;
+                    auto dep = doc.dependencies.find(item->name);
+                    if (dep == doc.dependencies.end()) continue;
+                    for (Bytes i = 0; i < item->names.size() && i < item->name_starts.size(); ++i)
+                    {
+                        const auto &name = item->names[i];
+                        if (auto *target = exported(*dep->second, name))
+                        {
+                            doc.imported_names.emplace(name, target);
+                            bind(doc, name_span(item->name_starts[i], name), target, false, true);
+                        }
                     }
                 }
             }
-            return -1;
+
+            void type_uses(Document &doc, TypeSpan type)
+            {
+                if (type.start >= type.end) return;
+                doc.annotations.push_back({type.start, type.end});
+                for (Bytes i = doc.token_after(type.start);
+                     i < doc.tokens.size() && doc.tokens[i]->start < type.end; ++i)
+                {
+                    const auto &token = *doc.tokens[i];
+                    if (i + 2 < doc.tokens.size() && doc.tokens[i + 1]->kind == TokenKind::Dot &&
+                        doc.tokens[i + 2]->start < type.end)
+                    {
+                        const auto &part = *doc.tokens[i + 2];
+                        auto *ns = global(doc, token.text);
+                        if (ns && ns->kind == Kind::Import)
+                        {
+                            bind(doc, span_of(token), ns);
+                            auto *target = member(ns, part.text);
+                            if (target && type_kind(target->kind))
+                                bind(doc, span_of(part), target, false, true);
+                        }
+                        i += 2;
+                    }
+                    else if (auto *target = named_type(doc, token.text))
+                        bind(doc, span_of(token), target);
+                    else if (primitive(token.text))
+                        doc.type_tokens.insert(token.start);
+                }
+            }
+
+            Expression expression(Document &doc, const Expr &expr, Symbol *function)
+            {
+                Expression info{&expr, doc.inferred_type(expr), nullptr};
+                std::vector<Expression> children;
+                if (expr.kind == ExprKind::Lambda)
+                {
+                    const auto *type = doc.expression_type(&expr);
+                    for (Bytes i = 0; i < expr.names.size() && i < expr.name_starts.size(); ++i)
+                    {
+                        auto span = name_span(expr.name_starts[i], expr.names[i]);
+                        auto *param =
+                            add(doc, function, expr.names[i], Kind::Parameter, span, span,
+                                type && type->form == TypeForm::Function && i + 1 < type->children.size()
+                                    ? type_name(doc.analysis.compilation.module, type->children[i])
+                                    : "");
+                        param->scope = {expr.start, expr.end};
+                        param->visible = expr.start;
+                        doc.locals.push_back(param);
+                    }
+                }
+                for (const auto &child : expr.children) children.push_back(expression(doc, *child, function));
+                if (expr.kind == ExprKind::Name || (expr.kind == ExprKind::Call && !expr.text.empty()))
+                {
+                    info.symbol = lookup(doc, expr.text, expr.start);
+                    if (!info.symbol && expr.text == "super" && function && function->parent)
+                        info.symbol = named_type(doc, function->parent->statement->type_name);
+                    else
+                        bind(doc, name_span(expr.start, expr.text), info.symbol);
+                }
+                else if (expr.kind == ExprKind::Member && !children.empty())
+                {
+                    const auto &base = children.front();
+                    auto *receiver = receiver_for(doc, base);
+                    if (base.symbol == receiver && receiver &&
+                        (receiver->kind == Kind::Class || receiver->kind == Kind::Struct) &&
+                        (base.expr->kind == ExprKind::Name || base.expr->kind == ExprKind::Member))
+                        receiver = nullptr; // a class or struct name is not an instance
+                    info.symbol = member(receiver, expr.text);
+                    const Bytes name_start = expr.end - expr.text.size();
+                    bind(doc, name_span(name_start, expr.text), info.symbol, false, true);
+                    if (!info.symbol)
+                        for (auto method : builtin_methods(base.type))
+                            if (method.name == expr.text)
+                                doc.builtin_members.insert_or_assign(name_start, std::move(method));
+                }
+                if (expr.kind == ExprKind::Call)
+                {
+                    Symbol *callee =
+                        expr.text.empty() && !children.empty() ? children[0].symbol : info.symbol;
+                    if (auto *init = callee && callee->kind == Kind::Class ? member(callee, "init") : nullptr)
+                        callee = init;
+                    if (callee && (call_kind(callee->kind) || callee->kind == Kind::Struct))
+                        doc.calls.push_back({&expr, callee, expr.text.empty() ? 1u : 0u});
+                    if (info.type.empty())
+                    {
+                        if (auto *target =
+                                expr.text.empty() && !children.empty() ? children[0].symbol : info.symbol)
+                            info.type = target->type;
+                    }
+                }
+                else if (info.type.empty())
+                {
+                    if (info.symbol) info.type = info.symbol->type;
+                    if (expr.kind == ExprKind::Group && !children.empty())
+                    {
+                        info.type = children[0].type;
+                        info.symbol = children[0].symbol;
+                    }
+                    if (expr.kind == ExprKind::IntLiteral) info.type = "Int";
+                    if (expr.kind == ExprKind::FloatLiteral) info.type = "Float";
+                    if (expr.kind == ExprKind::StringLiteral) info.type = "String";
+                    if (expr.kind == ExprKind::BoolLiteral) info.type = "Bool";
+                    if (expr.kind == ExprKind::NoneLiteral) info.type = "None";
+                }
+                if (expr.start < expr.end) doc.expressions.push_back(info);
+                return info;
+            }
+
+            static Symbol *receiver_for(const Document &doc, const Expression &base)
+            {
+                if (base.symbol && (base.symbol->kind == Kind::Import || type_kind(base.symbol->kind)))
+                    return base.symbol;
+                if (auto *type = named_type(doc, base.type)) return type;
+                return base.symbol ? named_type(*base.symbol->document, base.symbol->type) : nullptr;
+            }
+
+            void attributes(Document &doc, const std::vector<AttrUse> &attrs, Symbol *function)
+            {
+                for (const auto &attr : attrs)
+                {
+                    Bytes i = doc.token_after(attr.start);
+                    Symbol *target = nullptr;
+                    if (i < doc.tokens.size())
+                    {
+                        const auto &token = *doc.tokens[i];
+                        target = global(doc, token.text);
+                        if (target && target->kind == Kind::Import && i + 2 < doc.tokens.size() &&
+                            doc.tokens[i + 1]->kind == TokenKind::Dot)
+                        {
+                            bind(doc, span_of(token), target);
+                            i += 2;
+                            target = member(target, doc.tokens[i]->text);
+                        }
+                        if (target && target->kind == Kind::Attribute)
+                            bind(doc, span_of(*doc.tokens[i]), target, false,
+                                 i != doc.token_after(attr.start));
+                        else
+                            target = nullptr;
+                    }
+                    for (const auto &arg : attr.args)
+                    {
+                        if (!arg.expr) continue;
+                        if (target && !arg.name.empty())
+                        {
+                            auto at = doc.token_after(arg.expr->start);
+                            if (at >= 2 && doc.tokens[at - 1]->kind == TokenKind::Colon)
+                                for (auto *param : target->children)
+                                    if (param->name == arg.name)
+                                        bind(doc, span_of(*doc.tokens[at - 2]), param, false, true);
+                        }
+                        expression(doc, *arg.expr, function);
+                    }
+                }
+            }
+
+            void visit(Document &doc, const Stmt &stmt, Symbol *function = nullptr, Span scope = {})
+            {
+                if (stmt.kind == StmtKind::FunctionDef || stmt.kind == StmtKind::ExternDef)
+                {
+                    if (const auto *occ = doc.at(stmt.name_start))
+                    {
+                        function = occ->symbol;
+                        scope = body_scope(doc, stmt);
+                    }
+                }
+                type_uses(doc, stmt.type_span);
+                attributes(doc, stmt.attributes, function);
+                for (const auto &param : stmt.params)
+                {
+                    type_uses(doc, param.type_span);
+                    attributes(doc, param.attributes, function);
+                    if (param.default_value) expression(doc, *param.default_value, function);
+                }
+                for (const auto &attrs : stmt.member_attributes) attributes(doc, attrs, function);
+                std::string type = stmt.type_name;
+                if (stmt.expr)
+                {
+                    auto inferred = expression(doc, *stmt.expr, function).type;
+                    if (type.empty()) type = std::move(inferred);
+                }
+                if (stmt.target) expression(doc, *stmt.target, function);
+
+                if (function && stmt.kind == StmtKind::Assign && !stmt.target)
+                {
+                    auto assign = [&](const std::string &name, Span name_at, std::string assigned_type) {
+                        auto *symbol = lookup(doc, name, name_at.start);
+                        if (!symbol || (symbol->kind != Kind::State && symbol->kind != Kind::Local &&
+                                        symbol->kind != Kind::Parameter && symbol->kind != Kind::Self))
+                        {
+                            symbol = add(doc, function, name, Kind::Local, name_at, {stmt.start, stmt.end},
+                                         std::move(assigned_type), &stmt, &stmt.attributes);
+                            symbol->inferred = !stmt.has_type && !symbol->type.empty();
+                            symbol->visible = stmt.end;
+                            symbol->scope = scope;
+                            doc.locals.push_back(symbol);
+                        }
+                        else
+                            bind(doc, name_at, symbol);
+                    };
+                    if (stmt.names.empty())
+                        assign(stmt.name, name_span(stmt.name_start, stmt.name), type);
+                    else
+                    {
+                        const auto *tuple = doc.expression_type(stmt.expr.get());
+                        for (Bytes i = 0; i < stmt.names.size() && i < stmt.name_starts.size(); ++i)
+                            assign(stmt.names[i], name_span(stmt.name_starts[i], stmt.names[i]),
+                                   tuple && tuple->form == TypeForm::Tuple && i < tuple->children.size()
+                                       ? type_name(doc.analysis.compilation.module, tuple->children[i])
+                                       : "");
+                    }
+                }
+                if (function && stmt.kind == StmtKind::For)
+                {
+                    scope = body_scope(doc, stmt);
+                    const Expr *iterated = stmt.expr.get();
+                    const bool numeric =
+                        iterated && iterated->kind == ExprKind::Call && iterated->text == "range";
+                    if (iterated && iterated->kind == ExprKind::Call && iterated->text == "enumerate" &&
+                        iterated->children.size() == 1)
+                        iterated = iterated->children.front().get();
+                    const auto *collection = doc.expression_type(iterated);
+                    const bool pair = stmt.names.size() == 2;
+                    for (Bytes i = 0; i < stmt.names.size() && i < stmt.name_starts.size(); ++i)
+                    {
+                        auto at = name_span(stmt.name_starts[i], stmt.names[i]);
+                        std::string element;
+                        if (numeric)
+                            element = "Int";
+                        else if (collection && collection->form == TypeForm::Array &&
+                                 !collection->children.empty())
+                            element = pair && i == 0 ? "Int"
+                                                     : type_name(doc.analysis.compilation.module,
+                                                                 collection->children.front());
+                        else if (collection && collection->form == TypeForm::Map &&
+                                 i < collection->children.size())
+                            element = type_name(doc.analysis.compilation.module, collection->children[i]);
+                        else if (iterated && doc.inferred_type(*iterated) == "String")
+                            element = pair && i == 0 ? "Int" : "String";
+                        auto *symbol =
+                            add(doc, function, stmt.names[i], Kind::Local, at, at, std::move(element));
+                        symbol->scope = scope;
+                        symbol->visible = stmt.expr ? stmt.expr->end : at.end;
+                        doc.locals.push_back(symbol);
+                    }
+                }
+                if (stmt.kind == StmtKind::For || stmt.kind == StmtKind::While)
+                    doc.loops.push_back({stmt.expr ? stmt.expr->end : stmt.start, stmt.end});
+                for (const auto &child : stmt.body) visit(doc, *child, function, scope);
+                for (const auto &child : stmt.else_body) visit(doc, *child, function, scope);
+            }
+
+            void index()
+            {
+                symbols.clear();
+                for (auto &[key, doc] : documents)
+                {
+                    doc.globals.clear();
+                    doc.imported_names.clear();
+                    doc.roots.clear();
+                    doc.locals.clear();
+                    doc.occurrences.clear();
+                    doc.builtin_members.clear();
+                    doc.type_tokens.clear();
+                    doc.annotations.clear();
+                    doc.loops.clear();
+                    doc.expressions.clear();
+                    doc.calls.clear();
+                    doc.state_ns = add(doc, nullptr, "state", Kind::Import, {}, {}, "namespace");
+                    doc.state_ns->state_namespace = true;
+                    doc.state_ns->imported = &doc;
+                    for (const auto &stmt : doc.parsed.module.items) declare(doc, *stmt);
+                }
+                for (auto &[key, doc] : documents) import_names(doc);
+                for (auto &[key, doc] : documents)
+                    for (const auto &stmt : doc.parsed.module.items) visit(doc, *stmt);
+            }
+
+          public:
+            std::map<std::string, Document> documents;
+
+            Document *get(const std::string &uri)
+            {
+                auto path = path_for_uri(uri);
+                auto found = documents.find(path.empty() ? uri : path_key(path));
+                return found == documents.end() ? nullptr : &found->second;
+            }
+
+            void open(const std::string &uri, std::string text, std::optional<std::int64_t> version)
+            {
+                auto &doc = store(path_for_uri(uri), uri);
+                doc.open = true;
+                doc.disk_present = false;
+                doc.uri = uri;
+                doc.version = version;
+                doc.parse_text(std::move(text), ++serial);
+                dirty = true;
+            }
+
+            bool change(Document &doc, const Json &changes, std::optional<std::int64_t> version)
+            {
+                if (!doc.open || changes.kind != Json::Kind::Array ||
+                    (version && doc.version && *version <= *doc.version))
+                    return false;
+                std::string text = doc.text;
+                for (const auto &change : changes.items)
+                {
+                    if (change["text"].kind != Json::Kind::String) return false;
+                    const auto &range = change["range"];
+                    if (range.kind == Json::Kind::Null)
+                        text = change["text"].text;
+                    else
+                    {
+                        LineIndex index(text);
+                        auto start = index.offset(text, range["start"]),
+                             end = index.offset(text, range["end"]);
+                        if (!start || !end || *end < *start) return false;
+                        text.replace(*start, *end - *start, change["text"].text);
+                    }
+                }
+                if (version) doc.version = version;
+                if (text != doc.text)
+                {
+                    doc.parse_text(std::move(text), ++serial);
+                    dirty = true;
+                }
+                return true;
+            }
+
+            void close(Document &doc)
+            {
+                doc.open = false;
+                doc.version.reset();
+                if (!doc.path.empty()) doc.uri = uri_for_path(doc.path);
+                dirty = true;
+            }
+
+            bool refresh()
+            {
+                std::set<Document *> reachable;
+                for (auto &[key, doc] : documents)
+                    if (doc.open) discover(doc, reachable);
+                for (auto it = documents.begin(); it != documents.end();)
+                {
+                    if (!reachable.count(&it->second))
+                    {
+                        it = documents.erase(it);
+                        dirty = true;
+                    }
+                    else
+                        ++it;
+                }
+                if (!dirty) return false;
+                for (auto &[key, doc] : documents) compile(doc);
+                index();
+                dirty = false;
+                return true;
+            }
+
+            static Symbol *resolve(const Document &doc, const Token &token)
+            {
+                if (const auto *occ = doc.at(token.start)) return occ->symbol;
+                const auto i = doc.token_after(token.start);
+                if (i && doc.tokens[i - 1]->kind == TokenKind::Dot)
+                    return member(receiver_before(doc, i - 1), token.text);
+                return lookup(doc, token.text, token.start);
+            }
+
+            static Symbol *receiver_before(const Document &doc, Bytes dot_index)
+            {
+                if (dot_index == 0) return nullptr;
+                const auto &prior = *doc.tokens[dot_index - 1];
+                // Choose the receiver expression that ends just before the
+                // dot, including nested calls and indexed expressions.
+                const Expression *best = nullptr;
+                for (const auto &info : doc.expressions)
+                    if (info.expr->end == prior.end && (!best || info.expr->start < best->expr->start))
+                        best = &info;
+                if (best)
+                    if (auto *type = receiver_for(doc, *best)) return type;
+                if (prior.kind != TokenKind::Identifier && prior.kind != TokenKind::KwState)
+                {
+                    if (prior.kind != TokenKind::RParen) return nullptr;
+                    // When a trailing dot prevented parsing the statement,
+                    // recover the receiver of an otherwise complete call.
+                    Bytes depth = 1, i = dot_index - 1;
+                    while (i > 0 && depth)
+                    {
+                        --i;
+                        if (doc.tokens[i]->kind == TokenKind::RParen) ++depth;
+                        if (doc.tokens[i]->kind == TokenKind::LParen) --depth;
+                    }
+                    if (depth || !i || doc.tokens[i - 1]->kind != TokenKind::Identifier) return nullptr;
+                    auto *callee = resolve(doc, *doc.tokens[i - 1]);
+                    if (!callee) return nullptr;
+                    return type_kind(callee->kind) ? callee : named_type(*callee->document, callee->type);
+                }
+                // A trailing '.' may have prevented creation of any AST
+                // for this statement. Resolve its identifier chain instead.
+                if (auto *symbol = resolve(doc, prior))
+                {
+                    if (symbol->kind == Kind::Import || type_kind(symbol->kind)) return symbol;
+                    return named_type(*symbol->document, symbol->type);
+                }
+                return nullptr;
+            }
+
+            static std::string receiver_type_before(const Document &doc, Bytes dot_index)
+            {
+                if (!dot_index) return {};
+                const Token &token = *doc.tokens[dot_index - 1];
+                const Expression *best = nullptr;
+                for (const auto &info : doc.expressions)
+                    if (!info.type.empty() && info.expr->end == token.end &&
+                        (!best || info.expr->start < best->expr->start))
+                        best = &info;
+                if (best) return best->type;
+                if (token.kind == TokenKind::StringLiteral) return "String";
+                if (token.kind == TokenKind::Identifier)
+                    if (auto *symbol = resolve(doc, token); symbol && !call_kind(symbol->kind))
+                        return symbol->type;
+                return {};
+            }
+
+            static std::map<std::string, Symbol *> completions(const Document &doc, Bytes at,
+                                                               std::optional<Bytes> dot)
+            {
+                if (dot)
+                {
+                    auto result = members(receiver_before(doc, *dot));
+                    if (*dot > 0)
+                    {
+                        const Token &prior = *doc.tokens[*dot - 1];
+                        if (prior.kind == TokenKind::Identifier)
+                        {
+                            const auto *direct = resolve(doc, prior);
+                            if (direct && (direct->kind == Kind::Class || direct->kind == Kind::Struct))
+                                return {};
+                        }
+                    }
+                    const auto *self = local(doc, "self", at);
+                    const auto *owner = self && self->parent ? self->parent->parent : nullptr;
+                    for (auto it = result.begin(); it != result.end();)
+                    {
+                        const Symbol &symbol = *it->second;
+                        if (symbol.kind == Kind::Method && symbol.name == "init")
+                            it = result.erase(it);
+                        else if (symbol.kind == Kind::Field && symbol.parent->kind == Kind::Class &&
+                                 !subclass_of(owner, symbol.parent))
+                            it = result.erase(it);
+                        else
+                            ++it;
+                    }
+                    return result;
+                }
+                std::map<std::string, Symbol *> result = doc.imported_names;
+                for (const auto &[name, symbol] : doc.globals) result[name] = symbol;
+                for (auto *symbol : doc.locals)
+                    if (symbol->scope.contains(at) && symbol->visible <= at) result[symbol->name] = symbol;
+                return result;
+            }
+
+            static Symbol *visible(const Document &doc, const std::string &name, Bytes at)
+            {
+                return lookup(doc, name, at);
+            }
+
+            static bool subclass_of(const Symbol *candidate, const Symbol *base)
+            {
+                std::set<const Symbol *> visited;
+                for (auto *type = candidate;
+                     type && type->kind == Kind::Class && visited.insert(type).second;)
+                {
+                    if (type == base) return true;
+                    type =
+                        type->statement ? named_type(*type->document, type->statement->type_name) : nullptr;
+                }
+                return false;
+            }
+
+            static bool member_collision(Symbol &symbol, const std::string &name)
+            {
+                if (!symbol.parent) return false;
+                if (auto *other = member(symbol.parent, name); other && other != &symbol) return true;
+                // Also avoid introducing an override or disconnecting one.
+                if (symbol.parent->kind != Kind::Class) return false;
+                auto *base = named_type(*symbol.parent->document, symbol.parent->statement->type_name);
+                return member(base, symbol.name) || member(base, name);
+            }
+        };
+
+        Span diag_range(const Document &doc, const Diagnostic &diag)
+        {
+            return diagnostic_span(doc, diag.start, diag.end, diag.line, diag.column);
+        }
+
+        std::string related(const Document &doc, Span span, std::string_view message)
+        {
+            return "{\"location\":" + doc.location(span) + ",\"message\":" + quote(message) + "}";
+        }
+
+        std::string diagnostic_json(const Document &doc, const Diagnostic &diag, const Workspace &workspace)
+        {
+            const Document *origin = &doc;
+            auto source = workspace.documents.find(diag.source_name);
+            if (source != workspace.documents.end()) origin = &source->second;
+            Span span = diag_range(doc, diag);
+            std::string message = diag.message;
+            std::string notes = "[";
+            if (origin != &doc)
+            {
+                span = {};
+                // Attach dependency errors to the importing declaration instead
+                // of placing a foreign byte offset in the current document.
+                for (const auto &stmt : doc.parsed.module.items)
+                {
+                    if (stmt->kind != StmtKind::Import) continue;
+                    auto dep = doc.dependencies.find(stmt->name);
+                    if (dep == doc.dependencies.end()) continue;
+                    if (dep->second == origin || span.end == 0)
+                        span = name_span(stmt->name_start, stmt->name);
+                    if (dep->second == origin) break;
+                }
+                message = origin->name + ": " + message;
+                append_item(notes, related(*origin, diag_range(*origin, diag), diag.message));
+            }
+            if (!diag.explanation.empty()) message += "\n" + diag.explanation;
+            for (const auto &note : diag.notes)
+                append_item(notes,
+                            related(*origin,
+                                    diagnostic_span(*origin, note.start, note.end, note.line, note.column),
+                                    note.label));
+            std::string out = "{\"range\":" + doc.range(span) +
+                              ",\"severity\":" + (diag.severity == "warning" ? "2" : "1") +
+                              ",\"source\":\"lucid\",\"message\":" + quote(message) +
+                              ",\"code\":" + quote(diag.code);
+            if (notes.size() > 1) out += ",\"relatedInformation\":" + notes + "]";
+            if (origin == &doc && !diag.suggestions.empty())
+            {
+                std::string edits = "[";
+                for (const auto &edit : diag.suggestions)
+                    append_item(edits, doc.edit({edit.start, edit.end}, edit.replacement));
+                out += ",\"data\":{\"suggestions\":" + edits + "]}";
+            }
+            return out + "}";
+        }
+
+        void publish(std::ostream &out, const Workspace &workspace, const Document &doc, bool closed = false)
+        {
+            std::string items = "[";
+            if (!closed)
+            {
+                for (const auto &diag : doc.analysis.compilation.diagnostics)
+                    append_item(items, diagnostic_json(doc, diag, workspace));
+                for (const auto &warning : doc.analysis.compilation.warnings)
+                    if (warning.source_name == doc.key)
+                        append_item(items, diagnostic_json(doc, warning, workspace));
+            }
+            std::string params = "{\"uri\":" + quote(doc.uri);
+            if (!closed && doc.version) params += ",\"version\":" + std::to_string(*doc.version);
+            send(out, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                      "\"params\":" +
+                          params + ",\"diagnostics\":" + items + "]}}");
+        }
+
+        const Expression *expression_at(const Document &doc, Bytes at)
+        {
+            const Expression *best = nullptr;
+            for (const auto &info : doc.expressions)
+                if (Span{info.expr->start, info.expr->end}.contains(at) &&
+                    (!best || info.expr->end - info.expr->start < best->expr->end - best->expr->start))
+                    best = &info;
+            return best;
+        }
+
+        std::string attribute_text(const Document &doc, const AttrUse &attr)
+        {
+            std::string result = "@" + attr.name + "(";
+            for (Bytes i = 0; i < attr.args.size(); ++i)
+            {
+                if (i) result += ", ";
+                const auto &arg = attr.args[i];
+                if (!arg.name.empty()) result += arg.name + ": ";
+                if (arg.expr && arg.expr->end <= doc.text.size())
+                    result += doc.text.substr(arg.expr->start, arg.expr->end - arg.expr->start);
+            }
+            return result + ")";
+        }
+
+        std::string hover(const Document &doc, Bytes at)
+        {
+            Span span;
+            std::string content;
+            if (const auto *occ = doc.at(at))
+            {
+                const auto &symbol = *occ->symbol;
+                span = occ->span;
+                content = signature(symbol);
+                if (!content.empty())
+                    content += "\n" + symbol.qualified;
+                else
+                {
+                    content = symbol.qualified;
+                    if (!symbol.type.empty()) content += ": " + symbol.type;
+                }
+                if (symbol.attributes)
+                    for (const auto &attr : *symbol.attributes)
+                        content += "\n" + attribute_text(*symbol.document, attr);
+            }
+            else if (const auto *info = expression_at(doc, at); info && !info->type.empty())
+            {
+                span = {info->expr->start, info->expr->end};
+                content = doc.text.substr(span.start, span.end - span.start) + ": " + info->type;
+            }
+            else
+            {
+                auto i = doc.token_after(at + 1);
+                if (i && span_of(*doc.tokens[i - 1]).contains(at))
+                {
+                    const Token &token = *doc.tokens[i - 1];
+                    auto builtin = doc.builtin_members.find(token.start);
+                    if (builtin != doc.builtin_members.end())
+                    {
+                        span = span_of(token);
+                        content = builtin->second.signature();
+                    }
+                    else if (doc.type_tokens.count(token.start))
+                    {
+                        span = span_of(token);
+                        content = token.text;
+                    }
+                }
+            }
+            if (content.empty()) return "null";
+            return "{\"contents\":{\"kind\":\"plaintext\",\"value\":" + quote(content) +
+                   "},\"range\":" + doc.range(span) + "}";
+        }
+
+        std::string definition(const Document &doc, Bytes at)
+        {
+            const auto *occ = doc.at(at);
+            if (!occ) return "null";
+            const Symbol &symbol = *occ->symbol;
+            if (symbol.state_namespace) return "null";
+            if (symbol.kind == Kind::Import && occ->declaration && symbol.imported)
+                return symbol.imported->location({});
+            if (symbol.kind == Kind::Self && symbol.parent && symbol.parent->parent)
+                return symbol.document->location(symbol.parent->parent->name_span);
+            return symbol.document->location(symbol.name_span);
+        }
+
+        bool ident_char(char c)
+        {
+            return ('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') || c == '_';
+        }
+
+        int completion_kind(Kind kind)
+        {
+            switch (kind)
+            {
+            case Kind::Import:
+                return 9;
+            case Kind::Type:
+            case Kind::Class:
+                return 7;
+            case Kind::Struct:
+                return 22;
+            case Kind::Enum:
+                return 13;
+            case Kind::EnumMember:
+                return 20;
+            case Kind::Field:
+                return 5;
+            case Kind::Attribute:
+                return 3;
+            case Kind::Function:
+            case Kind::External:
+                return 3;
+            case Kind::Method:
+                return 2;
+            default:
+                return 6;
+            }
+        }
+
+        bool in_comment(const Document &doc, Bytes at)
+        {
+            return std::any_of(doc.lexed.comments.begin(), doc.lexed.comments.end(),
+                               [&](const Token &token) { return token.start <= at && at <= token.end; });
+        }
+
+        std::string completion(const Document &doc, Bytes at)
+        {
+            if (in_comment(doc, at)) return "[]";
+            Bytes start = at, end = at;
+            while (start && ident_char(doc.text[start - 1])) --start;
+            while (end < doc.text.size() && ident_char(doc.text[end])) ++end;
+            const auto token_index = doc.token_after(start);
+            const Token *prev = token_index ? doc.tokens[token_index - 1] : nullptr;
+            if (prev && prev->kind == TokenKind::StringLiteral && span_of(*prev).contains(at)) return "[]";
+            std::optional<Bytes> dot;
+            const auto pos = doc.lines.position(doc.text, at);
+            const Bytes line_start = doc.lines.starts[pos.line];
+            const bool same_line = prev && prev->start >= line_start;
+            if (same_line && prev->kind == TokenKind::Dot) dot = token_index - 1;
+            const bool decorator = same_line && prev->kind == TokenKind::At;
+            const bool import_site =
+                same_line && (prev->kind == TokenKind::KwImport || prev->kind == TokenKind::KwFrom);
+            bool type_site =
+                same_line && (prev->kind == TokenKind::Arrow || prev->kind == TokenKind::KwExtern ||
+                              prev->kind == TokenKind::KwConst);
+            for (const auto &span : doc.annotations) type_site |= span.start <= start && start <= span.end;
+
+            bool in_function = false, in_class = false;
+            for (const auto *root : doc.roots)
+            {
+                if (!root->extent.contains(at) && !(at == doc.text.size() && root->extent.end == at))
+                    continue;
+                in_function |= root->kind == Kind::Function &&
+                               doc.lines.position(doc.text, root->name_span.start).line < pos.line;
+                in_class |= root->kind == Kind::Class || root->kind == Kind::Struct;
+                for (const auto *child : root->children)
+                    in_function |=
+                        child->kind == Kind::Method &&
+                        (child->extent.contains(at) || (at == doc.text.size() && child->extent.end == at)) &&
+                        doc.lines.position(doc.text, child->name_span.start).line < pos.line;
+            }
+            const bool line_head = std::all_of(doc.text.begin() + line_start, doc.text.begin() + start,
+                                               [](char c) { return c == ' ' || c == '\t'; });
+            type_site |= line_head && in_class && !in_function;
+            if (!in_function && same_line)
+            {
+                // Incomplete parameter lists don't necessarily have AST
+                // nodes yet. Recognize declaration headers from the lexer.
+                const Bytes first = doc.token_after(line_start);
+                bool initializer = false, declaration_params = false, default_value = false;
+                for (Bytes i = first; i < token_index; ++i)
+                {
+                    switch (doc.tokens[i]->kind)
+                    {
+                    case TokenKind::Assign:
+                        if (!declaration_params)
+                            initializer = true;
+                        else
+                            default_value = true;
+                        break;
+                    case TokenKind::LParen:
+                        if (!initializer && i >= first + 2 &&
+                            doc.tokens[i - 1]->kind == TokenKind::Identifier)
+                            declaration_params = true;
+                        break;
+                    case TokenKind::RParen:
+                        declaration_params = false;
+                        break;
+                    case TokenKind::Comma:
+                        default_value = false;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                type_site |= declaration_params && !default_value &&
+                             (prev->kind == TokenKind::LParen || prev->kind == TokenKind::Comma ||
+                              prev->kind == TokenKind::Colon);
+            }
+            std::string result = "[";
+            std::set<std::string> seen;
+            auto add = [&](std::string label, int kind, const std::string &detail) {
+                if (!seen.insert(label).second) return;
+                append_item(result, "{\"label\":" + quote(label) + ",\"kind\":" + std::to_string(kind) +
+                                        ",\"detail\":" + quote(detail) +
+                                        ",\"textEdit\":" + doc.edit({start, end}, label) + "}");
+            };
+            const auto choices = Workspace::completions(doc, at, dot);
+            for (const auto &[name, symbol] : choices)
+            {
+                if (import_site && symbol->kind != Kind::Import) continue;
+                if (decorator && symbol->kind != Kind::Attribute && symbol->kind != Kind::Import) continue;
+                if (!decorator && symbol->kind == Kind::Attribute && !dot) continue;
+                if (type_site && !type_kind(symbol->kind) && symbol->kind != Kind::Import) continue;
+                if (!dot && line_head && !in_function && !decorator && !type_kind(symbol->kind) &&
+                    symbol->kind != Kind::Import)
+                    continue;
+                if (!dot && !type_site && !in_function && !in_class && !line_head &&
+                    (symbol->kind == Kind::Local || symbol->kind == Kind::Parameter))
+                    continue;
+                auto detail = signature(*symbol);
+                add(name, completion_kind(symbol->kind), detail.empty() ? symbol->type : detail);
+            }
+            if (dot && !type_site)
+                for (const auto &method : builtin_methods(Workspace::receiver_type_before(doc, *dot)))
+                    add(method.name, 2, method.signature());
+            if (!dot && !decorator && !import_site)
+            {
+                if (type_site || line_head)
+                    for (const char *name :
+                         {"Int", "Float", "Bool", "String", "Void", "Array", "Map", "Result"})
+                        add(name, 7, "built-in type");
+                if (!type_site)
+                {
+                    auto keyword = [&](const char *name) { add(name, 14, "keyword"); };
+                    if (in_function)
+                    {
+                        if (line_head)
+                        {
+                            for (const char *name :
+                                 {"if", "while", "for", "return", "pass", "assert", "wait"})
+                                keyword(name);
+                            if (std::any_of(doc.loops.begin(), doc.loops.end(),
+                                            [&](Span span) { return span.contains(at); }))
+                            {
+                                keyword("break");
+                                keyword("continue");
+                            }
+                        }
+                        else if (prev &&
+                                 (prev->kind == TokenKind::KwReturn || prev->kind == TokenKind::KwIf ||
+                                  prev->kind == TokenKind::KwWhile || prev->kind == TokenKind::Assign ||
+                                  prev->kind == TokenKind::LParen || prev->kind == TokenKind::Comma))
+                            for (const char *name : {"True", "False", "None", "not", "lambda"}) keyword(name);
+                    }
+                    else if (!in_class && line_head)
+                        for (const char *name : {"class", "struct", "enum", "extern", "export", "const",
+                                                 "import", "from", "attribute"})
+                            keyword(name);
+                }
+            }
+            return result + "]";
+        }
+
+        std::string semantic_tokens(const Document &doc)
+        {
+            std::map<Bytes, std::pair<Span, int>> entries;
+            for (const auto &[offset, occ] : doc.occurrences)
+                entries.emplace(offset, std::make_pair(occ.span, semantic_kind(occ.symbol->kind)));
+            for (const auto &comment : doc.lexed.comments)
+                entries.emplace(comment.start, std::make_pair(span_of(comment), 15));
+            for (const auto *token : doc.tokens)
+            {
+                int kind = -1;
+                if (doc.builtin_members.count(token->start))
+                    kind = 12;
+                else if (doc.type_tokens.count(token->start))
+                    kind = 1;
+                else if (token->kind >= TokenKind::KwDef && token->kind <= TokenKind::KwAttribute)
+                    kind = 13;
+                else if (token->kind == TokenKind::StringLiteral)
+                    kind = 16;
+                else if (token->kind == TokenKind::IntLiteral || token->kind == TokenKind::FloatLiteral)
+                    kind = 17;
+                else if (token->kind == TokenKind::At)
+                    kind = 18;
+                if (kind >= 0) entries.emplace(token->start, std::make_pair(span_of(*token), kind));
+            }
+            std::string data = "[";
+            Position previous;
+            for (const auto &[offset, entry] : entries)
+            {
+                const auto &[span, kind] = entry;
+                const auto first = doc.lines.position(doc.text, span.start);
+                const auto last = doc.lines.position(doc.text, span.end);
+                for (Bytes line = first.line; line <= last.line; ++line)
+                {
+                    const Bytes column = line == first.line ? first.character : 0;
+                    const Bytes end =
+                        line == last.line
+                            ? last.character
+                            : doc.lines.position(doc.text, doc.lines.line_end(doc.text, line)).character;
+                    if (end <= column) continue;
+                    const Bytes dl = line - previous.line;
+                    const Bytes dc = dl ? column : column - previous.character;
+                    append_item(data, std::to_string(dl) + "," + std::to_string(dc) + "," +
+                                          std::to_string(end - column) + "," + std::to_string(kind) + ",0");
+                    previous = {line, column};
+                }
+            }
+            return "{\"data\":" + data + "]}";
+        }
+
+        std::optional<Span> request_range(const Document &doc, const Json &json)
+        {
+            auto start = doc.lines.offset(doc.text, json["start"]);
+            auto end = doc.lines.offset(doc.text, json["end"]);
+            if (!start || !end || *end < *start) return {};
+            return Span{*start, *end};
+        }
+
+        std::string quickfixes(const Workspace &workspace, const Document &doc, const Json &params)
+        {
+            const auto requested = request_range(doc, params["range"]);
+            if (!requested) return "[]";
+            const auto &only = params["context"]["only"];
+            if (only.kind == Json::Kind::Array &&
+                std::none_of(only.items.begin(), only.items.end(),
+                             [](const Json &kind) { return kind.text == "quickfix" || kind.text.empty(); }))
+                return "[]";
+            std::string result = "[";
+            auto add = [&](const Diagnostic &diag) {
+                if (!diag.source_name.empty() && diag.source_name != doc.key) return;
+                const auto span = diag_range(doc, diag);
+                if (requested->end < span.start || span.end < requested->start) return;
+                for (const auto &suggestion : diag.suggestions)
+                {
+                    if (suggestion.start > suggestion.end || suggestion.end > doc.text.size()) continue;
+                    const std::string title = suggestion.replacement.empty()
+                                                  ? "Remove text: " + diag.message
+                                                  : "Apply suggestion: " + suggestion.replacement;
+                    append_item(result,
+                                "{\"title\":" + quote(title) + ",\"kind\":\"quickfix\",\"diagnostics\":[" +
+                                    diagnostic_json(doc, diag, workspace) + "],\"edit\":{\"changes\":{" +
+                                    quote(doc.uri) + ":[" +
+                                    doc.edit({suggestion.start, suggestion.end}, suggestion.replacement) +
+                                    "]}}}");
+                }
+            };
+            for (const auto &diag : doc.analysis.compilation.diagnostics) add(diag);
+            for (const auto &diag : doc.analysis.compilation.warnings) add(diag);
+            return result + "]";
+        }
+
+        Symbol *call_target(Symbol *symbol)
+        {
+            if (!symbol) return nullptr;
+            if (symbol->kind == Kind::Class)
+                for (auto *child : symbol->children)
+                    if (child->kind == Kind::Method && child->name == "init") return child;
+            return call_kind(symbol->kind) || symbol->kind == Kind::Struct ? symbol : nullptr;
+        }
+
+        std::string signature_help(const Document &doc, Bytes at)
+        {
+            if (in_comment(doc, at)) return "null";
+            struct Frame
+            {
+                TokenKind open;
+                Bytes token, argument;
+            };
+            std::vector<Frame> stack;
+            for (Bytes i = 0; i < doc.tokens.size() && doc.tokens[i]->start < at; ++i)
+            {
+                const auto kind = doc.tokens[i]->kind;
+                if (kind == TokenKind::LParen || kind == TokenKind::LBracket)
+                    stack.push_back({kind, i, 0});
+                else if (kind == TokenKind::RParen || kind == TokenKind::RBracket)
+                {
+                    if (!stack.empty() &&
+                        ((kind == TokenKind::RParen && stack.back().open == TokenKind::LParen) ||
+                         (kind == TokenKind::RBracket && stack.back().open == TokenKind::LBracket)))
+                        stack.pop_back();
+                }
+                else if (kind == TokenKind::Comma && !stack.empty())
+                    ++stack.back().argument;
+            }
+            for (auto frame = stack.rbegin(); frame != stack.rend(); ++frame)
+            {
+                if (frame->open != TokenKind::LParen || !frame->token) continue;
+                const Token &callee = *doc.tokens[frame->token - 1];
+                if (callee.kind != TokenKind::Identifier) continue;
+                const auto *occ = doc.at(callee.start);
+                if (occ && occ->declaration) continue;
+                auto *resolved = Workspace::resolve(doc, callee);
+                auto *target = call_target(resolved);
+                std::string params = "[";
+                std::string label;
+                Bytes count = 0;
+                if (target && target->statement)
+                {
+                    for (const auto &param : target->statement->params)
+                        append_item(params, "{\"label\":" + quote(param.type_name + " " + param.name) + "}");
+                    count = target->statement->params.size();
+                    label = signature(*target);
+                    if (resolved && resolved->kind == Kind::Class)
+                        label.replace(0, label.find('('), resolved->name);
+                }
+                else if (resolved && resolved->kind == Kind::Class)
+                    label = resolved->name + "()";
+                else if (frame->token >= 2 && doc.tokens[frame->token - 2]->kind == TokenKind::Dot)
+                {
+                    for (const auto &method :
+                         builtin_methods(Workspace::receiver_type_before(doc, frame->token - 2)))
+                    {
+                        if (method.name != callee.text) continue;
+                        label = method.signature();
+                        if (!method.parameter.empty())
+                        {
+                            append_item(params, "{\"label\":" + quote(method.parameter) + "}");
+                            count = 1;
+                        }
+                        break;
+                    }
+                }
+                if (label.empty()) continue;
+                const auto active = count ? std::min(frame->argument, count - 1) : 0;
+                return "{\"signatures\":[{\"label\":" + quote(label) + ",\"parameters\":" + params +
+                       "]}],\"activeSignature\":0,\"activeParameter\":" + std::to_string(active) + "}";
+            }
+            return "null";
+        }
+
+        int document_symbol_kind(Kind kind)
+        {
+            switch (kind)
+            {
+            case Kind::Function:
+            case Kind::External:
+                return 12;
+            case Kind::Method:
+                return 6;
+            case Kind::Class:
+                return 5;
+            case Kind::Struct:
+                return 23;
+            case Kind::Enum:
+                return 10;
+            case Kind::EnumMember:
+                return 22;
+            case Kind::State:
+            case Kind::Field:
+                return 8;
+            case Kind::Type:
+                return 26;
+            case Kind::Attribute:
+                return 12;
+            default:
+                return 0;
+            }
+        }
+
+        std::string document_symbol(const Document &doc, const Symbol &symbol)
+        {
+            const auto kind = document_symbol_kind(symbol.kind);
+            std::string result = "{\"name\":" + quote(symbol.name) + ",\"kind\":" + std::to_string(kind) +
+                                 ",\"range\":" + doc.range(symbol.extent) +
+                                 ",\"selectionRange\":" + doc.range(symbol.name_span);
+            auto detail = signature(symbol);
+            if (detail.empty()) detail = symbol.type;
+            if (!detail.empty()) result += ",\"detail\":" + quote(detail);
+            std::string children = "[";
+            for (const auto *child : symbol.children)
+                if (document_symbol_kind(child->kind)) append_item(children, document_symbol(doc, *child));
+            if (children.size() > 1) result += ",\"children\":" + children + "]";
+            return result + "}";
+        }
+
+        std::string document_symbols(const Document &doc)
+        {
+            std::string result = "[";
+            for (const auto *symbol : doc.roots) append_item(result, document_symbol(doc, *symbol));
+            return result + "]";
+        }
+
+        std::string references(const Workspace &workspace, const Document &doc, Bytes at,
+                               bool include_declaration)
+        {
+            const auto *occ = doc.at(at);
+            if (!occ) return "[]";
+            std::string result = "[";
+            for (const auto &[key, source] : workspace.documents)
+                for (const auto &[pos, use] : source.occurrences)
+                    if (use.symbol == occ->symbol && (include_declaration || !use.declaration))
+                        append_item(result, source.location(use.span));
+            return result + "]";
+        }
+
+        bool renameable(const Symbol &symbol)
+        {
+            if (symbol.exported) return false;
+            return type_kind(symbol.kind) || symbol.kind == Kind::Local || symbol.kind == Kind::Parameter ||
+                   symbol.kind == Kind::Field || symbol.kind == Kind::EnumMember ||
+                   (symbol.kind == Kind::Method && symbol.name != "init");
+        }
+
+        std::string rename(const Workspace &workspace, const Document &doc, Bytes at, const std::string &name)
+        {
+            const auto *occ = doc.at(at);
+            if (!occ || !renameable(*occ->symbol)) return "null";
+            const auto lexed = lex(name);
+            if (!lexed.ok || lexed.tokens.empty() || lexed.tokens[0].kind != TokenKind::Identifier ||
+                lexed.tokens[0].text != name || primitive(name) || name == "self" || name == "Some" ||
+                name == "Ok" || name == "Err")
+                return "null";
+            const auto &symbol = *occ->symbol;
+            if (name == symbol.name) return "{\"changes\":{}}";
+            const bool member = symbol.kind == Kind::Field || symbol.kind == Kind::Method ||
+                                symbol.kind == Kind::EnumMember;
+            if (member)
+            {
+                if (symbol.kind == Kind::Method && name == "init") return "null";
+                if (Workspace::member_collision(*occ->symbol, name)) return "null";
+                if (symbol.parent && symbol.parent->kind == Kind::Class)
+                {
+                    // Across a class hierarchy a member rename could change
+                    // dispatch even if no textual occurrence is captured.
+                    for (const auto &[key, source] : workspace.documents)
+                        for (const auto *root : source.roots)
+                            if (root != symbol.parent && Workspace::subclass_of(root, symbol.parent))
+                                for (const auto *child : root->children)
+                                    if ((child->kind == Kind::Method || child->kind == Kind::Field) &&
+                                        (child->name == symbol.name || child->name == name))
+                                        return "null";
+                }
+            }
+            else
+            {
+                const auto &source = *symbol.document;
+                if (auto *other = Workspace::visible(source, name, symbol.name_span.start);
+                    other && other != &symbol)
+                    return "null";
+                for (auto *local : source.locals)
+                {
+                    if (local == &symbol || local->name != name) continue;
+                    // Include later declarations and nested scopes: a rename
+                    // must not introduce a second binding or capture a use.
+                    if (symbol.scope.end && symbol.scope.start < local->scope.end &&
+                        local->scope.start < symbol.scope.end)
+                        return "null";
+                }
+            }
+            std::string changes = "{";
+            for (const auto &[key, source] : workspace.documents)
+            {
+                std::string edits = "[";
+                for (const auto &[pos, use] : source.occurrences)
+                {
+                    if (use.symbol == &symbol)
+                    {
+                        if (!member && !use.qualified)
+                        {
+                            auto *other = Workspace::visible(source, name, pos);
+                            if (other && other != &symbol) return "null";
+                        }
+                        append_item(edits, source.edit(use.span, name));
+                    }
+                    else if (!use.qualified && use.symbol->name == name && &source == symbol.document &&
+                             symbol.scope.contains(pos))
+                        return "null";
+                }
+                if (edits.size() > 1) append_item(changes, quote(source.uri) + ":" + edits + "]");
+            }
+            return "{\"changes\":" + changes + "}}";
+        }
+
+        std::string inlay_hints(const Document &doc, const Json &params)
+        {
+            const auto range = request_range(doc, params["range"]);
+            if (!range) return "[]";
+            struct Hint
+            {
+                Bytes at;
+                std::string label;
+                int kind;
+            };
+            std::vector<Hint> hints;
+            for (const auto *symbol : doc.locals)
+                if (symbol->inferred && range->contains(symbol->name_span.end))
+                    hints.push_back({symbol->name_span.end, ": " + symbol->type, 1});
+            for (const auto &call : doc.calls)
+            {
+                if (!call.callee->statement) continue;
+                const auto &parameters = call.callee->statement->params;
+                for (Bytes i = call.first_arg; i < call.expr->children.size(); ++i)
+                {
+                    const auto &arg = *call.expr->children[i];
+                    const Bytes index = i - call.first_arg;
+                    if (index >= parameters.size() || !range->contains(arg.start)) continue;
+                    const auto &name = parameters[index].name;
+                    if (name.empty() ||
+                        ((arg.kind == ExprKind::Name || arg.kind == ExprKind::Member) && arg.text == name))
+                        continue;
+                    hints.push_back({arg.start, name + ":", 2});
+                }
+            }
+            std::stable_sort(hints.begin(), hints.end(),
+                             [](const Hint &a, const Hint &b) { return a.at < b.at; });
+            std::string result = "[";
+            for (const auto &hint : hints)
+                append_item(result, "{\"position\":" + position_json(doc.lines.position(doc.text, hint.at)) +
+                                        ",\"label\":" + quote(hint.label) +
+                                        ",\"kind\":" + std::to_string(hint.kind) +
+                                        (hint.kind == 2 ? ",\"paddingRight\":true}" : "}"));
+            return result + "]";
+        }
+
+        std::string capabilities()
+        {
+            return "{\"capabilities\":{\"textDocumentSync\":2,\"positionEncoding\":\"utf-16\","
+                   "\"hoverProvider\":true,\"definitionProvider\":true,"
+                   "\"completionProvider\":{\"triggerCharacters\":[\".\"]},"
+                   "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":" +
+                   std::string(token_legend) +
+                   ",\"tokenModifiers\":[]},\"full\":true},"
+                   "\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]},"
+                   "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},"
+                   "\"documentSymbolProvider\":true,\"referencesProvider\":true,"
+                   "\"renameProvider\":true,\"inlayHintProvider\":true}}";
         }
     } // namespace
 
     int run_language_server(std::istream &input, std::ostream &output)
     {
-        std::map<std::string, Document> documents;
+#ifdef _WIN32
+        // Content-Length is in bytes. CRT newline translation would corrupt
+        // framing and alter a document's actual source on Windows pipes.
+        if (&input == &std::cin) _setmode(_fileno(stdin), _O_BINARY);
+        if (&output == &std::cout) _setmode(_fileno(stdout), _O_BINARY);
+#endif
+        Workspace workspace;
         std::string body;
+        bool shutdown = false;
         while (read_message(input, body))
         {
             Json message;
-            JsonParser parser(body);
-            if (!parser.parse(message) || message.kind != Json::Kind::Object)
-            {
-                continue;
-            }
-            const Json *method_field = message.field("method");
-            if (!method_field || method_field->kind != Json::Kind::String)
-            {
-                continue;
-            }
-            const std::string method = method_field->text;
-            const Json *id = message.field("id");
-            const Json *params = message.field("params");
+            if (!JsonReader(body).parse(message)) continue;
+            const auto &method = message["method"].text;
+            const auto &params = message["params"];
+            const auto &id = message["id"];
             auto reply = [&](const std::string &result) {
-                if (!id)
-                {
-                    return;
-                }
-                std::string payload = "{\"jsonrpc\":\"2.0\",\"id\":";
-                if (id->kind == Json::Kind::Number)
-                {
-                    payload += std::to_string(static_cast<long long>(id->number));
-                }
-                else if (id->kind == Json::Kind::String)
-                {
-                    payload += json_escape(id->text);
-                }
-                else
-                {
-                    payload += "null";
-                }
-                payload += ",\"result\":";
-                payload += result;
-                payload += "}";
-                write_message(output, payload);
+                if (!message.fields.count("id")) return;
+                const std::string ident = id.kind == Json::Kind::Number   ? id.text
+                                          : id.kind == Json::Kind::String ? quote(id.text)
+                                                                          : "null";
+                send(output, "{\"jsonrpc\":\"2.0\",\"id\":" + ident + ",\"result\":" + result + "}");
             };
+            if (method == "exit") return 0;
+            if (method == "shutdown")
+            {
+                shutdown = true;
+                reply("null");
+                continue;
+            }
+            if (shutdown)
+            {
+                reply("null");
+                continue;
+            }
             if (method == "initialize")
             {
-                reply("{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,"
-                      "\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},"
-                      "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\","
-                      "\"class\",\"enum\",\"interface\",\"struct\",\"typeParameter\",\"parameter\","
-                      "\"variable\",\"property\",\"enumMember\",\"function\",\"method\",\"keyword\","
-                      "\"modifier\",\"comment\",\"string\",\"number\",\"decorator\"],\"tokenModifiers\":[]},"
-                      "\"full\":true}}}");
+                reply(capabilities());
+                continue;
             }
-            else if (method == "shutdown")
+            const auto &text_document = params["textDocument"];
+            const auto &uri = text_document["uri"].text;
+            if (uri.empty())
             {
                 reply("null");
+                continue;
             }
-            else if (method == "exit")
+            auto *doc = workspace.get(uri);
+            const auto version = text_document["version"].signed_integer();
+            if (method == "textDocument/didOpen" || method == "textDocument/didChange" ||
+                method == "textDocument/didClose")
             {
-                return 0;
-            }
-            else if ((method == "textDocument/didOpen" || method == "textDocument/didChange") &&
-                     params)
-            {
-                const Json *doc = params->field("textDocument");
-                const Json *uri = doc ? doc->field("uri") : nullptr;
-                std::string text;
                 if (method == "textDocument/didOpen")
                 {
-                    const Json *opened = doc ? doc->field("text") : nullptr;
-                    if (opened && opened->kind == Json::Kind::String)
-                    {
-                        text = opened->text;
-                    }
+                    if (text_document["text"].kind != Json::Kind::String) continue;
+                    workspace.open(uri, text_document["text"].text, version);
                 }
-                else
+                else if (!doc || !doc->open)
+                    continue;
+                else if (method == "textDocument/didClose")
                 {
-                    const Json *changes = params->field("contentChanges");
-                    if (changes && !changes->items.empty() &&
-                        changes->items[0].field("text") &&
-                        changes->items[0].field("text")->kind == Json::Kind::String)
-                    {
-                        text = changes->items[0].field("text")->text;
-                    }
+                    publish(output, workspace, *doc, true);
+                    workspace.close(*doc);
                 }
-                if (uri && uri->kind == Json::Kind::String)
-                {
-                    Document &document = documents[uri->text];
-                    document.text = std::move(text);
-                    std::string name = "main";
-                    const std::size_t slash = uri->text.find_last_of('/');
-                    if (slash != std::string::npos)
-                    {
-                        name = uri->text.substr(slash + 1);
-                        const std::size_t dot = name.find('.');
-                        if (dot != std::string::npos)
-                        {
-                            name = name.substr(0, dot);
-                        }
-                    }
-                    analyze(document, name.empty() ? "main" : name, uri->text);
-                    std::string note = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
-                                       "\"params\":{\"uri\":";
-                    note += json_escape(uri->text);
-                    note += ",\"diagnostics\":";
-                    note += diagnostics_json(document);
-                    note += "}}";
-                    write_message(output, note);
-                }
+                else if (!workspace.change(*doc, params["contentChanges"], version))
+                    continue;
+                const bool changed = workspace.refresh();
+                for (const auto &[key, source] : workspace.documents)
+                    if (source.open && (changed || source.uri == uri)) publish(output, workspace, source);
+                continue;
             }
-            else if (method == "textDocument/hover" && params && id)
-            {
-                const Json *doc = params->field("textDocument");
-                const Json *uri = doc ? doc->field("uri") : nullptr;
-                const Json *position = params->field("position");
-                std::string contents = "null";
-                if (uri && position && position->field("line") && position->field("character"))
-                {
-                    auto found = documents.find(uri->text);
-                    if (found != documents.end())
-                    {
-                        const std::size_t offset = byte_at(
-                            found->second.text,
-                            static_cast<std::uint32_t>(position->field("line")->number) + 1,
-                            static_cast<std::uint32_t>(position->field("character")->number));
-                        const std::string name = word_at(found->second.text, offset);
-                        const std::string qualifier = qualifier_before(found->second.text, offset);
-                        LexResult lexed = lex(found->second.text);
-                        ParseResult parsed = lexed.ok ? parse(lexed.tokens) : ParseResult{};
-                        std::string module_name = "main";
-                        const std::size_t slash = uri->text.find_last_of('/');
-                        if (slash != std::string::npos)
-                        {
-                            module_name = uri->text.substr(slash + 1);
-                            const std::size_t dot = module_name.find('.');
-                            if (dot != std::string::npos)
-                            {
-                                module_name = module_name.substr(0, dot);
-                            }
-                        }
-                        std::string value;
-                        if (parsed.ok)
-                        {
-                            value = hover_text(module_name, parsed.module,
-                                               found->second.compiled ? &found->second.module
-                                                                      : nullptr,
-                                               name, qualifier, offset);
-                        }
-                        else if (found->second.compiled)
-                        {
-                            if (const Function *fn = find_function(found->second.module, name))
-                            {
-                                value = signature_of(found->second.module, *fn);
-                            }
-                        }
-                        if (!value.empty())
-                        {
-                            contents = std::string("{\"contents\":{\"kind\":\"plaintext\",\"value\":") +
-                                       json_escape(value) + "}}";
-                        }
-                    }
-                }
-                reply(contents);
-            }
-            else if (method == "textDocument/definition" && params && id)
-            {
-                const Json *doc = params->field("textDocument");
-                const Json *uri = doc ? doc->field("uri") : nullptr;
-                const Json *position = params->field("position");
-                std::string result = "null";
-                if (uri && position && position->field("line") && position->field("character"))
-                {
-                    auto found = documents.find(uri->text);
-                    if (found != documents.end())
-                    {
-                        const std::size_t offset = byte_at(
-                            found->second.text,
-                            static_cast<std::uint32_t>(position->field("line")->number) + 1,
-                            static_cast<std::uint32_t>(position->field("character")->number));
-                        const std::string name = word_at(found->second.text, offset);
-                        const std::string qualifier = qualifier_before(found->second.text, offset);
-                        LexResult lexed = lex(found->second.text);
-                        ParseResult parsed = lexed.ok ? parse(lexed.tokens) : ParseResult{};
-                        SourceLocation location;
-                        bool resolved = false;
-                        if (parsed.ok && !qualifier.empty())
-                        {
-                            bool imported = false;
-                            for (const StmtPtr &item : parsed.module.items)
-                            {
-                                if (item && item->kind == StmtKind::Import && item->name == qualifier)
-                                {
-                                    imported = true;
-                                }
-                            }
-                            if (imported)
-                            {
-                                std::string other_text;
-                                std::string other_uri;
-                                if (const Document *other = document_named(documents, qualifier))
-                                {
-                                    other_text = other->text;
-                                    for (const auto &entry : documents)
-                                    {
-                                        if (&entry.second == other)
-                                        {
-                                            other_uri = entry.first;
-                                        }
-                                    }
-                                }
-                                else
-                                {
-                                    const std::filesystem::path current(file_path_from_uri(uri->text));
-                                    const std::filesystem::path sibling =
-                                        current.parent_path() / (qualifier + ".luc");
-                                    if (read_text_file(sibling, other_text))
-                                    {
-                                        other_uri = uri_for_path(sibling);
-                                    }
-                                }
-                                if (!other_text.empty())
-                                {
-                                    LexResult other_lex = lex(other_text);
-                                    ParseResult other_parsed =
-                                        other_lex.ok ? parse(other_lex.tokens) : ParseResult{};
-                                    if (other_parsed.ok)
-                                    {
-                                        resolved = lookup_in_module(other_text, other_uri,
-                                                                    other_parsed.module, name, {},
-                                                                    other_text.size(), location);
-                                    }
-                                }
-                            }
-                        }
-                        if (!resolved && parsed.ok)
-                        {
-                            resolved = lookup_in_module(found->second.text, uri->text, parsed.module,
-                                                        name, qualifier, offset, location);
-                        }
-                        if (!resolved && found->second.compiled)
-                        {
-                            if (const Function *fn = find_function(found->second.module, name))
-                            {
-                                location.uri = uri->text;
-                                location.line = fn->lines.empty() ? 1 : fn->lines.front().line;
-                                location.column = 1;
-                                resolved = true;
-                            }
-                        }
-                        if (resolved)
-                        {
-                            result = std::string("{\"uri\":") + json_escape(location.uri) +
-                                     ",\"range\":{\"start\":{\"line\":" +
-                                     std::to_string(location.line > 0 ? location.line - 1 : 0) +
-                                     ",\"character\":" +
-                                     std::to_string(location.column > 0 ? location.column - 1 : 0) +
-                                     "},\"end\":{\"line\":" +
-                                     std::to_string(location.line > 0 ? location.line - 1 : 0) +
-                                     ",\"character\":" +
-                                     std::to_string(location.column > 0 ? location.column : 1) +
-                                     "}}}";
-                        }
-                    }
-                }
-                reply(result);
-            }
-            else if (method == "textDocument/completion" && params && id)
-            {
-                const Json *doc = params->field("textDocument");
-                const Json *uri = doc ? doc->field("uri") : nullptr;
-                std::string items = "[";
-                bool first = true;
-                auto add = [&](const std::string &label, int kind) {
-                    if (!first)
-                    {
-                        items.push_back(',');
-                    }
-                    first = false;
-                    items += "{\"label\":";
-                    items += json_escape(label);
-                    items += ",\"kind\":";
-                    items += std::to_string(kind);
-                    items += "}";
-                };
-                if (uri)
-                {
-                    auto found = documents.find(uri->text);
-                    if (found != documents.end() && found->second.compiled)
-                    {
-                        for (const Function &fn : found->second.module.functions)
-                        {
-                            add(fn.name, 3);
-                        }
-                    }
-                }
-                add("if", 14);
-                add("while", 14);
-                add("return", 14);
-                items.push_back(']');
-                reply(items);
-            }
-            else if (method == "textDocument/semanticTokens/full" && params && id)
-            {
-                const Json *doc = params->field("textDocument");
-                const Json *uri = doc ? doc->field("uri") : nullptr;
-                std::string data = "[";
-                if (uri)
-                {
-                    auto found = documents.find(uri->text);
-                    if (found != documents.end())
-                    {
-                        LexResult lexed = lex(found->second.text);
-                        std::uint32_t previous_line = 0;
-                        std::uint32_t previous_char = 0;
-                        bool any = false;
-                        const Module *module =
-                            found->second.compiled ? &found->second.module : nullptr;
-                        for (const Token &token : lexed.tokens)
-                        {
-                            int type = token_type_for(token.kind, token.text, module);
-                            if (type < 0 || token.line == 0)
-                            {
-                                continue;
-                            }
-                            std::uint32_t line = token.line - 1;
-                            std::uint32_t character =
-                                utf16_length(found->second.text, 0, token.start);
-                            std::size_t line_start = found->second.text.rfind('\n', token.start);
-                            line_start = line_start == std::string::npos ? 0 : line_start + 1;
-                            character = utf16_length(found->second.text, line_start, token.start);
-                            std::uint32_t length =
-                                utf16_length(found->second.text, token.start, token.end);
-                            std::uint32_t delta_line = line - previous_line;
-                            std::uint32_t delta_char =
-                                delta_line == 0 ? character - previous_char : character;
-                            if (any)
-                            {
-                                data.push_back(',');
-                            }
-                            any = true;
-                            data += std::to_string(delta_line) + "," + std::to_string(delta_char) +
-                                    "," + std::to_string(length) + "," + std::to_string(type) +
-                                    ",0";
-                            previous_line = line;
-                            previous_char = character;
-                        }
-                    }
-                }
-                data.push_back(']');
-                reply(std::string("{\"data\":") + data + "}");
-            }
-            else if (id)
-            {
+            // Detect changes to imported disk buffers without re-reading
+            // contents or re-parsing unchanged files during language requests.
+            if (workspace.refresh())
+                for (const auto &[key, source] : workspace.documents)
+                    if (source.open) publish(output, workspace, source);
+            doc = workspace.get(uri);
+            const auto at = doc ? doc->lines.offset(doc->text, params["position"]) : std::nullopt;
+            if (doc && method == "textDocument/semanticTokens/full")
+                reply(semantic_tokens(*doc));
+            else if (doc && method == "textDocument/codeAction")
+                reply(quickfixes(workspace, *doc, params));
+            else if (doc && method == "textDocument/documentSymbol")
+                reply(document_symbols(*doc));
+            else if (doc && method == "textDocument/inlayHint")
+                reply(inlay_hints(*doc, params));
+            else if (doc && at && method == "textDocument/hover")
+                reply(hover(*doc, *at));
+            else if (doc && at && method == "textDocument/definition")
+                reply(definition(*doc, *at));
+            else if (doc && at && method == "textDocument/completion")
+                reply(completion(*doc, *at));
+            else if (doc && at && method == "textDocument/signatureHelp")
+                reply(signature_help(*doc, *at));
+            else if (doc && at && method == "textDocument/references")
+                reply(
+                    references(workspace, *doc, *at, params["context"]["includeDeclaration"].text == "true"));
+            else if (doc && at && method == "textDocument/rename")
+                reply(rename(workspace, *doc, *at, params["newName"].text));
+            else
                 reply("null");
-            }
         }
         return 0;
     }

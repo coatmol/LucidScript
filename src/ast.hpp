@@ -47,6 +47,7 @@ namespace lucid
         bool bool_value = false;
         std::vector<ExprPtr> children;
         std::vector<std::string> names;
+        std::vector<std::uint32_t> name_starts;
     };
 
     struct AttrArg
@@ -65,10 +66,17 @@ namespace lucid
         std::uint32_t end = 0;
     };
 
+    struct TypeSpan
+    {
+        std::uint32_t start = 0, end = 0;
+    };
+
     struct Param
     {
         std::string name;
         std::string type_name;
+        TypeSpan type_span;
+        std::uint32_t name_start = 0;
         std::uint32_t line = 1;
         std::uint32_t column = 1;
         ExprPtr default_value;
@@ -112,6 +120,8 @@ namespace lucid
 
         std::string name;
         std::string type_name; // annotation or return type (empty if absent)
+        TypeSpan type_span;
+        std::uint32_t name_start = 0;
         bool has_type = false;
         bool exported = false;
         bool is_extern = false;
@@ -121,6 +131,7 @@ namespace lucid
         ExprPtr target;
         std::vector<Param> params; // function params or struct fields
         std::vector<std::string> names; // for-loop vars, enum members, destructuring
+        std::vector<std::uint32_t> name_starts;
         std::vector<std::vector<AttrUse>> member_attributes;
         std::vector<AttrUse> attributes;
         std::vector<StmtPtr> body;

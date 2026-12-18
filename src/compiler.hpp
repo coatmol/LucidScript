@@ -2,6 +2,7 @@
 
 #include "module.hpp"
 
+#include <functional>
 #include <iosfwd>
 #include <string>
 #include <unordered_map>
@@ -9,6 +10,9 @@
 
 namespace lucid
 {
+    struct AstModule;
+    struct Expr;
+    struct ParseResult;
 
     struct CompileOptions
     {
@@ -41,5 +45,24 @@ namespace lucid
                                  const std::string &module_name,
                                  const std::string &source_name,
                                  const CompileOptions &options = CompileOptions{});
+
+    // Editor-only front end: inputs are already parsed and supplied by the
+    // workspace. No serialized module cache or runtime is involved.
+    struct ParsedSource
+    {
+        std::string file_name;
+        ParseResult *parsed = nullptr;
+        const Diagnostic *lex_error = nullptr;
+    };
+
+    struct SourceAnalysis
+    {
+        CompileResult compilation;
+        std::unordered_map<const Expr *, TypeId> expression_types;
+    };
+
+    SourceAnalysis analyze_source(
+        const std::string &module_name,
+        const std::function<ParsedSource(const std::string &)> &lookup);
 
 } // namespace lucid

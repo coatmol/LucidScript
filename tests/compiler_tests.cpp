@@ -457,6 +457,151 @@ export def calc() -> Float:
         CHECK(hovers.find("Int f(") != std::string::npos);
         CHECK(hovers.find("0: Int") != std::string::npos);
     }
+
+    void test_lsp_incremental_protocol()
+    {
+        std::stringstream in, out;
+        auto send = [&](const std::string &body) {
+            in << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+        };
+        send(R"({"jsonrpc":"2.0","id":1,"method":"initialize"})");
+        send(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/util.luc","version":1,"text":"export Int pick(String label, Int amount)\n    return amount\nend\n"}}})");
+        send(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/main.luc","version":1,"text":"from util import pick\nclass Box\n    Int field = 0\nend\nInt run(Int value)\n    return pick(\"\uD83D\uDE00\", valu)\nend\n"}}})");
+        send(R"({"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/main.luc"},"range":{"start":{"line":5,"character":22},"end":{"line":5,"character":26}},"context":{"diagnostics":[]}}})");
+        send(R"({"jsonrpc":"2.0","id":3,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/main.luc"},"position":{"line":5,"character":22}}})");
+        send(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/main.luc","version":2},"contentChanges":[{"range":{"start":{"line":5,"character":17},"end":{"line":5,"character":19}},"text":"\uD83D\uDE00\uD83D\uDE00"},{"range":{"start":{"line":5,"character":24},"end":{"line":5,"character":28}},"text":"value"}]}})");
+        send(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/main.luc","version":1},"contentChanges":[{"text":"stale update"}]}})");
+        send(R"({"jsonrpc":"2.0","id":4,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/main.luc"}}})");
+        send(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/main.luc","version":3},"contentChanges":[{"text":"import util\nInt run()\n    return util.\nend\n"}]}})");
+        send(R"({"jsonrpc":"2.0","id":5,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/main.luc"},"position":{"line":2,"character":16}}})");
+        send(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/main.luc","version":4},"contentChanges":[{"text":"Int n()\n    things = [1]\n    things."}]}})");
+        send(R"({"jsonrpc":"2.0","id":6,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/main.luc"},"position":{"line":2,"character":11}}})");
+        send(R"({"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///C:/lucid-lsp-fixture/main.luc"}}})");
+        send(R"({"jsonrpc":"2.0","method":"exit"})");
+        CHECK_EQ(lucid::run_language_server(in, out), 0);
+
+        const std::string messages = out.str();
+        auto reply = [&](int id) {
+            const auto begin = messages.find("\"id\":" + std::to_string(id) + ",");
+            if (begin == std::string::npos)
+                return std::string{};
+            return messages.substr(begin, messages.find("Content-Length:", begin) - begin);
+        };
+        CHECK(reply(1).find("\"textDocumentSync\":2") != std::string::npos);
+        CHECK(reply(1).find("\"positionEncoding\":\"utf-16\"") != std::string::npos);
+        CHECK(messages.find("\"version\":1,\"diagnostics\":[{\"range\":{\"start\":{\"line\":5,\"character\":22},\"end\":{\"line\":5,\"character\":26}}") != std::string::npos);
+        CHECK(messages.find("\"version\":2,\"diagnostics\":[]") != std::string::npos);
+        CHECK(reply(2).find("\"kind\":\"quickfix\"") != std::string::npos);
+        CHECK(reply(2).find("\"newText\":\"value\"") != std::string::npos);
+        CHECK(reply(3).find("Int pick(String label, Int amount)") != std::string::npos);
+        CHECK(reply(3).find("\"activeParameter\":1") != std::string::npos);
+        CHECK(reply(5).find("\"label\":\"pick\"") != std::string::npos);
+        CHECK(reply(5).find("\"textEdit\"") != std::string::npos);
+        CHECK(reply(6).find("\"label\":\"push\"") != std::string::npos);
+        CHECK(reply(6).find("Void push(Int value)") != std::string::npos);
+        CHECK(messages.find("\"uri\":\"file:///C:/lucid-lsp-fixture/main.luc\",\"diagnostics\":[]") != std::string::npos);
+
+        const std::string tokens = reply(4);
+        const auto data = tokens.find("\"data\":[");
+        bool parameter = false, field = false;
+        if (data != std::string::npos)
+        {
+            std::istringstream encoded(tokens.substr(data + 8));
+            int line = 0, column = 0;
+            int dl, dc, length, kind, modifiers;
+            char comma;
+            while (encoded >> dl >> comma >> dc >> comma >> length >> comma >> kind >> comma >> modifiers)
+            {
+                line += dl;
+                column = dl ? dc : column + dc;
+                parameter |= line == 4 && column == 12 && length == 5 && kind == 7;
+                field |= line == 2 && column == 8 && length == 5 && kind == 9;
+                encoded >> comma;
+            }
+        }
+        CHECK(parameter);
+        CHECK(field);
+    }
+
+    void test_lsp_symbol_requests()
+    {
+        const auto directory = std::filesystem::temp_directory_path() / "lucid lsp symbols";
+        std::error_code ec;
+        std::filesystem::create_directories(directory, ec);
+        {
+            std::ofstream file(directory / "util.luc", std::ios::binary);
+            file << "export Int pick(String label, Int amount)\n    return amount\nend\n";
+        }
+        std::string path = directory.generic_string();
+        for (auto i = path.find(' '); i != std::string::npos; i = path.find(' ', i + 3))
+            path.replace(i, 1, "%20");
+        const auto base = (path.front() == '/' ? "file://" : "file:///") + path;
+        const auto main = base + "/main.luc";
+        const auto util = base + "/util.luc";
+
+        std::stringstream in, out;
+        auto send = [&](const std::string &body) {
+            in << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+        };
+        auto request = [&](int id, const std::string &method, const std::string &extra = {}) {
+            send("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+                 ",\"method\":\"textDocument/" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"" +
+                 main + "\"}" + extra + "}}");
+        };
+        send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+             "\"uri\":\"" + main + "\",\"version\":1,\"text\":\"import util\\nclass Box\\n"
+             "    Int field = 1\\n    Int read(Int offset)\\n        total = self.field + offset\\n"
+             "        return util.pick(\\\"\\uD83D\\uDE00\\\", total)\\n    end\\nend\\n"
+             "Int run(Int amount, Int other)\\n    return util.pick(\\\"x\\\", amount)\\nend\\n\"}}}");
+        request(1, "references", R"(,"position":{"line":5,"character":22},"context":{"includeDeclaration":true})");
+        request(2, "rename", R"(,"position":{"line":4,"character":10},"newName":"sum")");
+        request(3, "rename", R"(,"position":{"line":8,"character":13},"newName":"other")");
+        request(4, "rename", R"(,"position":{"line":5,"character":21},"newName":"choose")");
+        request(5, "inlayHint", R"(,"range":{"start":{"line":0,"character":0},"end":{"line":11,"character":0}})");
+        request(6, "documentSymbol");
+        request(7, "definition", R"(,"position":{"line":4,"character":23})");
+        request(8, "hover", R"(,"position":{"line":4,"character":10})");
+        send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+             "\"uri\":\"" + util + "\",\"version\":1,\"text\":\"export String pick(String label, Int amount)\\n"
+             "    return label\\nend\\n\"}}}");
+        request(9, "hover", R"(,"position":{"line":3,"character":9})");
+        request(10, "hover", R"(,"position":{"line":5,"character":21})");
+        send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"" +
+             util + "\"}}}");
+        request(11, "hover", R"(,"position":{"line":5,"character":21})");
+        send(R"({"jsonrpc":"2.0","method":"exit"})");
+        CHECK_EQ(lucid::run_language_server(in, out), 0);
+        std::filesystem::remove_all(directory, ec);
+
+        const auto messages = out.str();
+        auto reply = [&](int id) {
+            const auto begin = messages.find("\"id\":" + std::to_string(id) + ",");
+            return begin == std::string::npos ? std::string{} :
+                messages.substr(begin, messages.find("Content-Length:", begin) - begin);
+        };
+        CHECK(reply(1).find(util) != std::string::npos);
+        CHECK(reply(1).find("\"line\":5,\"character\":20") != std::string::npos);
+        CHECK(reply(1).find("\"line\":9,\"character\":16") != std::string::npos);
+        CHECK(reply(2).find("\"line\":4,\"character\":8") != std::string::npos);
+        CHECK(reply(2).find("\"line\":5,\"character\":31") != std::string::npos);
+        CHECK(reply(2).find("\"newText\":\"sum\"") != std::string::npos);
+        CHECK(reply(3).find("\"result\":null") != std::string::npos);
+        CHECK(reply(4).find("\"result\":null") != std::string::npos);
+        CHECK(reply(5).find("\"label\":\": Int\",\"kind\":1") != std::string::npos);
+        CHECK(reply(5).find("\"label\":\"label:\",\"kind\":2") != std::string::npos);
+        const auto amount_hint = reply(5).find("\"label\":\"amount:\"");
+        CHECK(amount_hint != std::string::npos);
+        CHECK(reply(5).find("\"label\":\"amount:\"", amount_hint + 1) == std::string::npos);
+        CHECK(reply(6).find("\"name\":\"Box\",\"kind\":5") != std::string::npos);
+        CHECK(reply(6).find("\"name\":\"field\",\"kind\":8") != std::string::npos);
+        CHECK(reply(6).find("\"name\":\"read\",\"kind\":6") != std::string::npos);
+        CHECK(reply(7).find("\"line\":2,\"character\":8") != std::string::npos);
+        CHECK(reply(8).find("main.Box.read.total: Int") != std::string::npos);
+        CHECK(reply(9).find("Int read(Int offset)") != std::string::npos);
+        CHECK(reply(9).find("self") == std::string::npos);
+        CHECK(reply(10).find("String pick(String label, Int amount)") != std::string::npos);
+        CHECK(reply(11).find("Int pick(String label, Int amount)") != std::string::npos);
+    }
 } // namespace
 
 int main()
@@ -472,6 +617,8 @@ int main()
     test_operator_semantics();
     test_write_and_reload();
     test_diagnostics_cache_and_lsp();
+    test_lsp_incremental_protocol();
+    test_lsp_symbol_requests();
     std::printf("compiler_tests passed\n");
     return 0;
 }

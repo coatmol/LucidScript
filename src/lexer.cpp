@@ -20,6 +20,7 @@ namespace lucid
             std::uint32_t line = 1;
             std::uint32_t column = 1;
             std::vector<Token> tokens;
+            std::vector<Token> comments;
             std::vector<std::uint32_t> indents{0};
             bool at_line_start = true;
             bool line_has_tokens = false;
@@ -83,6 +84,18 @@ namespace lucid
                 token.end = pos;
                 tokens.push_back(std::move(token));
                 line_has_tokens = true;
+            }
+
+            void comment()
+            {
+                const auto start = pos;
+                const auto col = column;
+                while (peek() != '\0' && peek() != '\n')
+                {
+                    advance();
+                }
+                const auto end = pos > start && source[pos - 1] == '\r' ? pos - 1 : pos;
+                comments.push_back({TokenKind::Comment, {}, line, col, start, end});
             }
 
             bool is_ident_start(char c) const
@@ -525,6 +538,10 @@ namespace lucid
                         {
                             // Blank or comment-only line: consume it without
                             // changing the indentation stack.
+                            if (c == '#')
+                            {
+                                comment();
+                            }
                             while (peek() != '\0' && peek() != '\n')
                             {
                                 advance();
@@ -613,18 +630,12 @@ namespace lucid
                             push(TokenKind::Hash, "#", start_line, start_column, start);
                             continue;
                         }
-                        while (peek() != '\0' && peek() != '\n')
-                        {
-                            advance();
-                        }
+                        comment();
                         continue;
                     }
                     if (c == '-' && peek(1) == '-')
                     {
-                        while (peek() != '\0' && peek() != '\n')
-                        {
-                            advance();
-                        }
+                        comment();
                         continue;
                     }
                     if (c == '"' || c == '\'')
@@ -806,7 +817,7 @@ namespace lucid
         };
     } // namespace
 
-    LexResult lex(const std::string &source)
+    LexResult lex(const std::string &source, bool recover_lines)
     {
         LexResult result;
         LexerState state(source);
@@ -818,10 +829,28 @@ namespace lucid
             result.column = state.error_column;
             result.start = state.error_start;
             result.end = state.error_end;
-            return result;
+            if (recover_lines)
+            {
+                do
+                {
+                    while (state.pos < source.size() && state.peek() != '\n')
+                    {
+                        state.advance();
+                    }
+                } while (!state.run());
+            }
+            else
+            {
+                state.tokens.push_back(
+                    {TokenKind::EndOfFile, {}, state.line, state.column, state.pos, state.pos});
+            }
         }
-        result.ok = true;
+        else
+        {
+            result.ok = true;
+        }
         result.tokens = std::move(state.tokens);
+        result.comments = std::move(state.comments);
         return result;
     }
 
@@ -829,6 +858,8 @@ namespace lucid
     {
         switch (kind)
         {
+        case TokenKind::Comment:
+            return "comment";
         case TokenKind::EndOfFile:
             return "end of file";
         case TokenKind::Newline:

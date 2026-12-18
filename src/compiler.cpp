@@ -57,6 +57,9 @@ namespace lucid
             std::vector<Diagnostic> &warnings;
             bool naming_warnings = true;
             bool keep_locals = true;
+            std::unordered_map<const Expr *, TypeId> *expression_types = nullptr;
+            std::vector<Diagnostic> *analysis_errors = nullptr;
+            std::string source_name;
             bool failed = false;
             bool fresh_error = false;
             std::vector<std::string> previous_state_names;
@@ -168,6 +171,10 @@ namespace lucid
                     diag.column = column;
                     diag.start = start;
                     diag.end = end;
+                    if (expression_types)
+                    {
+                        diag.source_name = source_name;
+                    }
                     fresh_error = true;
                 }
                 return false;
@@ -320,11 +327,17 @@ namespace lucid
                 }
                 Diagnostic warning;
                 warning.valid = true;
+                warning.severity = "warning";
+                warning.code = "naming";
                 warning.message = message;
                 warning.line = line;
                 warning.column = column;
                 warning.start = start;
                 warning.end = end;
+                if (expression_types)
+                {
+                    warning.source_name = source_name;
+                }
                 warnings.push_back(std::move(warning));
             }
 
@@ -2103,6 +2116,16 @@ namespace lucid
             TypeId infer_expr(const Expr &expr, bool has_expected = false,
                               TypeId expected = kTypeNone)
             {
+                TypeId type = infer_expr_impl(expr, has_expected, expected);
+                if (expression_types && !failed)
+                {
+                    (*expression_types)[&expr] = type;
+                }
+                return type;
+            }
+
+            TypeId infer_expr_impl(const Expr &expr, bool has_expected, TypeId expected)
+            {
                 switch (expr.kind)
                 {
                 case ExprKind::IntLiteral:
@@ -2718,6 +2741,10 @@ namespace lucid
                 if (expr.kind == ExprKind::NoneLiteral && has_expected &&
                     is_optional_type(expected))
                 {
+                    if (expression_types)
+                    {
+                        (*expression_types)[&expr] = expected;
+                    }
                     emit(Op::MakeNone, 0, 0, expected.value, expr.line, expr.column);
                     return;
                 }
@@ -2744,6 +2771,10 @@ namespace lucid
                             return;
                         }
                         std::uint32_t index = add_constant(ConstantValue::float_value(converted));
+                        if (expression_types)
+                        {
+                            (*expression_types)[&expr] = expected;
+                        }
                         emit(Op::PushConst, 0, 0, index, expr.line, expr.column);
                         return;
                     }
@@ -4321,22 +4352,29 @@ namespace lucid
                 return true;
             }
 
-            bool record_parameters(std::uint32_t index, const std::vector<Param> &params)
+            bool record_parameters(std::uint32_t index, const std::vector<Param> &params,
+                                   bool has_self = false)
             {
                 Function &fn = module.functions[index];
                 const FunctionInfo &info = function_info[index];
-                fn.parameters.resize(params.size());
+                const std::size_t offset = has_self ? 1 : 0;
+                fn.parameters.resize(params.size() + offset);
+                if (has_self)
+                {
+                    fn.parameters[0].name = "self";
+                }
                 for (std::size_t p = 0; p < params.size(); ++p)
                 {
-                    fn.parameters[p].name = params[p].name;
-                    if (p < info.has_default.size() && info.has_default[p] &&
-                        info.default_const[p] < module.constants.size())
+                    const std::size_t slot = p + offset;
+                    fn.parameters[slot].name = params[p].name;
+                    if (slot < info.has_default.size() && info.has_default[slot] &&
+                        info.default_const[slot] < module.constants.size())
                     {
-                        fn.parameters[p].has_default = true;
-                        fn.parameters[p].default_value = module.constants[info.default_const[p]];
+                        fn.parameters[slot].has_default = true;
+                        fn.parameters[slot].default_value = module.constants[info.default_const[slot]];
                     }
                     if (!attach_attributes(params[p].attributes, false, params[p].name,
-                                           fn.parameters[p].attributes, nullptr))
+                                           fn.parameters[slot].attributes, nullptr))
                     {
                         return false;
                     }
@@ -4807,10 +4845,6 @@ namespace lucid
                             }
                         }
                     }
-                    Param self_param;
-                    self_param.name = "self";
-                    self_param.type_name = item.name;
-                    member.params.insert(member.params.begin(), std::move(self_param));
                     std::string qualified = item.name + "." + member.name;
                     Function fn;
                     fn.name = qualify(item.name) + "." + member.name;
@@ -4822,19 +4856,19 @@ namespace lucid
                     info.sig = sig;
                     info.has_default.assign(sig.params.size(), 0);
                     info.default_const.assign(sig.params.size(), 0);
-                    for (std::size_t p = 1; p < member.params.size(); ++p)
+                    for (std::size_t p = 0; p < member.params.size(); ++p)
                     {
                         if (!member.params[p].default_value)
                         {
                             continue;
                         }
                         ConstantValue value;
-                        if (!eval_constant(*member.params[p].default_value, sig.params[p], value))
+                        if (!eval_constant(*member.params[p].default_value, sig.params[p + 1], value))
                         {
                             return false;
                         }
-                        info.has_default[p] = 1;
-                        info.default_const[p] = add_constant(value);
+                        info.has_default[p + 1] = 1;
+                        info.default_const[p + 1] = add_constant(value);
                     }
                     for (std::size_t p = 1; p < info.has_default.size(); ++p)
                     {
@@ -4881,7 +4915,7 @@ namespace lucid
                     if (!attach_attributes(member.attributes, true, member.name,
                                            module.functions[index].attributes,
                                            &module.functions[index].formerly) ||
-                        !record_parameters(index, member.params))
+                        !record_parameters(index, member.params, true))
                     {
                         return false;
                     }
@@ -6249,13 +6283,21 @@ namespace lucid
                 method_class = in_method ? meta->second.class_type : TypeId{TypeKind::None};
                 self_ready = !(in_method && meta->second.needs_super);
 
+                const std::uint32_t param_offset = in_method ? 1 : 0;
+                if (in_method)
+                {
+                    fn.locals.push_back(method_class);
+                    locals["self"] = LocalSlot{0, method_class};
+                    remember_local("self", method_class, 0);
+                }
                 for (std::size_t i = 0; i < stmt.params.size(); ++i)
                 {
                     const Param &param = stmt.params[i];
-                    TypeId type = fn.signature.params[i];
+                    const auto slot = static_cast<std::uint32_t>(i) + param_offset;
+                    TypeId type = fn.signature.params[slot];
                     fn.locals.push_back(type);
-                    locals[param.name] = LocalSlot{static_cast<std::uint32_t>(i), type};
-                    remember_local(param.name, type, static_cast<std::uint32_t>(i));
+                    locals[param.name] = LocalSlot{slot, type};
+                    remember_local(param.name, type, slot);
                 }
 
                 bool flow = compile_block(stmt.body);
@@ -6343,6 +6385,10 @@ namespace lucid
                 for (std::size_t unit_index = 0; unit_index < units.size(); ++unit_index)
                 {
                     auto &unit = units[unit_index];
+                    if (expression_types)
+                    {
+                        source_name = module.sources[unit_index];
+                    }
                     begin_unit(unit.first, unit.first == module.name);
                     const std::size_t ast_begin = function_ast.size();
                     const std::size_t fn_begin = module.functions.size();
@@ -6357,10 +6403,22 @@ namespace lucid
                     }
                     for (std::size_t i = ast_begin; i < function_ast.size(); ++i)
                     {
+                        const std::size_t prior_lambdas = pending_lambdas.size();
                         compile_function(function_ast[i].index, *function_ast[i].stmt);
                         if (failed)
                         {
-                            return false;
+                            if (!analysis_errors)
+                            {
+                                return false;
+                            }
+                            // Declarations were already checked. Retain the
+                            // error and analyze the other function bodies;
+                            // partially emitted code is never used.
+                            analysis_errors->push_back(std::move(diag));
+                            diag = {};
+                            failed = fresh_error = false;
+                            current = nullptr;
+                            pending_lambdas.resize(prior_lambdas);
                         }
                     }
                     for (std::size_t i = lambda_begin; i < pending_lambdas.size(); ++i)
@@ -6369,7 +6427,14 @@ namespace lucid
                         compile_pending_lambda(pending);
                         if (failed)
                         {
-                            return false;
+                            if (!analysis_errors)
+                            {
+                                return false;
+                            }
+                            analysis_errors->push_back(std::move(diag));
+                            diag = {};
+                            failed = fresh_error = false;
+                            current = nullptr;
                         }
                     }
                     for (std::size_t function = fn_begin; function < module.functions.size(); ++function)
@@ -6471,8 +6536,38 @@ namespace lucid
             }
         }
 
+        bool parse_diagnostics(const ParseResult &parsed, Diagnostic &diag,
+                               std::vector<Diagnostic> &more)
+        {
+            if (parsed.ok)
+            {
+                return true;
+            }
+            if (!parsed.diagnostics.empty())
+            {
+                diag = parsed.diagnostics.front();
+                more.insert(more.end(), parsed.diagnostics.begin(), parsed.diagnostics.end());
+                return false;
+            }
+            diag.valid = true;
+            diag.message = parsed.message;
+            diag.code = parsed.code.empty() ? "error" : parsed.code;
+            diag.explanation = parsed.explanation;
+            diag.line = parsed.line;
+            diag.column = parsed.column;
+            diag.start = parsed.start;
+            diag.end = parsed.end;
+            if (!parsed.suggestion.empty() || parsed.suggestion_start != parsed.suggestion_end)
+            {
+                diag.suggestions.push_back(
+                    {parsed.suggestion_start, parsed.suggestion_end, parsed.suggestion});
+            }
+            more.push_back(diag);
+            return false;
+        }
+
         bool parse_unit_source(const std::string &source, AstModule &ast, Diagnostic &diag,
-                                std::vector<Diagnostic> &more)
+                               std::vector<Diagnostic> &more)
         {
             if (!is_valid_utf8(source))
             {
@@ -6494,33 +6589,8 @@ namespace lucid
                 return false;
             }
             ParseResult parsed = parse(lexed.tokens);
-            if (!parsed.ok)
+            if (!parse_diagnostics(parsed, diag, more))
             {
-                diag.valid = true;
-                diag.message = parsed.message;
-                diag.code = parsed.code.empty() ? "error" : parsed.code;
-                diag.explanation = parsed.explanation;
-                diag.line = parsed.line;
-                diag.column = parsed.column;
-                diag.start = parsed.start;
-                diag.end = parsed.end;
-                if (!parsed.suggestion.empty() || parsed.suggestion_start != parsed.suggestion_end)
-                {
-                    DiagnosticEdit edit;
-                    edit.start = parsed.suggestion_start;
-                    edit.end = parsed.suggestion_end;
-                    edit.replacement = parsed.suggestion;
-                    diag.suggestions.push_back(std::move(edit));
-                }
-                if (!parsed.diagnostics.empty())
-                {
-                    diag = parsed.diagnostics.front();
-                    more.insert(more.end(), parsed.diagnostics.begin(), parsed.diagnostics.end());
-                }
-                else
-                {
-                    more.push_back(diag);
-                }
                 return false;
             }
             ast = std::move(parsed.module);
@@ -6991,6 +7061,112 @@ namespace lucid
                         result.module);
         }
         return result;
+    }
+
+    SourceAnalysis analyze_source(
+        const std::string &name,
+        const std::function<ParsedSource(const std::string &)> &lookup)
+    {
+        SourceAnalysis analysis;
+        auto &result = analysis.compilation;
+        Module &module = result.module;
+        init_primitive_types(module);
+        module.name = name;
+        std::vector<std::pair<std::string, AstModule *>> units;
+        std::unordered_set<std::string> active, complete;
+        std::unordered_set<std::string> syntax_errors;
+        std::function<bool(const std::string &, ParsedSource)> visit;
+        visit = [&](const std::string &unit, ParsedSource source) {
+            if (complete.count(unit))
+            {
+                return true;
+            }
+            if (!source.parsed)
+            {
+                return false;
+            }
+            if (source.lex_error)
+            {
+                result.diagnostic = *source.lex_error;
+                result.diagnostic.source_name = source.file_name;
+                result.diagnostics.push_back(result.diagnostic);
+                syntax_errors.insert(source.file_name);
+            }
+            else if (!source.parsed->ok)
+            {
+                Diagnostic primary;
+                std::vector<Diagnostic> diagnostics;
+                parse_diagnostics(*source.parsed, primary, diagnostics);
+                for (auto &diag : diagnostics)
+                {
+                    diag.source_name = source.file_name;
+                    result.diagnostics.push_back(std::move(diag));
+                }
+                syntax_errors.insert(source.file_name);
+            }
+            active.insert(unit);
+            for (const auto &item : source.parsed->module.items)
+            {
+                if (item->kind != StmtKind::Import)
+                {
+                    continue;
+                }
+                ParsedSource child = lookup(item->name);
+                const bool cycle = active.count(item->name) != 0;
+                if (cycle || !child.parsed)
+                {
+                    auto &diag = result.diagnostic;
+                    diag.valid = true;
+                    diag.source_name = source.file_name;
+                    diag.code = cycle ? "import-cycle" : "missing-module";
+                    diag.message = cycle ? "import cycle involving '" + item->name + "'"
+                                         : "cannot find module '" + item->name + "'";
+                    diag.line = item->line;
+                    diag.column = item->column;
+                    diag.start = item->start;
+                    diag.end = item->end;
+                    result.diagnostics.push_back(diag);
+                    return false;
+                }
+                if (!visit(item->name, child))
+                {
+                    return false;
+                }
+            }
+            active.erase(unit);
+            complete.insert(unit);
+            units.emplace_back(unit, &source.parsed->module);
+            module.sources.push_back(source.file_name);
+            return true;
+        };
+        if (visit(name, lookup(name)))
+        {
+            Diagnostic terminal;
+            std::vector<Diagnostic> semantic_errors;
+            Compiler compiler(module, terminal, result.warnings);
+            compiler.keep_locals = false;
+            compiler.expression_types = &analysis.expression_types;
+            compiler.analysis_errors = &semantic_errors;
+            const bool checked = compiler.run_units(units);
+            if (terminal.valid)
+            {
+                semantic_errors.push_back(std::move(terminal));
+            }
+            for (auto &diag : semantic_errors)
+            {
+                if (!syntax_errors.count(diag.source_name))
+                {
+                    result.diagnostics.push_back(std::move(diag));
+                }
+            }
+            result.ok = checked && result.diagnostics.empty();
+        }
+        if (!result.diagnostics.empty()) result.diagnostic = result.diagnostics.front();
+        // The editor needs type metadata, not executable output.
+        Module types;
+        types.types = std::move(module.types);
+        module = std::move(types);
+        return analysis;
     }
 
 } // namespace lucid
