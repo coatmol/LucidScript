@@ -137,6 +137,8 @@ namespace lucid
         Value result;
         bool done = false;
         bool suspended = false;
+        bool debug_paused = false;
+        std::uint32_t debug_resume_ip = 0xFFFFFFFFu;
         MemoryBudget budget;
         std::uint64_t string_charges = 0;
         GcHeap heap;
@@ -162,6 +164,12 @@ namespace lucid
         std::uint64_t base_memory = 0;
         GcHeap *heap = nullptr;
         const std::vector<const std::vector<Frame> *> *suspended_frames = nullptr;
+        bool debug_enabled = false;
+        std::uint32_t debug_mode = 0;
+        std::uint32_t debug_origin_depth = 0;
+        std::uint32_t debug_origin_line = 0;
+        bool debug_stepping = false;
+        const std::vector<std::pair<std::string, std::uint32_t>> *debug_breakpoints = nullptr;
     };
 
     lucid_status vm_start(const VmContext &context, std::uint32_t function_index,

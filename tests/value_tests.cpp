@@ -218,6 +218,7 @@ namespace
     void test_imports_and_handles();
     void test_wait_and_tasks();
     void test_attributes();
+    void test_debugger();
 
 } // namespace
 
@@ -306,6 +307,7 @@ int main()
     test_imports_and_handles();
     test_wait_and_tasks();
     test_attributes();
+    test_debugger();
     std::printf("value_tests passed\n");
     return 0;
 }
@@ -2343,6 +2345,137 @@ namespace
         CHECK_EQ(result.as.integer, 1);
         lucid_restore_report_release(runtime, report, &error);
         lucid_snapshot_release(runtime, snapshot, &error);
+        lucid_runtime_destroy(runtime);
+    }
+
+    void test_debugger()
+    {
+        const std::string source =
+            "export Int add(Int a, Int b)\n"
+            "    Int sum = a + b\n"
+            "    return sum\n"
+            "end\n"
+            "export Int tick()\n"
+            "    wait\n"
+            "    return 1\n"
+            "end\n"
+            "class Box\n"
+            "    Int value = 0\n"
+            "    Void init(Int v)\n"
+            "        self.value = v\n"
+            "    end\n"
+            "end\n"
+            "export Int hold()\n"
+            "    Box box = Box(7)\n"
+            "    return 0\n"
+            "end\n";
+        std::vector<std::uint8_t> bytes = test::compile_bytes(source);
+        lucid_runtime *runtime = nullptr;
+        lucid_error error;
+        std::memset(&error, 0, sizeof(error));
+        CHECK(lucid_runtime_create(&runtime, &error) == LUCID_OK);
+        lucid_module module{0};
+        CHECK(lucid_module_load(runtime, bytes.data(), bytes.size(), &module, &error) == LUCID_OK);
+        lucid_instance instance{0};
+        CHECK(lucid_instance_create(runtime, module, nullptr, nullptr, 0, &instance, &error) ==
+              LUCID_OK);
+        std::uint32_t breakpoint = 0;
+        CHECK(lucid_debug_set_breakpoint(runtime, instance, lucid_str_from_cstr("main.luc"), 3,
+                                         &breakpoint, &error) == LUCID_OK);
+        CHECK(breakpoint != 0);
+        lucid_value args[2];
+        args[0] = lucid_value_int(1);
+        args[1] = lucid_value_int(2);
+        lucid_run_outcome outcome = LUCID_RUN_DONE;
+        lucid_task task{0};
+        lucid_value result = lucid_value_none();
+        CHECK(lucid_call(runtime, instance, lucid_str_from_cstr("add"), args, 2, 1000, &outcome,
+                         &task, &result, &error) == LUCID_OK);
+        CHECK(outcome == LUCID_RUN_PAUSED);
+        std::uint32_t frames = 0;
+        CHECK(lucid_debug_frame_count(runtime, task, &frames, &error) == LUCID_OK);
+        CHECK(frames >= 1);
+        lucid_frame_info frame;
+        std::memset(&frame, 0, sizeof(frame));
+        CHECK(lucid_debug_frame_info(runtime, task, 0, &frame, &error) == LUCID_OK);
+        CHECK(frame.line == 3);
+        std::uint32_t locals = 0;
+        CHECK(lucid_debug_local_count(runtime, task, 0, &locals, &error) == LUCID_OK);
+        bool saw_sum = false;
+        for (std::uint32_t i = 0; i < locals; ++i)
+        {
+            lucid_local_info info;
+            std::memset(&info, 0, sizeof(info));
+            CHECK(lucid_debug_local_info(runtime, task, 0, i, &info, &error) == LUCID_OK);
+            std::string name(info.name.data, info.name.data + info.name.length);
+            if (name == "sum")
+            {
+                lucid_data_value value;
+                std::memset(&value, 0, sizeof(value));
+                CHECK(lucid_debug_local_get(runtime, task, 0, i, &value, &error) == LUCID_OK);
+                CHECK(value.kind == LUCID_DATA_INT);
+                CHECK_EQ(value.as.integer, 3);
+                saw_sum = true;
+            }
+        }
+        CHECK(saw_sum);
+        CHECK(lucid_task_run(runtime, task, 1000, LUCID_STEP_OVER, &outcome, &result, &error) ==
+              LUCID_OK);
+        CHECK(outcome == LUCID_RUN_DONE);
+        CHECK_EQ(result.as.integer, 3);
+        CHECK(lucid_task_release(runtime, task, &error) == LUCID_OK);
+
+        std::uint32_t wait_break = 0;
+        CHECK(lucid_debug_set_breakpoint(runtime, instance, lucid_str_from_cstr("main.luc"), 7,
+                                         &wait_break, &error) == LUCID_OK);
+        task.token = 0;
+        CHECK(lucid_call(runtime, instance, lucid_str_from_cstr("tick"), nullptr, 0, 1000, &outcome,
+                         &task, &result, &error) == LUCID_OK);
+        CHECK(outcome == LUCID_RUN_SUSPENDED);
+        CHECK(lucid_task_run(runtime, task, 1000, LUCID_STEP_INTO, &outcome, &result, &error) ==
+              LUCID_ERR_INVALID_ARGUMENT);
+        CHECK(lucid_task_run(runtime, task, 1000, LUCID_STEP_CONTINUE, &outcome, &result, &error) ==
+              LUCID_OK);
+        CHECK(outcome == LUCID_RUN_PAUSED);
+        CHECK(lucid_task_run(runtime, task, 1000, LUCID_STEP_CONTINUE, &outcome, &result, &error) ==
+              LUCID_OK);
+        CHECK(outcome == LUCID_RUN_DONE);
+        CHECK_EQ(result.as.integer, 1);
+        CHECK(lucid_task_release(runtime, task, &error) == LUCID_OK);
+
+        std::uint32_t hold_break = 0;
+        CHECK(lucid_debug_set_breakpoint(runtime, instance, lucid_str_from_cstr("main.luc"), 17,
+                                         &hold_break, &error) == LUCID_OK);
+        task.token = 0;
+        CHECK(lucid_call(runtime, instance, lucid_str_from_cstr("hold"), nullptr, 0, 1000, &outcome,
+                         &task, &result, &error) == LUCID_OK);
+        CHECK(outcome == LUCID_RUN_PAUSED);
+        locals = 0;
+        CHECK(lucid_debug_local_count(runtime, task, 0, &locals, &error) == LUCID_OK);
+        bool saw_box = false;
+        for (std::uint32_t i = 0; i < locals; ++i)
+        {
+            lucid_local_info info;
+            std::memset(&info, 0, sizeof(info));
+            CHECK(lucid_debug_local_info(runtime, task, 0, i, &info, &error) == LUCID_OK);
+            std::string name(info.name.data, info.name.data + info.name.length);
+            if (name == "box")
+            {
+                lucid_data_value value;
+                std::memset(&value, 0, sizeof(value));
+                CHECK(lucid_debug_local_get(runtime, task, 0, i, &value, &error) == LUCID_OK);
+                CHECK(value.kind == LUCID_DATA_OBJECT);
+                lucid_data_value field;
+                std::memset(&field, 0, sizeof(field));
+                CHECK(lucid_view_get_field_by_name(runtime, value.as.view, lucid_str_from_cstr("value"),
+                                                   &field, &error) == LUCID_OK);
+                CHECK(field.kind == LUCID_DATA_INT);
+                CHECK_EQ(field.as.integer, 7);
+                saw_box = true;
+            }
+        }
+        CHECK(saw_box);
+        CHECK(lucid_task_release(runtime, task, &error) == LUCID_OK);
         lucid_runtime_destroy(runtime);
     }
 }

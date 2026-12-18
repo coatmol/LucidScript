@@ -4,6 +4,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <utility>
 #include <vector>
 
 using namespace lucid;
@@ -186,6 +187,11 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
     data->last_result_string.clear();
     std::vector<const std::vector<Frame> *> suspended;
     suspended_frame_list(*data, suspended);
+    std::vector<std::pair<std::string, std::uint32_t>> stops;
+    for (const Breakpoint &point : data->breakpoints)
+    {
+        stops.emplace_back(point.source, point.line);
+    }
     VmContext context;
     context.module = &mod;
     context.state = &data->state;
@@ -199,6 +205,8 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
     context.base_memory = instance_memory_bytes(*data);
     context.heap = &data->heap;
     context.suspended_frames = &suspended;
+    context.debug_breakpoints = stops.empty() ? nullptr : &stops;
+    context.debug_enabled = !stops.empty();
 
     VmExecution execution;
     VmError vm_error;
@@ -242,6 +250,7 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
                 return fail(error, LUCID_ERR_OUT_OF_HOST_MEMORY, "task table is full");
             }
             task->token = token;
+            task->paused = false;
             *out_outcome = LUCID_RUN_SUSPENDED;
             out_task->token = token;
             *out_result = lucid_value_none();
@@ -250,6 +259,37 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
         catch (const std::bad_alloc &)
         {
             return fail(error, LUCID_ERR_OUT_OF_HOST_MEMORY, "failed to suspend task");
+        }
+    }
+
+    if (execution.debug_paused)
+    {
+        try
+        {
+            auto task = std::make_shared<TaskData>();
+            task->instance = data.get();
+            task->execution = std::move(execution);
+            task->paused = true;
+            data->tasks.push_back(task);
+            std::uint64_t token = 0;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex);
+                token = self->tasks.create(task);
+            }
+            if (token == 0)
+            {
+                data->tasks.pop_back();
+                return fail(error, LUCID_ERR_OUT_OF_HOST_MEMORY, "task table is full");
+            }
+            task->token = token;
+            *out_outcome = LUCID_RUN_PAUSED;
+            out_task->token = token;
+            *out_result = lucid_value_none();
+            return LUCID_OK;
+        }
+        catch (const std::bad_alloc &)
+        {
+            return fail(error, LUCID_ERR_OUT_OF_HOST_MEMORY, "failed to pause task");
         }
     }
 
@@ -280,7 +320,12 @@ extern "C" lucid_status lucid_task_run(lucid_runtime *runtime,
     {
         return fail(error, LUCID_ERR_BAD_HANDLE, "task token is not valid");
     }
-    if (step != LUCID_STEP_CONTINUE)
+    if (step != LUCID_STEP_CONTINUE && step != LUCID_STEP_INTO && step != LUCID_STEP_OVER &&
+        step != LUCID_STEP_OUT)
+    {
+        return fail(error, LUCID_ERR_INVALID_ARGUMENT, "step mode is not valid");
+    }
+    if (step != LUCID_STEP_CONTINUE && !task_data->paused)
     {
         return fail(error, LUCID_ERR_INVALID_ARGUMENT, "step mode requires a paused task");
     }
@@ -308,9 +353,20 @@ extern "C" lucid_status lucid_task_run(lucid_runtime *runtime,
     }
 
     data->last_result_string.clear();
+    for (std::uint64_t token : task_data->view_tokens)
+    {
+        self->views.release(token);
+    }
+    task_data->view_tokens.clear();
+    task_data->debug_text.clear();
     std::vector<const std::vector<Frame> *> suspended;
     suspended_frame_list(*data, suspended);
     account_suspended(data, task_data->execution);
+    std::vector<std::pair<std::string, std::uint32_t>> stops;
+    for (const Breakpoint &point : data->breakpoints)
+    {
+        stops.emplace_back(point.source, point.line);
+    }
     VmContext context;
     context.module = &data->module->module;
     context.state = &data->state;
@@ -324,6 +380,19 @@ extern "C" lucid_status lucid_task_run(lucid_runtime *runtime,
     context.base_memory = instance_memory_bytes(*data);
     context.heap = &data->heap;
     context.suspended_frames = &suspended;
+    context.debug_breakpoints = stops.empty() ? nullptr : &stops;
+    context.debug_stepping = step != LUCID_STEP_CONTINUE;
+    context.debug_mode = static_cast<std::uint32_t>(step);
+    context.debug_enabled = context.debug_stepping || !stops.empty();
+    if (!task_data->execution.frames.empty())
+    {
+        const Frame &frame = task_data->execution.frames.back();
+        const Function &fn = data->module->module.functions[frame.function];
+        const std::uint32_t relative = frame.ip - fn.code_offset;
+        context.debug_origin_depth =
+            static_cast<std::uint32_t>(task_data->execution.frames.size());
+        context.debug_origin_line = relative < fn.lines.size() ? fn.lines[relative].line : 0;
+    }
 
     VmError vm_error;
     lucid_status status = vm_run(context, task_data->execution, fuel, vm_error);
@@ -343,12 +412,21 @@ extern "C" lucid_status lucid_task_run(lucid_runtime *runtime,
         }
         return status;
     }
+    if (task_data->execution.debug_paused)
+    {
+        task_data->paused = true;
+        *out_outcome = LUCID_RUN_PAUSED;
+        *out_result = lucid_value_none();
+        return LUCID_OK;
+    }
     if (task_data->execution.suspended)
     {
+        task_data->paused = false;
         *out_outcome = LUCID_RUN_SUSPENDED;
         *out_result = lucid_value_none();
         return LUCID_OK;
     }
+    task_data->paused = false;
     task_data->finished = true;
     *out_outcome = LUCID_RUN_DONE;
     publish_result(data, task_data->execution.result, out_result);

@@ -218,6 +218,23 @@ namespace lucid
             VmExecution execution;
             std::uint64_t token = 0;
             bool finished = false;
+            bool paused = false;
+            std::deque<std::string> debug_text;
+            std::vector<std::uint64_t> view_tokens;
+        };
+
+        struct DebugViewData
+        {
+            std::uint64_t task = 0;
+            InstanceData *instance = nullptr;
+            Value value;
+        };
+
+        struct Breakpoint
+        {
+            std::uint32_t id = 0;
+            std::string source;
+            std::uint32_t line = 0;
         };
 
         struct InstanceData
@@ -232,6 +249,8 @@ namespace lucid
             std::uint64_t base_bytes = 0;
             std::string last_result_string;
             std::vector<std::shared_ptr<TaskData>> tasks;
+            std::vector<Breakpoint> breakpoints;
+            std::uint32_t next_breakpoint = 1;
         };
 
         struct SnapshotField
@@ -273,6 +292,7 @@ namespace lucid
             TokenTable<ModuleData> modules;
             TokenTable<InstanceData> instances;
             TokenTable<TaskData> tasks;
+            TokenTable<DebugViewData> views;
             TokenTable<SnapshotData> snapshots;
             TokenTable<ReportData> reports;
             TokenTable<TypeDesc> types;

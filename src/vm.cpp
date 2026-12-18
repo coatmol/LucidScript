@@ -1082,17 +1082,9 @@ namespace lucid
         }
         const Module &module = *context.module;
 
+        execution.debug_paused = false;
         while (!execution.done)
         {
-            if (fuel != kUnlimitedFuel)
-            {
-                if (fuel == 0)
-                {
-                    return trap(context, execution, LUCID_ERR_LIMIT_FUEL,
-                                "instruction fuel exhausted", error);
-                }
-                --fuel;
-            }
             if (execution.frames.empty())
             {
                 execution.done = true;
@@ -1110,6 +1102,81 @@ namespace lucid
             {
                 return trap(context, execution, LUCID_ERR_INTERNAL, "instruction pointer out of range",
                             error);
+            }
+            if (context.debug_enabled)
+            {
+                const bool resume_here = execution.debug_resume_ip == frame.ip;
+                if (resume_here)
+                {
+                    execution.debug_resume_ip = 0xFFFFFFFFu;
+                }
+                else
+                {
+                    const std::uint32_t relative = frame.ip - fn.code_offset;
+                    const std::uint32_t line =
+                        relative < fn.lines.size() ? fn.lines[relative].line : 0;
+                    const bool line_start =
+                        relative == 0 || relative >= fn.lines.size() ||
+                        fn.lines[relative - 1].line != line;
+                    std::string source;
+                    if (fn.source_index < module.sources.size())
+                    {
+                        source = module.sources[fn.source_index];
+                    }
+                    bool breakpoint = false;
+                    if (line_start && line != 0 && context.debug_breakpoints)
+                    {
+                        for (const auto &stop : *context.debug_breakpoints)
+                        {
+                            if (stop.second == line && stop.first == source)
+                            {
+                                breakpoint = true;
+                                break;
+                            }
+                        }
+                    }
+                    bool step_stop = false;
+                    if (context.debug_stepping)
+                    {
+                        const std::uint32_t depth =
+                            static_cast<std::uint32_t>(execution.frames.size());
+                        if (context.debug_mode == 1)
+                        {
+                            step_stop = line != context.debug_origin_line ||
+                                        depth != context.debug_origin_depth;
+                        }
+                        else if (context.debug_mode == 2)
+                        {
+                            if (depth < context.debug_origin_depth)
+                            {
+                                step_stop = true;
+                            }
+                            else if (depth == context.debug_origin_depth)
+                            {
+                                step_stop = line != context.debug_origin_line;
+                            }
+                        }
+                        else if (context.debug_mode == 3)
+                        {
+                            step_stop = depth < context.debug_origin_depth;
+                        }
+                    }
+                    if (breakpoint || step_stop)
+                    {
+                        execution.debug_paused = true;
+                        execution.debug_resume_ip = frame.ip;
+                        return LUCID_OK;
+                    }
+                }
+            }
+            if (fuel != kUnlimitedFuel)
+            {
+                if (fuel == 0)
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_FUEL,
+                                "instruction fuel exhausted", error);
+                }
+                --fuel;
             }
             const Instruction ins = module.code[frame.ip];
 

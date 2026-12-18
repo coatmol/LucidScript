@@ -66,7 +66,8 @@ namespace
                      diag.column, diag.message.c_str());
     }
 
-    bool compile_to_module(const std::string &path, lucid::Module &module)
+    bool compile_to_module(const std::string &path, lucid::Module &module,
+                           const lucid::CompileOptions &extra = {})
     {
         std::string source;
         if (!read_file(path, source))
@@ -74,7 +75,7 @@ namespace
             std::fprintf(stderr, "lucid: cannot read '%s'\n", path.c_str());
             return false;
         }
-        lucid::CompileOptions options;
+        lucid::CompileOptions options = extra;
         std::filesystem::path file(path);
         options.base_directory = file.parent_path().string();
         lucid::CompileResult result =
@@ -165,19 +166,30 @@ namespace
 
     int command_build(int argc, char **argv)
     {
-        if (argc < 3 || argc > 5)
+        if (argc < 3)
         {
-            std::fprintf(stderr, "usage: lucid build <file.luc> [-o <out.lux>]\n");
+            std::fprintf(stderr,
+                         "usage: lucid build <file.luc> [-o <out.lux>] [--cache <dir>] [--strip-locals]\n");
             return 2;
         }
         std::string input = argv[2];
         std::string output;
+        lucid::CompileOptions options;
         for (int i = 3; i < argc; ++i)
         {
             std::string arg = argv[i];
             if (arg == "-o" && i + 1 < argc)
             {
                 output = argv[++i];
+            }
+            else if (arg == "--cache" && i + 1 < argc)
+            {
+                options.cache_enabled = true;
+                options.cache_directory = argv[++i];
+            }
+            else if (arg == "--strip-locals")
+            {
+                options.strip_locals = true;
             }
             else
             {
@@ -192,7 +204,7 @@ namespace
             output = p.string();
         }
         lucid::Module module;
-        if (!compile_to_module(input, module))
+        if (!compile_to_module(input, module, options))
         {
             return 1;
         }
@@ -446,8 +458,7 @@ namespace
 
     int command_lsp()
     {
-        std::fprintf(stderr, "lucid: language server support is not implemented yet\n");
-        return 1;
+        return lucid::run_language_server(std::cin, std::cout);
     }
 } // namespace
 

@@ -1,5 +1,8 @@
 #include "test_common.hpp"
 
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 namespace
@@ -219,6 +222,69 @@ export def calc() -> Float:
         std::vector<std::uint8_t> rewritten = lucid::write_module(loaded);
         CHECK(rewritten == bytes);
     }
+
+    void test_diagnostics_cache_and_lsp()
+    {
+        lucid::Diagnostic diagnostic =
+            test::compile_fail("export Int f()\n    return missing\nend\n");
+        std::string json = lucid::diagnostic_json(diagnostic);
+        CHECK(json.find("\"code\":\"unknown-name\"") != std::string::npos);
+        CHECK(json.find("\"line\":2") != std::string::npos);
+        CHECK(json.find("\"severity\":\"error\"") != std::string::npos);
+
+        const std::filesystem::path cache =
+            std::filesystem::temp_directory_path() / "lucid-cache-milestone6";
+        std::filesystem::remove_all(cache);
+        lucid::CompileOptions options;
+        options.cache_enabled = true;
+        options.cache_directory = cache.string();
+        const std::string source = "export Int id(Int x)\n    return x\nend\n";
+        lucid::CompileResult first = lucid::compile_source(source, "main", "main.luc", options);
+        CHECK(first.ok);
+        CHECK(!first.cache_hit);
+        lucid::CompileResult second = lucid::compile_source(source, "main", "main.luc", options);
+        CHECK(second.ok);
+        CHECK(second.cache_hit);
+        CHECK_EQ(second.module.functions.size(), first.module.functions.size());
+        for (const std::filesystem::directory_entry &entry :
+             std::filesystem::directory_iterator(cache))
+        {
+            std::ofstream output(entry.path(), std::ios::binary | std::ios::trunc);
+            output << "corrupt";
+        }
+        lucid::CompileResult third = lucid::compile_source(source, "main", "main.luc", options);
+        CHECK(third.ok);
+        CHECK(!third.cache_hit);
+        std::filesystem::remove_all(cache);
+
+        std::stringstream input;
+        std::stringstream output;
+        auto send = [&](const std::string &body) {
+            input << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+        };
+        send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+        send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+             "\"uri\":\"file:///main.luc\",\"text\":\"export Int f()\\n    return missing\\nend\\n\"}}}");
+        send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+             "\"uri\":\"file:///add.luc\",\"text\":\"export Int add(Int a, Int b)\\n    return a + b\\nend\\n\"}}}");
+        send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{"
+             "\"textDocument\":{\"uri\":\"file:///add.luc\"},\"position\":{\"line\":0,\"character\":12}}}");
+        send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/definition\",\"params\":{"
+             "\"textDocument\":{\"uri\":\"file:///add.luc\"},\"position\":{\"line\":1,\"character\":12}}}");
+        send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/completion\",\"params\":{"
+             "\"textDocument\":{\"uri\":\"file:///add.luc\"},\"position\":{\"line\":1,\"character\":4}}}");
+        send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/semanticTokens/full\",\"params\":{"
+             "\"textDocument\":{\"uri\":\"file:///add.luc\"}}}");
+        send("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+        CHECK(lucid::run_language_server(input, output) == 0);
+        const std::string messages = output.str();
+        CHECK(messages.find("hoverProvider") != std::string::npos);
+        CHECK(messages.find("publishDiagnostics") != std::string::npos);
+        CHECK(messages.find("unknown name") != std::string::npos);
+        CHECK(messages.find("Int add") != std::string::npos);
+        CHECK(messages.find("\"label\":\"add\"") != std::string::npos);
+        CHECK(messages.find("\"data\":[") != std::string::npos);
+    }
 } // namespace
 
 int main()
@@ -233,6 +299,7 @@ int main()
     test_flow_and_conditions();
     test_operator_semantics();
     test_write_and_reload();
+    test_diagnostics_cache_and_lsp();
     std::printf("compiler_tests passed\n");
     return 0;
 }

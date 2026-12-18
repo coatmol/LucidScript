@@ -84,6 +84,7 @@ namespace lucid
             modules.init(tag);
             instances.init(tag);
             tasks.init(tag);
+            views.init(tag);
             snapshots.init(tag);
             reports.init(tag);
             types.init(tag);

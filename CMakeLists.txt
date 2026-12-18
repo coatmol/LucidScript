@@ -61,6 +61,7 @@ add_library(lucid_compiler STATIC
     src/lexer.cpp
     src/parser.cpp
     src/compiler.cpp
+    src/lsp.cpp
 )
 target_include_directories(lucid_compiler PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include

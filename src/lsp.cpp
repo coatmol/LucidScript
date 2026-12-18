@@ -1,0 +1,804 @@
+#include "compiler.hpp"
+
+#include "lexer.hpp"
+
+#include <cctype>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace lucid
+{
+    namespace
+    {
+        struct Json
+        {
+            enum class Kind
+            {
+                Null,
+                Bool,
+                Number,
+                String,
+                Array,
+                Object
+            };
+            Kind kind = Kind::Null;
+            bool boolean = false;
+            double number = 0;
+            std::string text;
+            std::vector<Json> items;
+            std::vector<std::pair<std::string, Json>> fields;
+
+            const Json *field(const std::string &name) const
+            {
+                for (const auto &entry : fields)
+                {
+                    if (entry.first == name)
+                    {
+                        return &entry.second;
+                    }
+                }
+                return nullptr;
+            }
+        };
+
+        class JsonParser
+        {
+        public:
+            explicit JsonParser(const std::string &text) : text(text)
+            {
+            }
+
+            bool parse(Json &out)
+            {
+                skip();
+                if (!value(out))
+                {
+                    return false;
+                }
+                skip();
+                return index == text.size();
+            }
+
+        private:
+            const std::string &text;
+            std::size_t index = 0;
+
+            void skip()
+            {
+                while (index < text.size() && std::isspace(static_cast<unsigned char>(text[index])))
+                {
+                    ++index;
+                }
+            }
+
+            bool value(Json &out)
+            {
+                skip();
+                if (index >= text.size())
+                {
+                    return false;
+                }
+                char c = text[index];
+                if (c == '{')
+                {
+                    return object(out);
+                }
+                if (c == '[')
+                {
+                    return array(out);
+                }
+                if (c == '"')
+                {
+                    return string(out.text) && (out.kind = Json::Kind::String, true);
+                }
+                if (c == 't' || c == 'f')
+                {
+                    return boolean(out);
+                }
+                if (c == 'n')
+                {
+                    return literal("null") && (out.kind = Json::Kind::Null, true);
+                }
+                return number(out);
+            }
+
+            bool literal(const char *word)
+            {
+                for (std::size_t i = 0; word[i] != '\0'; ++i)
+                {
+                    if (index >= text.size() || text[index] != word[i])
+                    {
+                        return false;
+                    }
+                    ++index;
+                }
+                return true;
+            }
+
+            bool boolean(Json &out)
+            {
+                if (literal("true"))
+                {
+                    out.kind = Json::Kind::Bool;
+                    out.boolean = true;
+                    return true;
+                }
+                return literal("false") && (out.kind = Json::Kind::Bool, out.boolean = false, true);
+            }
+
+            bool number(Json &out)
+            {
+                std::size_t start = index;
+                if (index < text.size() && text[index] == '-')
+                {
+                    ++index;
+                }
+                if (index >= text.size() || !std::isdigit(static_cast<unsigned char>(text[index])))
+                {
+                    return false;
+                }
+                while (index < text.size() && std::isdigit(static_cast<unsigned char>(text[index])))
+                {
+                    ++index;
+                }
+                out.kind = Json::Kind::Number;
+                out.number = std::stod(text.substr(start, index - start));
+                return true;
+            }
+
+            bool string(std::string &out)
+            {
+                if (index >= text.size() || text[index] != '"')
+                {
+                    return false;
+                }
+                ++index;
+                out.clear();
+                while (index < text.size())
+                {
+                    char c = text[index++];
+                    if (c == '"')
+                    {
+                        return true;
+                    }
+                    if (c == '\\' && index < text.size())
+                    {
+                        char escaped = text[index++];
+                        if (escaped == 'n')
+                        {
+                            out.push_back('\n');
+                        }
+                        else if (escaped == 'r')
+                        {
+                            out.push_back('\r');
+                        }
+                        else if (escaped == 't')
+                        {
+                            out.push_back('\t');
+                        }
+                        else
+                        {
+                            out.push_back(escaped);
+                        }
+                    }
+                    else
+                    {
+                        out.push_back(c);
+                    }
+                }
+                return false;
+            }
+
+            bool object(Json &out)
+            {
+                ++index;
+                out.kind = Json::Kind::Object;
+                skip();
+                if (index < text.size() && text[index] == '}')
+                {
+                    ++index;
+                    return true;
+                }
+                while (index < text.size())
+                {
+                    std::string key;
+                    Json child;
+                    if (!string(key))
+                    {
+                        return false;
+                    }
+                    skip();
+                    if (index >= text.size() || text[index++] != ':')
+                    {
+                        return false;
+                    }
+                    if (!value(child))
+                    {
+                        return false;
+                    }
+                    out.fields.emplace_back(std::move(key), std::move(child));
+                    skip();
+                    if (index < text.size() && text[index] == ',')
+                    {
+                        ++index;
+                        continue;
+                    }
+                    if (index < text.size() && text[index] == '}')
+                    {
+                        ++index;
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            }
+
+            bool array(Json &out)
+            {
+                ++index;
+                out.kind = Json::Kind::Array;
+                skip();
+                if (index < text.size() && text[index] == ']')
+                {
+                    ++index;
+                    return true;
+                }
+                while (index < text.size())
+                {
+                    Json child;
+                    if (!value(child))
+                    {
+                        return false;
+                    }
+                    out.items.push_back(std::move(child));
+                    skip();
+                    if (index < text.size() && text[index] == ',')
+                    {
+                        ++index;
+                        continue;
+                    }
+                    if (index < text.size() && text[index] == ']')
+                    {
+                        ++index;
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            }
+        };
+
+        std::string json_escape(const std::string &text)
+        {
+            std::string out;
+            out.push_back('"');
+            for (unsigned char c : text)
+            {
+                if (c == '"' || c == '\\')
+                {
+                    out.push_back('\\');
+                    out.push_back(static_cast<char>(c));
+                }
+                else if (c == '\n')
+                {
+                    out += "\\n";
+                }
+                else if (c < 0x20)
+                {
+                    out.push_back(' ');
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(c));
+                }
+            }
+            out.push_back('"');
+            return out;
+        }
+
+        void write_message(std::ostream &output, const std::string &body)
+        {
+            output << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+            output.flush();
+        }
+
+        bool read_message(std::istream &input, std::string &body)
+        {
+            std::string line;
+            std::size_t length = 0;
+            while (std::getline(input, line))
+            {
+                if (!line.empty() && line.back() == '\r')
+                {
+                    line.pop_back();
+                }
+                if (line.empty())
+                {
+                    break;
+                }
+                const std::string prefix = "Content-Length:";
+                if (line.compare(0, prefix.size(), prefix) == 0)
+                {
+                    length = static_cast<std::size_t>(std::stoul(line.substr(prefix.size())));
+                }
+            }
+            if (!input || length == 0)
+            {
+                return false;
+            }
+            body.assign(length, '\0');
+            input.read(&body[0], static_cast<std::streamsize>(length));
+            return static_cast<std::size_t>(input.gcount()) == length;
+        }
+
+        std::uint32_t utf16_length(const std::string &text, std::size_t begin, std::size_t end)
+        {
+            std::uint32_t count = 0;
+            for (std::size_t i = begin; i < end && i < text.size();)
+            {
+                unsigned char c = static_cast<unsigned char>(text[i]);
+                std::size_t width = 1;
+                if ((c & 0x80u) == 0)
+                {
+                    width = 1;
+                }
+                else if ((c & 0xE0u) == 0xC0u)
+                {
+                    width = 2;
+                }
+                else if ((c & 0xF0u) == 0xE0u)
+                {
+                    width = 3;
+                }
+                else
+                {
+                    width = 4;
+                    count += 1;
+                }
+                count += 1;
+                i += width;
+            }
+            return count;
+        }
+
+        std::size_t byte_at(const std::string &text, std::uint32_t line, std::uint32_t character)
+        {
+            std::uint32_t current = 0;
+            std::size_t index = 0;
+            while (index < text.size() && current + 1 < line)
+            {
+                if (text[index++] == '\n')
+                {
+                    ++current;
+                }
+            }
+            std::size_t line_end = text.find('\n', index);
+            if (line_end == std::string::npos)
+            {
+                line_end = text.size();
+            }
+            std::uint32_t seen = 0;
+            while (index < line_end && seen < character)
+            {
+                unsigned char c = static_cast<unsigned char>(text[index]);
+                std::size_t width = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+                index += width;
+                seen += c >= 0xF0 ? 2 : 1;
+            }
+            return index;
+        }
+
+        std::string word_at(const std::string &text, std::size_t index)
+        {
+            if (index > text.size())
+            {
+                return {};
+            }
+            if (index == text.size() ||
+                !std::isalnum(static_cast<unsigned char>(text[index])) && text[index] != '_')
+            {
+                if (index == 0)
+                {
+                    return {};
+                }
+                --index;
+            }
+            while (index > 0 && (std::isalnum(static_cast<unsigned char>(text[index - 1])) ||
+                                 text[index - 1] == '_'))
+            {
+                --index;
+            }
+            std::size_t end = index;
+            while (end < text.size() &&
+                   (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '_'))
+            {
+                ++end;
+            }
+            return text.substr(index, end - index);
+        }
+
+        struct Document
+        {
+            std::string text;
+            Module module;
+            bool compiled = false;
+            Diagnostic diagnostic;
+        };
+
+        void analyze(Document &document, const std::string &name)
+        {
+            CompileResult result = compile_source(document.text, name, name + ".luc");
+            document.compiled = result.ok;
+            document.module = std::move(result.module);
+            document.diagnostic = result.diagnostic;
+        }
+
+        std::string diagnostics_json(const Document &document)
+        {
+            std::string out = "[";
+            if (document.diagnostic.valid)
+            {
+                out += "{\"range\":{\"start\":{\"line\":";
+                out += std::to_string(document.diagnostic.line > 0 ? document.diagnostic.line - 1
+                                                                   : 0);
+                out += ",\"character\":";
+                out += std::to_string(document.diagnostic.column > 0
+                                          ? document.diagnostic.column - 1
+                                          : 0);
+                out += "},\"end\":{\"line\":";
+                out += std::to_string(document.diagnostic.line > 0 ? document.diagnostic.line - 1
+                                                                   : 0);
+                out += ",\"character\":";
+                out += std::to_string(document.diagnostic.column > 0 ? document.diagnostic.column
+                                                                     : 1);
+                out += "}},\"severity\":1,\"source\":\"lucid\",\"message\":";
+                out += json_escape(document.diagnostic.message);
+                out += ",\"code\":";
+                out += json_escape(document.diagnostic.code);
+                out += "}";
+            }
+            out.push_back(']');
+            return out;
+        }
+
+        std::string signature_of(const Module &module, const Function &fn)
+        {
+            std::string out = type_name(module, fn.signature.ret);
+            out.push_back(' ');
+            out += fn.name;
+            out.push_back('(');
+            for (std::size_t i = 0; i < fn.signature.params.size(); ++i)
+            {
+                if (i > 0)
+                {
+                    out += ", ";
+                }
+                out += type_name(module, fn.signature.params[i]);
+                if (i < fn.parameters.size())
+                {
+                    out.push_back(' ');
+                    out += fn.parameters[i].name;
+                }
+            }
+            out.push_back(')');
+            return out;
+        }
+
+        const Function *find_function(const Module &module, const std::string &name)
+        {
+            for (const Function &fn : module.functions)
+            {
+                if (fn.name == name ||
+                    (fn.name.size() > name.size() &&
+                     fn.name.compare(fn.name.size() - name.size(), name.size(), name) == 0 &&
+                     fn.name[fn.name.size() - name.size() - 1] == '.'))
+                {
+                    return &fn;
+                }
+            }
+            return nullptr;
+        }
+
+        int token_type_for(TokenKind kind, const std::string &text, const Module *module)
+        {
+            if (kind == TokenKind::StringLiteral)
+            {
+                return 17;
+            }
+            if (kind == TokenKind::IntLiteral || kind == TokenKind::FloatLiteral)
+            {
+                return 18;
+            }
+            if (kind >= TokenKind::KwDef && kind <= TokenKind::KwAttribute)
+            {
+                return 14;
+            }
+            if (kind == TokenKind::At)
+            {
+                return 19;
+            }
+            if (kind == TokenKind::Identifier && module)
+            {
+                for (const Function &fn : module->functions)
+                {
+                    if (fn.name == text)
+                    {
+                        return 12;
+                    }
+                }
+                for (const ModuleType &type : module->types)
+                {
+                    if (type.name == text)
+                    {
+                        return type.form == TypeForm::Class ? 2 : 1;
+                    }
+                }
+            }
+            return -1;
+        }
+    } // namespace
+
+    int run_language_server(std::istream &input, std::ostream &output)
+    {
+        std::map<std::string, Document> documents;
+        std::string body;
+        while (read_message(input, body))
+        {
+            Json message;
+            JsonParser parser(body);
+            if (!parser.parse(message) || message.kind != Json::Kind::Object)
+            {
+                continue;
+            }
+            const Json *method_field = message.field("method");
+            if (!method_field || method_field->kind != Json::Kind::String)
+            {
+                continue;
+            }
+            const std::string method = method_field->text;
+            const Json *id = message.field("id");
+            const Json *params = message.field("params");
+            auto reply = [&](const std::string &result) {
+                if (!id)
+                {
+                    return;
+                }
+                std::string payload = "{\"jsonrpc\":\"2.0\",\"id\":";
+                if (id->kind == Json::Kind::Number)
+                {
+                    payload += std::to_string(static_cast<long long>(id->number));
+                }
+                else if (id->kind == Json::Kind::String)
+                {
+                    payload += json_escape(id->text);
+                }
+                else
+                {
+                    payload += "null";
+                }
+                payload += ",\"result\":";
+                payload += result;
+                payload += "}";
+                write_message(output, payload);
+            };
+            if (method == "initialize")
+            {
+                reply("{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,"
+                      "\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},"
+                      "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\","
+                      "\"class\",\"enum\",\"interface\",\"struct\",\"typeParameter\",\"parameter\","
+                      "\"variable\",\"property\",\"enumMember\",\"function\",\"method\",\"keyword\","
+                      "\"modifier\",\"comment\",\"string\",\"number\",\"decorator\"],\"tokenModifiers\":[]},"
+                      "\"full\":true}}}");
+            }
+            else if (method == "shutdown")
+            {
+                reply("null");
+            }
+            else if (method == "exit")
+            {
+                return 0;
+            }
+            else if ((method == "textDocument/didOpen" || method == "textDocument/didChange") &&
+                     params)
+            {
+                const Json *doc = params->field("textDocument");
+                const Json *uri = doc ? doc->field("uri") : nullptr;
+                std::string text;
+                if (method == "textDocument/didOpen")
+                {
+                    const Json *opened = doc ? doc->field("text") : nullptr;
+                    if (opened && opened->kind == Json::Kind::String)
+                    {
+                        text = opened->text;
+                    }
+                }
+                else
+                {
+                    const Json *changes = params->field("contentChanges");
+                    if (changes && !changes->items.empty() &&
+                        changes->items[0].field("text") &&
+                        changes->items[0].field("text")->kind == Json::Kind::String)
+                    {
+                        text = changes->items[0].field("text")->text;
+                    }
+                }
+                if (uri && uri->kind == Json::Kind::String)
+                {
+                    Document &document = documents[uri->text];
+                    document.text = std::move(text);
+                    std::string name = "main";
+                    const std::size_t slash = uri->text.find_last_of('/');
+                    if (slash != std::string::npos)
+                    {
+                        name = uri->text.substr(slash + 1);
+                        const std::size_t dot = name.find('.');
+                        if (dot != std::string::npos)
+                        {
+                            name = name.substr(0, dot);
+                        }
+                    }
+                    analyze(document, name.empty() ? "main" : name);
+                    std::string note = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                                       "\"params\":{\"uri\":";
+                    note += json_escape(uri->text);
+                    note += ",\"diagnostics\":";
+                    note += diagnostics_json(document);
+                    note += "}}";
+                    write_message(output, note);
+                }
+            }
+            else if (method == "textDocument/hover" && params && id)
+            {
+                const Json *doc = params->field("textDocument");
+                const Json *uri = doc ? doc->field("uri") : nullptr;
+                const Json *position = params->field("position");
+                std::string contents = "null";
+                if (uri && position && position->field("line") && position->field("character"))
+                {
+                    auto found = documents.find(uri->text);
+                    if (found != documents.end() && found->second.compiled)
+                    {
+                        const std::string name = word_at(
+                            found->second.text,
+                            byte_at(found->second.text,
+                                    static_cast<std::uint32_t>(position->field("line")->number) + 1,
+                                    static_cast<std::uint32_t>(
+                                        position->field("character")->number)));
+                        if (const Function *fn = find_function(found->second.module, name))
+                        {
+                            contents = std::string("{\"contents\":{\"kind\":\"plaintext\",\"value\":") +
+                                       json_escape(signature_of(found->second.module, *fn)) + "}}";
+                        }
+                    }
+                }
+                reply(contents);
+            }
+            else if (method == "textDocument/definition" && params && id)
+            {
+                const Json *doc = params->field("textDocument");
+                const Json *uri = doc ? doc->field("uri") : nullptr;
+                const Json *position = params->field("position");
+                std::string result = "null";
+                if (uri && position && position->field("line") && position->field("character"))
+                {
+                    auto found = documents.find(uri->text);
+                    if (found != documents.end() && found->second.compiled)
+                    {
+                        const std::string name = word_at(
+                            found->second.text,
+                            byte_at(found->second.text,
+                                    static_cast<std::uint32_t>(position->field("line")->number) + 1,
+                                    static_cast<std::uint32_t>(
+                                        position->field("character")->number)));
+                        if (const Function *fn = find_function(found->second.module, name))
+                        {
+                            std::uint32_t line = fn->lines.empty() ? 1 : fn->lines.front().line;
+                            result = std::string("{\"uri\":") + json_escape(uri->text) +
+                                     ",\"range\":{\"start\":{\"line\":" +
+                                     std::to_string(line > 0 ? line - 1 : 0) +
+                                     ",\"character\":0},\"end\":{\"line\":" +
+                                     std::to_string(line > 0 ? line - 1 : 0) +
+                                     ",\"character\":1}}}";
+                        }
+                    }
+                }
+                reply(result);
+            }
+            else if (method == "textDocument/completion" && params && id)
+            {
+                const Json *doc = params->field("textDocument");
+                const Json *uri = doc ? doc->field("uri") : nullptr;
+                std::string items = "[";
+                bool first = true;
+                auto add = [&](const std::string &label, int kind) {
+                    if (!first)
+                    {
+                        items.push_back(',');
+                    }
+                    first = false;
+                    items += "{\"label\":";
+                    items += json_escape(label);
+                    items += ",\"kind\":";
+                    items += std::to_string(kind);
+                    items += "}";
+                };
+                if (uri)
+                {
+                    auto found = documents.find(uri->text);
+                    if (found != documents.end() && found->second.compiled)
+                    {
+                        for (const Function &fn : found->second.module.functions)
+                        {
+                            add(fn.name, 3);
+                        }
+                    }
+                }
+                add("if", 14);
+                add("while", 14);
+                add("return", 14);
+                items.push_back(']');
+                reply(items);
+            }
+            else if (method == "textDocument/semanticTokens/full" && params && id)
+            {
+                const Json *doc = params->field("textDocument");
+                const Json *uri = doc ? doc->field("uri") : nullptr;
+                std::string data = "[";
+                if (uri)
+                {
+                    auto found = documents.find(uri->text);
+                    if (found != documents.end())
+                    {
+                        LexResult lexed = lex(found->second.text);
+                        std::uint32_t previous_line = 0;
+                        std::uint32_t previous_char = 0;
+                        bool any = false;
+                        const Module *module =
+                            found->second.compiled ? &found->second.module : nullptr;
+                        for (const Token &token : lexed.tokens)
+                        {
+                            int type = token_type_for(token.kind, token.text, module);
+                            if (type < 0 || token.line == 0)
+                            {
+                                continue;
+                            }
+                            std::uint32_t line = token.line - 1;
+                            std::uint32_t character =
+                                utf16_length(found->second.text, 0, token.start);
+                            std::size_t line_start = found->second.text.rfind('\n', token.start);
+                            line_start = line_start == std::string::npos ? 0 : line_start + 1;
+                            character = utf16_length(found->second.text, line_start, token.start);
+                            std::uint32_t length =
+                                utf16_length(found->second.text, token.start, token.end);
+                            std::uint32_t delta_line = line - previous_line;
+                            std::uint32_t delta_char =
+                                delta_line == 0 ? character - previous_char : character;
+                            if (any)
+                            {
+                                data.push_back(',');
+                            }
+                            any = true;
+                            data += std::to_string(delta_line) + "," + std::to_string(delta_char) +
+                                    "," + std::to_string(length) + "," + std::to_string(type) +
+                                    ",0";
+                            previous_line = line;
+                            previous_char = character;
+                        }
+                    }
+                }
+                data.push_back(']');
+                reply(std::string("{\"data\":") + data + "}");
+            }
+            else if (id)
+            {
+                reply("null");
+            }
+        }
+        return 0;
+    }
+} // namespace lucid

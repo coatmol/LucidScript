@@ -338,6 +338,15 @@ namespace lucid
         std::uint32_t function = 0;
     };
 
+    struct LocalDebug
+    {
+        std::string name;
+        TypeId type = kTypeNone;
+        std::uint32_t slot = 0;
+        std::uint32_t start = 0;
+        std::uint32_t end = 0;
+    };
+
     struct Function
     {
         std::string name;
@@ -348,6 +357,8 @@ namespace lucid
         std::uint32_t max_stack = 0;
         std::uint32_t flags = 0;
         std::vector<LineInfo> lines;
+        std::uint16_t source_index = 0;
+        std::vector<LocalDebug> local_debug;
         std::vector<std::uint16_t> cell_slots;
         std::vector<std::uint16_t> capture_slots;
         std::vector<std::uint16_t> capture_from;
@@ -388,6 +399,7 @@ namespace lucid
     struct Diagnostic
     {
         bool valid = false;
+        std::string code = "error";
         std::string message;
         std::uint32_t start = 0;
         std::uint32_t end = 0;

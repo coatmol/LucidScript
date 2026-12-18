@@ -672,6 +672,32 @@ namespace lucid
                     lines.u32(line.column);
                 }
             }
+            bool write_locals = false;
+            for (const Function &fn : module.functions)
+            {
+                if (fn.source_index != 0 || !fn.local_debug.empty())
+                {
+                    write_locals = true;
+                    break;
+                }
+            }
+            if (write_locals)
+            {
+                lines.u32(static_cast<std::uint32_t>(module.functions.size()));
+                for (const Function &fn : module.functions)
+                {
+                    lines.u16(fn.source_index);
+                    lines.u32(static_cast<std::uint32_t>(fn.local_debug.size()));
+                    for (const LocalDebug &local : fn.local_debug)
+                    {
+                        lines.str(local.name);
+                        lines.u8(static_cast<std::uint8_t>(local.type.value));
+                        lines.u32(local.slot);
+                        lines.u32(local.start);
+                        lines.u32(local.end);
+                    }
+                }
+            }
             write_section(sections, kSectionLines, lines.bytes);
         }
         const bool write_types = module.types.size() > kTypePrimitiveCount;
@@ -797,7 +823,6 @@ namespace lucid
             }
             write_section(sections, kSectionAttributes, attrs.bytes);
         }
-
         Writer header;
         header.bytes.push_back('L');
         header.bytes.push_back('U');
@@ -1464,6 +1489,46 @@ namespace lucid
                         return bad("line table contains an invalid location");
                     }
                     module.functions[i].lines.push_back(LineInfo{line, column});
+                }
+            }
+            if (lines.remaining() != 0)
+            {
+                std::uint32_t function_count = 0;
+                if (!lines.u32(function_count) || function_count != module.functions.size())
+                {
+                    return bad("line table debug trailer does not match");
+                }
+                for (Function &fn : module.functions)
+                {
+                    std::uint16_t source_index = 0;
+                    std::uint32_t local_count = 0;
+                    if (!lines.u16(source_index) || !lines.u32(local_count) ||
+                        local_count > limits.max_locals)
+                    {
+                        return bad(lines.error.empty() ? "line table debug trailer is truncated"
+                                                       : lines.error);
+                    }
+                    if (!module.sources.empty() && source_index >= module.sources.size())
+                    {
+                        return bad("debug source index is out of range");
+                    }
+                    fn.source_index = source_index;
+                    fn.local_debug.resize(local_count);
+                    for (LocalDebug &local : fn.local_debug)
+                    {
+                        std::uint8_t type_raw = 0;
+                        if (!lines.str(local.name, limits.max_string_bytes, false) ||
+                            !lines.u8(type_raw) || !lines.u32(local.slot) ||
+                            !lines.u32(local.start) || !lines.u32(local.end))
+                        {
+                            return bad(lines.error);
+                        }
+                        local.type = TypeId{type_raw};
+                        if (!type_index_valid(module, local.type))
+                        {
+                            return bad("debug local type is invalid");
+                        }
+                    }
                 }
             }
             if (!lines.finish())

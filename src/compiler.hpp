@@ -2,6 +2,7 @@
 
 #include "module.hpp"
 
+#include <iosfwd>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,6 +14,9 @@ namespace lucid
     {
         bool include_debug_lines = true;
         bool naming_warnings = true;
+        bool strip_locals = false;
+        bool cache_enabled = false;
+        std::string cache_directory;
         std::string base_directory;
         std::unordered_map<std::string, std::string> bundled_sources;
     };
@@ -20,10 +24,14 @@ namespace lucid
     struct CompileResult
     {
         bool ok = false;
+        bool cache_hit = false;
         Module module;
         Diagnostic diagnostic;
         std::vector<Diagnostic> warnings;
     };
+
+    std::string diagnostic_json(const Diagnostic &diagnostic);
+    int run_language_server(std::istream &input, std::ostream &output);
 
     CompileResult compile_source(const std::string &source,
                                  const std::string &module_name,

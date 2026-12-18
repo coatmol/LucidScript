@@ -1,6 +1,7 @@
 #include "compiler.hpp"
 
 #include "ast.hpp"
+#include "module_io.hpp"
 #include "hash.hpp"
 #include "lexer.hpp"
 #include "parser.hpp"
@@ -55,6 +56,7 @@ namespace lucid
             Diagnostic &diag;
             std::vector<Diagnostic> &warnings;
             bool naming_warnings = true;
+            bool keep_locals = true;
             bool failed = false;
 
             std::unordered_map<std::string, FunctionInfo> functions;
@@ -147,6 +149,8 @@ namespace lucid
                     failed = true;
                     diag.valid = true;
                     diag.message = message;
+                    diag.code = message.find("unknown name") != std::string::npos ? "unknown-name"
+                                                                                  : "error";
                     diag.line = line;
                     diag.column = column;
                     diag.start = start;
@@ -3388,6 +3392,7 @@ namespace lucid
                             }
                             current->locals.push_back(target_type);
                             locals[stmt.name] = LocalSlot{slot, target_type};
+                            remember_local(stmt.name, target_type, slot);
                         }
                     }
                     else
@@ -3419,6 +3424,7 @@ namespace lucid
                             }
                             current->locals.push_back(target_type);
                             locals[stmt.name] = LocalSlot{slot, target_type};
+                            remember_local(stmt.name, target_type, slot);
                         }
                     }
                     if (!target_local)
@@ -3612,6 +3618,7 @@ namespace lucid
                         std::uint32_t jump_end = emit(Op::JumpIfFalse, 0, 0, 0, stmt.line, stmt.column);
                         auto saved_locals = locals;
                         locals[stmt.names[0]] = LocalSlot{name_slot, TypeKind::Int};
+                        remember_local(stmt.names[0], TypeKind::Int, name_slot);
                         emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
                              stmt.column);
                         emit_loop_store(name_slot, stmt.names[0], stmt.body, stmt.line, stmt.column);
@@ -3686,10 +3693,16 @@ namespace lucid
                             current->locals.push_back(TypeKind::Int);
                             locals[stmt.names[0]] = LocalSlot{index_name, TypeKind::Int};
                             locals[stmt.names[1]] = LocalSlot{name_slot, TypeKind::String};
+                            remember_local(stmt.names[0], TypeKind::Int, index_name);
+                            remember_local(stmt.names[1], TypeKind::String, name_slot);
                             emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0,
                                  stmt.line, stmt.column);
                             emit_loop_store(index_name, stmt.names[0], stmt.body, stmt.line,
                                             stmt.column);
+                        }
+                        else
+                        {
+                            remember_local(stmt.names[0], TypeKind::String, name_slot);
                         }
                         emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(collection_slot), 0,
                              stmt.line, stmt.column);
@@ -3762,6 +3775,7 @@ namespace lucid
                     TypeId second = is_map_type(collection) ? map_value(collection) : TypeKind::Int;
                     auto bind = [&](const std::string &name, TypeId type, std::uint32_t slot) {
                         locals[name] = LocalSlot{slot, type};
+                        remember_local(name, type, slot);
                     };
                     if (current->locals.size() + stmt.names.size() > 0xFFFF)
                     {
@@ -5911,12 +5925,14 @@ namespace lucid
                 {
                     locals[expr.names[i]] =
                         LocalSlot{static_cast<std::uint32_t>(i), current->locals[i]};
+                    remember_local(expr.names[i], current->locals[i], static_cast<std::uint32_t>(i));
                 }
                 for (std::size_t i = 0; i < pending.captures.size(); ++i)
                 {
                     std::uint32_t slot =
                         static_cast<std::uint32_t>(current->signature.params.size() + i);
                     locals[pending.captures[i]] = LocalSlot{slot, current->locals[slot]};
+                    remember_local(pending.captures[i], current->locals[slot], slot);
                 }
                 if (!expr.children.empty())
                 {
@@ -5929,6 +5945,7 @@ namespace lucid
                 emit(Op::Return, 0, 0, 0, expr.line, expr.column);
                 Function &done = module.functions[current_index];
                 done.code_count = static_cast<std::uint32_t>(module.code.size() - current_offset);
+                seal_locals(done);
                 std::uint32_t max_stack = done.code_count + 16;
                 if (max_stack > 65535)
                 {
@@ -5944,6 +5961,37 @@ namespace lucid
                     done.flags |= kFunctionFlagCells;
                 }
                 current = nullptr;
+            }
+
+            void remember_local(const std::string &name, TypeId type, std::uint32_t slot)
+            {
+                if (!keep_locals || !current || name.empty())
+                {
+                    return;
+                }
+                for (const LocalDebug &local : current->local_debug)
+                {
+                    if (local.slot == slot)
+                    {
+                        return;
+                    }
+                }
+                LocalDebug info;
+                info.name = name;
+                info.type = type;
+                info.slot = slot;
+                info.start = module.code.size() >= current->code_offset
+                                 ? static_cast<std::uint32_t>(module.code.size() - current->code_offset)
+                                 : 0;
+                current->local_debug.push_back(std::move(info));
+            }
+
+            void seal_locals(Function &fn)
+            {
+                for (LocalDebug &local : fn.local_debug)
+                {
+                    local.end = fn.code_count;
+                }
             }
 
             void compile_function(std::uint32_t index, Stmt &stmt)
@@ -5969,6 +6017,7 @@ namespace lucid
                     TypeId type = fn.signature.params[i];
                     fn.locals.push_back(type);
                     locals[param.name] = LocalSlot{static_cast<std::uint32_t>(i), type};
+                    remember_local(param.name, type, static_cast<std::uint32_t>(i));
                 }
 
                 bool flow = compile_block(stmt.body);
@@ -6002,6 +6051,7 @@ namespace lucid
                 }
                 Function &done = module.functions[current_index];
                 done.code_count = static_cast<std::uint32_t>(module.code.size() - current_offset);
+                seal_locals(done);
                 std::uint32_t max_stack = done.code_count + 16;
                 if (max_stack > 65535)
                 {
@@ -6029,8 +6079,9 @@ namespace lucid
                 {
                     return error(1, 1, "module name must be valid UTF-8");
                 }
-                for (auto &unit : units)
+                for (std::size_t unit_index = 0; unit_index < units.size(); ++unit_index)
                 {
+                    auto &unit = units[unit_index];
                     begin_unit(unit.first, unit.first == module.name);
                     const std::size_t ast_begin = function_ast.size();
                     const std::size_t fn_begin = module.functions.size();
@@ -6059,6 +6110,11 @@ namespace lucid
                         {
                             return false;
                         }
+                    }
+                    for (std::size_t function = fn_begin; function < module.functions.size(); ++function)
+                    {
+                        module.functions[function].source_index =
+                            static_cast<std::uint16_t>(unit_index);
                     }
                     publish_unit();
                 }
@@ -6143,10 +6199,157 @@ namespace lucid
 
     } // namespace
 
+    namespace
+    {
+        std::string json_string(const std::string &text)
+        {
+            std::string out = "\"";
+            for (unsigned char c : text)
+            {
+                if (c == '"' || c == '\\')
+                {
+                    out.push_back('\\');
+                    out.push_back(static_cast<char>(c));
+                }
+                else if (c < 0x20)
+                {
+                    out.push_back(' ');
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(c));
+                }
+            }
+            out.push_back('"');
+            return out;
+        }
+
+        void append_keyed(std::string &out, const std::string &text)
+        {
+            out += std::to_string(text.size());
+            out.push_back(':');
+            out += text;
+            out.push_back('\n');
+        }
+
+        std::filesystem::path cache_file(const CompileOptions &options, const std::string &source,
+                                         const std::string &module_name,
+                                         const std::string &source_name)
+        {
+            std::string payload = "lucid-cache-1\n";
+            append_keyed(payload, module_name);
+            append_keyed(payload, source_name);
+            append_keyed(payload, options.naming_warnings ? "warnings" : "quiet");
+            append_keyed(payload, options.strip_locals ? "strip" : "locals");
+            append_keyed(payload, source);
+            std::vector<std::pair<std::string, std::string>> bundled(
+                options.bundled_sources.begin(), options.bundled_sources.end());
+            std::sort(bundled.begin(), bundled.end());
+            for (const auto &entry : bundled)
+            {
+                append_keyed(payload, entry.first);
+                append_keyed(payload, entry.second);
+            }
+            if (!options.base_directory.empty())
+            {
+                std::error_code error;
+                const std::filesystem::path root(options.base_directory);
+                if (std::filesystem::is_directory(root, error))
+                {
+                    std::vector<std::pair<std::string, std::string>> files;
+                    for (const std::filesystem::directory_entry &item :
+                         std::filesystem::recursive_directory_iterator(root, error))
+                    {
+                        if (error || !item.is_regular_file() || item.path().extension() != ".luc")
+                        {
+                            continue;
+                        }
+                        std::ifstream input(item.path(), std::ios::binary);
+                        std::stringstream buffer;
+                        buffer << input.rdbuf();
+                        files.emplace_back(item.path().generic_string(), buffer.str());
+                    }
+                    std::sort(files.begin(), files.end());
+                    for (const auto &file : files)
+                    {
+                        append_keyed(payload, file.first);
+                        append_keyed(payload, file.second);
+                    }
+                }
+            }
+            std::string hash = sha256_source_hash(payload);
+            const std::size_t colon = hash.find(':');
+            if (colon != std::string::npos)
+            {
+                hash = hash.substr(colon + 1);
+            }
+            return std::filesystem::path(options.cache_directory) / (hash + ".lux");
+        }
+
+        void store_cache(const std::filesystem::path &path, const Module &module)
+        {
+            std::error_code error;
+            std::filesystem::create_directories(path.parent_path(), error);
+            if (error)
+            {
+                return;
+            }
+            const std::filesystem::path temporary = path.string() + ".tmp";
+            std::vector<std::uint8_t> bytes = write_module(module);
+            {
+                std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+                if (!output)
+                {
+                    return;
+                }
+                output.write(reinterpret_cast<const char *>(bytes.data()),
+                             static_cast<std::streamsize>(bytes.size()));
+                if (!output)
+                {
+                    return;
+                }
+            }
+            std::filesystem::remove(path, error);
+            std::filesystem::rename(temporary, path, error);
+        }
+    } // namespace
+
+    std::string diagnostic_json(const Diagnostic &diagnostic)
+    {
+        return std::string("{\"code\":") + json_string(diagnostic.code) +
+               ",\"severity\":\"error\",\"message\":" + json_string(diagnostic.message) +
+               ",\"line\":" + std::to_string(diagnostic.line) +
+               ",\"column\":" + std::to_string(diagnostic.column) +
+               ",\"start\":" + std::to_string(diagnostic.start) +
+               ",\"end\":" + std::to_string(diagnostic.end) + "}";
+    }
+
     CompileResult compile_source(const std::string &source, const std::string &module_name,
                                  const std::string &source_name, const CompileOptions &options)
     {
         CompileResult result;
+        std::filesystem::path cached;
+        if (options.cache_enabled && !options.cache_directory.empty())
+        {
+            cached = cache_file(options, source, module_name, source_name);
+            std::ifstream input(cached, std::ios::binary);
+            if (input)
+            {
+                std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                                std::istreambuf_iterator<char>());
+                ModuleLoadResult loaded = load_module(bytes.data(), bytes.size());
+                if (loaded.status == LoadStatus::Ok)
+                {
+                    result.ok = true;
+                    result.cache_hit = true;
+                    result.module = std::move(loaded.module);
+                    return result;
+                }
+                input.close();
+                std::error_code error;
+                std::filesystem::remove(cached, error);
+            }
+        }
         std::vector<SourceUnit> units;
         std::unordered_set<std::string> loading;
         std::unordered_set<std::string> done;
@@ -6262,6 +6465,7 @@ namespace lucid
         std::vector<Diagnostic> warnings;
         Compiler compiler(module, diag, warnings);
         compiler.naming_warnings = options.naming_warnings;
+        compiler.keep_locals = !options.strip_locals;
         std::vector<std::pair<std::string, AstModule *>> compiled;
         compiled.reserve(units.size());
         for (SourceUnit &unit : units)
@@ -6281,9 +6485,26 @@ namespace lucid
             return result;
         }
 
+        if (!options.strip_locals)
+        {
+            for (const Function &fn : module.functions)
+            {
+                if (!fn.local_debug.empty())
+                {
+                    module.flags |= 1u;
+                    break;
+                }
+            }
+        }
         result.ok = true;
         result.module = std::move(module);
         result.warnings = std::move(warnings);
+        if (options.cache_enabled && !options.cache_directory.empty())
+        {
+            store_cache(cached.empty() ? cache_file(options, source, module_name, source_name)
+                                       : cached,
+                        result.module);
+        }
         return result;
     }
 
