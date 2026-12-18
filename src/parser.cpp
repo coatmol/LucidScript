@@ -1,4 +1,4 @@
-#include "parser.hpp"
+﻿#include "parser.hpp"
 
 #include <cstdlib>
 #include <limits>
@@ -13,10 +13,16 @@ namespace lucid
             const std::vector<Token> &tokens;
             std::size_t index = 0;
             std::string message;
+            std::string code = "error";
+            std::string explanation;
+            std::string suggestion;
+            std::uint32_t suggestion_start = 0;
+            std::uint32_t suggestion_end = 0;
             std::uint32_t error_line = 1;
             std::uint32_t error_column = 1;
             std::uint32_t error_start = 0;
             std::uint32_t error_end = 0;
+            std::vector<Diagnostic> errors;
 
             explicit Parser(const std::vector<Token> &input) : tokens(input) {}
 
@@ -55,12 +61,19 @@ namespace lucid
                 return false;
             }
 
-            bool fail(const std::string &text)
+            bool fail(const std::string &text, const std::string &error_code = "error",
+                      const std::string &why = {}, const std::string &edit = {},
+                      std::uint32_t edit_start = 0, std::uint32_t edit_end = 0)
             {
                 if (message.empty())
                 {
                     const Token &token = peek();
                     message = text;
+                    code = error_code;
+                    explanation = why;
+                    suggestion = edit;
+                    suggestion_start = edit_start;
+                    suggestion_end = edit_end;
                     error_line = token.line;
                     error_column = token.column;
                     error_start = static_cast<std::uint32_t>(token.start);
@@ -69,12 +82,94 @@ namespace lucid
                 return false;
             }
 
+            void capture_error()
+            {
+                if (message.empty())
+                {
+                    return;
+                }
+                Diagnostic diagnostic;
+                diagnostic.valid = true;
+                diagnostic.code = code;
+                diagnostic.message = message;
+                diagnostic.explanation = explanation;
+                diagnostic.line = error_line;
+                diagnostic.column = error_column;
+                diagnostic.start = error_start;
+                diagnostic.end = error_end;
+                if (!suggestion.empty() || suggestion_start != suggestion_end)
+                {
+                    DiagnosticEdit edit;
+                    edit.start = suggestion_start;
+                    edit.end = suggestion_end;
+                    edit.replacement = suggestion;
+                    diagnostic.suggestions.push_back(std::move(edit));
+                }
+                errors.push_back(std::move(diagnostic));
+                message.clear();
+                code = "error";
+                explanation.clear();
+                suggestion.clear();
+                suggestion_start = 0;
+                suggestion_end = 0;
+            }
+
+            bool top_declaration(TokenKind kind) const
+            {
+                return kind == TokenKind::KwImport || kind == TokenKind::KwFrom ||
+                       kind == TokenKind::KwExport || kind == TokenKind::KwExtern ||
+                       kind == TokenKind::KwState || kind == TokenKind::KwClass ||
+                       kind == TokenKind::KwStruct || kind == TokenKind::KwEnum ||
+                       kind == TokenKind::KwDef || kind == TokenKind::KwAttribute ||
+                       kind == TokenKind::At || kind == TokenKind::Identifier;
+            }
+
+            void synchronize()
+            {
+                std::size_t before = index;
+                while (!check(TokenKind::EndOfFile))
+                {
+                    if (check(TokenKind::Newline))
+                    {
+                        advance();
+                        if (top_declaration(peek().kind))
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (top_declaration(peek().kind) && peek().column == 1 && index != before)
+                    {
+                        break;
+                    }
+                    if (index >= tokens.size() - 1)
+                    {
+                        break;
+                    }
+                    advance();
+                }
+                if (index == before && !check(TokenKind::EndOfFile))
+                {
+                    advance();
+                }
+            }
+
             bool expect(TokenKind kind, const char *what)
             {
                 if (check(kind))
                 {
                     advance();
                     return true;
+                }
+                const std::string expected(what);
+                if (expected == "':'")
+                {
+                    const Token &token = peek();
+                    return fail(std::string("expected ") + what + " but found " +
+                                    token_kind_name(token.kind),
+                                "missing-colon", "A colon is required here.", ":",
+                                static_cast<std::uint32_t>(token.start),
+                                static_cast<std::uint32_t>(token.start));
                 }
                 return fail(std::string("expected ") + what + " but found " +
                             token_kind_name(peek().kind));
@@ -816,8 +911,16 @@ namespace lucid
                     array->end = static_cast<std::uint32_t>(tokens[index - 1].end);
                     return parse_postfix(std::move(array));
                 }
-                fail(std::string("expected an expression but found " +
-                                 std::string(token_kind_name(token.kind))));
+                if (token.kind == TokenKind::KwWait)
+                {
+                    fail("expected an expression but found 'wait'", "invalid-wait",
+                         "`wait` is a statement. Put it on its own line.");
+                }
+                else
+                {
+                    fail(std::string("expected an expression but found " +
+                                     std::string(token_kind_name(token.kind))));
+                }
                 return nullptr;
             }
 
@@ -1845,10 +1948,33 @@ namespace lucid
                         field->type_name = type_name;
                         field->has_type = true;
                         field->attributes = std::move(member_attributes);
-                        if (!expect(TokenKind::Assign, "'='"))
+                        if (!check(TokenKind::Assign))
                         {
+                            std::string literal = "0";
+                            if (type_name == "Float")
+                            {
+                                literal = "0.0";
+                            }
+                            else if (type_name == "Bool")
+                            {
+                                literal = "False";
+                            }
+                            else if (type_name == "String")
+                            {
+                                literal = "\"\"";
+                            }
+                            else if (type_name.find('?') != std::string::npos)
+                            {
+                                literal = "None";
+                            }
+                            const Token &token = peek();
+                            fail(std::string("expected '=' but found ") + token_kind_name(token.kind),
+                                 "missing-field-default", "A field needs a constant default.",
+                                 " = " + literal, static_cast<std::uint32_t>(token.start),
+                                 static_cast<std::uint32_t>(token.start));
                             return nullptr;
                         }
+                        advance();
                         field->expr = parse_expr();
                         if (!field->expr)
                         {
@@ -2021,7 +2147,7 @@ namespace lucid
                 {
                     if (!parse_attr_list(lead_attributes))
                     {
-                        return false;
+                        { capture_error(); synchronize(); continue; }
                     }
                     if (check(TokenKind::EndOfFile))
                     {
@@ -2060,7 +2186,7 @@ namespace lucid
                         stmt->exported = exported;
                         if (!parse_params(stmt->params))
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         for (const Param &param : stmt->params)
                         {
@@ -2075,7 +2201,7 @@ namespace lucid
                         }
                         if (!expect_newline())
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
                         give(*stmt);
@@ -2099,7 +2225,7 @@ namespace lucid
                         stmt->name = name.text;
                         if (!expect_newline())
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
                         give(*stmt);
@@ -2117,7 +2243,7 @@ namespace lucid
                         const Token &module_name = advance();
                         if (!expect(TokenKind::KwImport, "'import'"))
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         if (!check(TokenKind::Identifier))
                         {
@@ -2140,7 +2266,7 @@ namespace lucid
                         }
                         if (!expect_newline())
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
                         give(*stmt);
@@ -2164,24 +2290,24 @@ namespace lucid
                         stmt->name = name.text;
                         if (!expect(TokenKind::Colon, "':'"))
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         stmt->has_type = true;
                         if (!parse_type(stmt->type_name))
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         if (match(TokenKind::Assign))
                         {
                             stmt->expr = parse_expr();
                             if (!stmt->expr)
                             {
-                                return false;
+                                { capture_error(); synchronize(); continue; }
                             }
                         }
                         if (!expect_newline())
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
                         give(*stmt);
@@ -2197,7 +2323,7 @@ namespace lucid
                             StmtPtr stmt = parse_handle(token, false);
                             if (!stmt)
                             {
-                                return false;
+                                { capture_error(); synchronize(); continue; }
                             }
                             give(*stmt);
                         module.items.push_back(std::move(stmt));
@@ -2213,7 +2339,7 @@ namespace lucid
                                            : parse_new_declaration(false, true, false, token);
                         if (!stmt)
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         give(*stmt);
                         module.items.push_back(std::move(stmt));
@@ -2231,7 +2357,7 @@ namespace lucid
                                 StmtPtr stmt = parse_handle(token, true);
                                 if (!stmt)
                                 {
-                                    return false;
+                                    { capture_error(); synchronize(); continue; }
                                 }
                                 give(*stmt);
                         module.items.push_back(std::move(stmt));
@@ -2245,7 +2371,7 @@ namespace lucid
                             StmtPtr stmt = parse_legacy_function(true, false, token);
                             if (!stmt)
                             {
-                                return false;
+                                { capture_error(); synchronize(); continue; }
                             }
                             give(*stmt);
                         module.items.push_back(std::move(stmt));
@@ -2275,7 +2401,7 @@ namespace lucid
                         }
                         if (!stmt)
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         give(*stmt);
                         module.items.push_back(std::move(stmt));
@@ -2287,7 +2413,7 @@ namespace lucid
                         StmtPtr stmt = parse_legacy_function(false, false, token);
                         if (!stmt)
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         give(*stmt);
                         module.items.push_back(std::move(stmt));
@@ -2300,7 +2426,7 @@ namespace lucid
                         StmtPtr stmt = parse_class(token, false);
                         if (!stmt)
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         give(*stmt);
                         module.items.push_back(std::move(stmt));
@@ -2313,7 +2439,7 @@ namespace lucid
                         StmtPtr stmt = parse_struct(token, false);
                         if (!stmt)
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         give(*stmt);
                         module.items.push_back(std::move(stmt));
@@ -2326,7 +2452,7 @@ namespace lucid
                         StmtPtr stmt = parse_enum(token, false);
                         if (!stmt)
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         give(*stmt);
                         module.items.push_back(std::move(stmt));
@@ -2339,7 +2465,7 @@ namespace lucid
                         StmtPtr stmt = parse_new_declaration(false, false, true, token);
                         if (!stmt)
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         give(*stmt);
                         module.items.push_back(std::move(stmt));
@@ -2352,7 +2478,7 @@ namespace lucid
                         StmtPtr stmt = parse_new_declaration(false, false, false, token);
                         if (!stmt)
                         {
-                            return false;
+                            { capture_error(); synchronize(); continue; }
                         }
                         give(*stmt);
                         module.items.push_back(std::move(stmt));
@@ -2361,9 +2487,11 @@ namespace lucid
                     }
                     fail(std::string("expected a top-level declaration but found " +
                                      std::string(token_kind_name(token.kind))));
-                    return false;
+                    capture_error();
+                    synchronize();
+                    continue;
                 }
-                return true;
+                return errors.empty();
             }
         };
     } // namespace
@@ -2377,14 +2505,40 @@ namespace lucid
             return result;
         }
         Parser parser(tokens);
-        if (!parser.parse_module(result.module))
+        if (!parser.parse_module(result.module) || !parser.errors.empty())
         {
             result.ok = false;
-            result.message = parser.message;
-            result.line = parser.error_line;
-            result.column = parser.error_column;
-            result.start = parser.error_start;
-            result.end = parser.error_end;
+            result.diagnostics = parser.errors;
+            if (!parser.message.empty())
+            {
+                result.message = parser.message;
+                result.code = parser.code;
+                result.explanation = parser.explanation;
+                result.suggestion = parser.suggestion;
+                result.suggestion_start = parser.suggestion_start;
+                result.suggestion_end = parser.suggestion_end;
+                result.line = parser.error_line;
+                result.column = parser.error_column;
+                result.start = parser.error_start;
+                result.end = parser.error_end;
+            }
+            else if (!result.diagnostics.empty())
+            {
+                const Diagnostic &diagnostic = result.diagnostics.front();
+                result.message = diagnostic.message;
+                result.code = diagnostic.code;
+                result.explanation = diagnostic.explanation;
+                result.line = diagnostic.line;
+                result.column = diagnostic.column;
+                result.start = diagnostic.start;
+                result.end = diagnostic.end;
+                if (!diagnostic.suggestions.empty())
+                {
+                    result.suggestion = diagnostic.suggestions.front().replacement;
+                    result.suggestion_start = diagnostic.suggestions.front().start;
+                    result.suggestion_end = diagnostic.suggestions.front().end;
+                }
+            }
             return result;
         }
         result.ok = true;

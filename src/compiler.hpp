@@ -18,6 +18,7 @@ namespace lucid
         bool cache_enabled = false;
         std::string cache_directory;
         std::string base_directory;
+        std::string previous_manifest;
         std::unordered_map<std::string, std::string> bundled_sources;
     };
 
@@ -27,10 +28,13 @@ namespace lucid
         bool cache_hit = false;
         Module module;
         Diagnostic diagnostic;
+        std::vector<Diagnostic> diagnostics;
         std::vector<Diagnostic> warnings;
     };
 
     std::string diagnostic_json(const Diagnostic &diagnostic);
+    std::string diagnostic_text(const std::string &source_name, const std::string &source,
+                                const Diagnostic &diagnostic);
     int run_language_server(std::istream &input, std::ostream &output);
 
     CompileResult compile_source(const std::string &source,

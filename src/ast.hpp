@@ -1,5 +1,7 @@
 #pragma once
 
+#include "module.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -135,10 +137,16 @@ namespace lucid
         bool ok = false;
         AstModule module;
         std::string message;
+        std::string code = "error";
+        std::string explanation;
+        std::string suggestion;
+        std::uint32_t suggestion_start = 0;
+        std::uint32_t suggestion_end = 0;
         std::uint32_t line = 1;
         std::uint32_t column = 1;
         std::uint32_t start = 0;
         std::uint32_t end = 0;
+        std::vector<Diagnostic> diagnostics;
     };
 
 } // namespace lucid

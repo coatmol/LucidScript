@@ -396,15 +396,35 @@ namespace lucid
     bool is_function_type(const Module &module, TypeId id);
     bool is_subclass(const Module &module, TypeId actual, TypeId expected);
 
-    struct Diagnostic
+    struct DiagnosticEdit
     {
-        bool valid = false;
-        std::string code = "error";
-        std::string message;
+        std::uint32_t start = 0;
+        std::uint32_t end = 0;
+        std::string replacement;
+    };
+
+    struct DiagnosticNote
+    {
+        std::string label;
         std::uint32_t start = 0;
         std::uint32_t end = 0;
         std::uint32_t line = 0;
         std::uint32_t column = 0;
+    };
+
+    struct Diagnostic
+    {
+        bool valid = false;
+        std::string severity = "error";
+        std::string code = "error";
+        std::string message;
+        std::string explanation;
+        std::uint32_t start = 0;
+        std::uint32_t end = 0;
+        std::uint32_t line = 0;
+        std::uint32_t column = 0;
+        std::vector<DiagnosticNote> notes;
+        std::vector<DiagnosticEdit> suggestions;
     };
 
     // Limits applied by the loader so that hostile modules cannot force

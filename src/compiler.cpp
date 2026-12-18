@@ -58,6 +58,18 @@ namespace lucid
             bool naming_warnings = true;
             bool keep_locals = true;
             bool failed = false;
+            bool fresh_error = false;
+            std::vector<std::string> previous_state_names;
+            struct StateSpan
+            {
+                std::string name;
+                std::uint32_t start = 0;
+                std::uint32_t line = 1;
+                std::uint32_t column = 1;
+                std::vector<std::string> formerly;
+                TypeId type = kTypeNone;
+            };
+            std::vector<StateSpan> state_spans;
 
             std::unordered_map<std::string, FunctionInfo> functions;
             std::unordered_map<std::string, ImportInfo> imports;
@@ -148,15 +160,155 @@ namespace lucid
                 {
                     failed = true;
                     diag.valid = true;
+                    diag.severity = "error";
                     diag.message = message;
-                    diag.code = message.find("unknown name") != std::string::npos ? "unknown-name"
-                                                                                  : "error";
+                    diag.code = classify_code(message);
+                    diag.explanation = classify_explanation(message);
                     diag.line = line;
                     diag.column = column;
                     diag.start = start;
                     diag.end = end;
+                    fresh_error = true;
                 }
                 return false;
+            }
+
+            static std::string classify_code(const std::string &message)
+            {
+                if (message.find("unknown name") != std::string::npos)
+                {
+                    return "unknown-name";
+                }
+                if (message.find("unknown attribute") != std::string::npos ||
+                    message.find("unknown state field") != std::string::npos ||
+                    message.find("has no member") != std::string::npos)
+                {
+                    return "unknown-name";
+                }
+                if (message.find("may finish without returning") != std::string::npos)
+                {
+                    return "missing-return";
+                }
+                if (message.find("override of") != std::string::npos)
+                {
+                    return "override-mismatch";
+                }
+                if (message.find("must be a constant") != std::string::npos ||
+                    message.find("not a constant") != std::string::npos)
+                {
+                    return "non-constant";
+                }
+                if (message.find("boundary-compatible") != std::string::npos)
+                {
+                    return "host-import";
+                }
+                if (message.find("must be Bool") != std::string::npos)
+                {
+                    return "condition-not-bool";
+                }
+                return "error";
+            }
+
+            static std::string classify_explanation(const std::string &message)
+            {
+                if (message.find("may finish without returning") != std::string::npos)
+                {
+                    return "Every path must return a value of the declared type.";
+                }
+                if (message.find("override of") != std::string::npos)
+                {
+                    return "An override must keep the base method's parameter and return types.";
+                }
+                if (message.find("must be a constant") != std::string::npos ||
+                    message.find("not a constant") != std::string::npos)
+                {
+                    return "Defaults and attribute arguments are compile-time constants.";
+                }
+                if (message.find("boundary-compatible") != std::string::npos)
+                {
+                    return "A host import must use a boundary type the declaration makes visible.";
+                }
+                if (message.find("must be Bool") != std::string::npos)
+                {
+                    return "Conditions must be Bool.";
+                }
+                return {};
+            }
+
+            void suggest(std::uint32_t start, std::uint32_t end, const std::string &replacement,
+                         const std::string &explanation = {})
+            {
+                if (!fresh_error)
+                {
+                    return;
+                }
+                fresh_error = false;
+                if (!explanation.empty())
+                {
+                    diag.explanation = explanation;
+                }
+                if (!replacement.empty() || start != end)
+                {
+                    DiagnosticEdit edit;
+                    edit.start = start;
+                    edit.end = end;
+                    edit.replacement = replacement;
+                    diag.suggestions.push_back(std::move(edit));
+                }
+            }
+
+            static int edit_distance(const std::string &left, const std::string &right)
+            {
+                if (left.size() > 64 || right.size() > 64)
+                {
+                    return 99;
+                }
+                std::vector<int> row(right.size() + 1);
+                for (std::size_t i = 0; i < row.size(); ++i)
+                {
+                    row[i] = static_cast<int>(i);
+                }
+                for (std::size_t i = 1; i <= left.size(); ++i)
+                {
+                    int previous = row[0];
+                    row[0] = static_cast<int>(i);
+                    for (std::size_t j = 1; j <= right.size(); ++j)
+                    {
+                        int current = row[j];
+                        int cost = left[i - 1] == right[j - 1] ? 0 : 1;
+                        int inserted = row[j] + 1;
+                        int deleted = row[j - 1] + 1;
+                        int replaced = previous + cost;
+                        row[j] = inserted < deleted ? inserted : deleted;
+                        if (replaced < row[j])
+                        {
+                            row[j] = replaced;
+                        }
+                        previous = current;
+                    }
+                }
+                return row.back();
+            }
+
+            std::string closest_name(const std::string &name,
+                                     const std::vector<std::string> &candidates) const
+            {
+                std::string best;
+                int distance = 3;
+                for (const std::string &candidate : candidates)
+                {
+                    if (candidate.empty() || candidate == name)
+                    {
+                        continue;
+                    }
+                    int next = edit_distance(name, candidate);
+                    if (next > 0 && next < distance)
+                    {
+                        distance = next;
+                        best = candidate;
+                    }
+                }
+                return best;
             }
 
             void warn(std::uint32_t line, std::uint32_t column, const std::string &message,
@@ -968,6 +1120,29 @@ namespace lucid
                     return type;
                 }
                 error_expr(expr, "unknown name '" + expr.text + "'");
+                std::vector<std::string> candidates;
+                for (const auto &local : locals)
+                {
+                    candidates.push_back(local.first);
+                }
+                for (const auto &fn : functions)
+                {
+                    candidates.push_back(fn.first);
+                }
+                for (const auto &state : states)
+                {
+                    candidates.push_back(state.first);
+                }
+                for (const auto &type : named_types)
+                {
+                    candidates.push_back(type.first);
+                }
+                const std::string near = closest_name(expr.text, candidates);
+                if (!near.empty())
+                {
+                    suggest(expr.start, expr.end, near,
+                            "Did you mean '" + near + "'?");
+                }
                 return TypeKind::None;
             }
 
@@ -985,8 +1160,42 @@ namespace lucid
                 {
                     return true;
                 }
-                return error_expr(expr, "expected " + format_type(expected) +
-                                            " but expression has type " + format_type(actual));
+                if (is_optional_type(actual) && optional_inner(actual) == expected)
+                {
+                    error_expr(expr, "expected " + format_type(expected) +
+                                         " but expression has type " + format_type(actual));
+                    if (fresh_error)
+                    {
+                        diag.code = "unchecked-optional";
+                        suggest(expr.end, expr.end, "!",
+                                "An optional must be tested or unwrapped with '!'.");
+                    }
+                    return false;
+                }
+                error_expr(expr, "expected " + format_type(expected) +
+                                     " but expression has type " + format_type(actual));
+                if (!fresh_error)
+                {
+                    return false;
+                }
+                if ((expected == TypeKind::Int && actual == TypeKind::Float) ||
+                    (expected == TypeKind::Float && actual == TypeKind::Int))
+                {
+                    diag.code = "int-float-mix";
+                    std::string replacement;
+                    if (expected == TypeKind::Float && expr.kind == ExprKind::IntLiteral)
+                    {
+                        replacement = std::to_string(expr.int_value) + ".0";
+                    }
+                    suggest(expr.start, expr.end, replacement,
+                            "Int and Float do not mix. Write a literal of the expected type.");
+                }
+                else if (expected == TypeKind::Bool && actual != TypeKind::Bool)
+                {
+                    diag.code = "condition-not-bool";
+                    suggest(0, 0, {}, "Conditions must be Bool.");
+                }
+                return false;
             }
 
             bool class_field(TypeId type, const std::string &name, std::uint16_t &slot,
@@ -2540,6 +2749,27 @@ namespace lucid
                     }
                     error_expr(expr, "expected " + format_type(expected) +
                                          " but expression has type " + format_type(actual));
+                    if (fresh_error)
+                    {
+                        if (is_optional_type(actual) && optional_inner(actual) == expected)
+                        {
+                            diag.code = "unchecked-optional";
+                            suggest(expr.end, expr.end, "!",
+                                    "An optional must be tested or unwrapped with '!'.");
+                        }
+                        else if ((expected == TypeKind::Int && actual == TypeKind::Float) ||
+                                 (expected == TypeKind::Float && actual == TypeKind::Int))
+                        {
+                            diag.code = "int-float-mix";
+                            suggest(expr.start, expr.end, {},
+                                    "Int and Float do not mix. Write a literal of the expected type.");
+                        }
+                        else if (expected == TypeKind::Bool && actual != TypeKind::Bool)
+                        {
+                            diag.code = "condition-not-bool";
+                            suggest(0, 0, {}, "Conditions must be Bool.");
+                        }
+                    }
                     return;
                 }
 
@@ -4897,6 +5127,14 @@ namespace lucid
                         {
                             return false;
                         }
+                        StateSpan span;
+                        span.name = item.name;
+                        span.start = item.start;
+                        span.line = item.line;
+                        span.column = item.column;
+                        span.formerly = field.formerly;
+                        span.type = type;
+                        state_spans.push_back(std::move(span));
                         std::uint32_t index = static_cast<std::uint32_t>(module.states.size());
                         module.states.push_back(std::move(field));
                         states[item.name] = StateInfo{index, type, item.is_const, item.exported};
@@ -6046,6 +6284,29 @@ namespace lucid
                     {
                         error_stmt(stmt, "function '" + fn_name +
                                              "' may finish without returning a value");
+                        if (fresh_error)
+                        {
+                            std::string value = "None";
+                            if (ret == TypeKind::Int)
+                            {
+                                value = "0";
+                            }
+                            else if (ret == TypeKind::Float)
+                            {
+                                value = "0.0";
+                            }
+                            else if (ret == TypeKind::Bool)
+                            {
+                                value = "False";
+                            }
+                            else if (ret == TypeKind::String)
+                            {
+                                value = "\"\"";
+                            }
+                            const std::uint32_t at = stmt.end >= 3 ? stmt.end - 3 : stmt.end;
+                            suggest(at, stmt.end, "return " + value + "\nend",
+                                    "Every path must return a value of the declared type.");
+                        }
                         return;
                     }
                 }
@@ -6118,7 +6379,69 @@ namespace lucid
                     }
                     publish_unit();
                 }
-                return true;
+                return check_renames();
+            }
+
+            bool check_renames()
+            {
+                if (previous_state_names.empty())
+                {
+                    return true;
+                }
+                std::unordered_set<std::string> present;
+                for (const StateSpan &span : state_spans)
+                {
+                    present.insert(span.name);
+                }
+                std::vector<std::string> removed;
+                for (const std::string &old_name : previous_state_names)
+                {
+                    if (present.find(old_name) == present.end())
+                    {
+                        removed.push_back(old_name);
+                    }
+                }
+                if (removed.empty())
+                {
+                    return true;
+                }
+                std::vector<const StateSpan *> added;
+                for (const StateSpan &span : state_spans)
+                {
+                    if (std::find(previous_state_names.begin(), previous_state_names.end(),
+                                  span.name) != previous_state_names.end())
+                    {
+                        continue;
+                    }
+                    bool covered = false;
+                    for (const std::string &old_name : span.formerly)
+                    {
+                        if (std::find(removed.begin(), removed.end(), old_name) != removed.end())
+                        {
+                            covered = true;
+                        }
+                    }
+                    if (!covered)
+                    {
+                        added.push_back(&span);
+                    }
+                }
+                if (added.empty())
+                {
+                    return true;
+                }
+                const StateSpan &span = *added.front();
+                error(span.line, span.column,
+                      "state field '" + span.name + "' was renamed from '" + removed.front() +
+                          "' without @formerly",
+                      span.start, span.start);
+                diag.code = "missing-formerly";
+                if (removed.size() == 1 && added.size() == 1)
+                {
+                    suggest(span.start, span.start, "@formerly(\"" + removed.front() + "\")\n",
+                            "Add @formerly so snapshots of the previous field still restore.");
+                }
+                return false;
             }
         };
 
@@ -6148,7 +6471,8 @@ namespace lucid
             }
         }
 
-        bool parse_unit_source(const std::string &source, AstModule &ast, Diagnostic &diag)
+        bool parse_unit_source(const std::string &source, AstModule &ast, Diagnostic &diag,
+                                std::vector<Diagnostic> &more)
         {
             if (!is_valid_utf8(source))
             {
@@ -6174,10 +6498,29 @@ namespace lucid
             {
                 diag.valid = true;
                 diag.message = parsed.message;
+                diag.code = parsed.code.empty() ? "error" : parsed.code;
+                diag.explanation = parsed.explanation;
                 diag.line = parsed.line;
                 diag.column = parsed.column;
                 diag.start = parsed.start;
                 diag.end = parsed.end;
+                if (!parsed.suggestion.empty() || parsed.suggestion_start != parsed.suggestion_end)
+                {
+                    DiagnosticEdit edit;
+                    edit.start = parsed.suggestion_start;
+                    edit.end = parsed.suggestion_end;
+                    edit.replacement = parsed.suggestion;
+                    diag.suggestions.push_back(std::move(edit));
+                }
+                if (!parsed.diagnostics.empty())
+                {
+                    diag = parsed.diagnostics.front();
+                    more.insert(more.end(), parsed.diagnostics.begin(), parsed.diagnostics.end());
+                }
+                else
+                {
+                    more.push_back(diag);
+                }
                 return false;
             }
             ast = std::move(parsed.module);
@@ -6314,14 +6657,151 @@ namespace lucid
         }
     } // namespace
 
+    std::vector<std::string> state_names_from_manifest(const std::string &manifest,
+                                                       const std::string &module_name)
+    {
+        std::vector<std::string> names;
+        const std::string key = "\"states\":[";
+        std::size_t pos = manifest.find(key);
+        if (pos == std::string::npos)
+        {
+            return names;
+        }
+        pos += key.size();
+        int depth = 1;
+        while (pos < manifest.size() && depth > 0)
+        {
+            char c = manifest[pos];
+            if (c == '{' || c == '[')
+            {
+                ++depth;
+            }
+            else if (c == '}' || c == ']')
+            {
+                --depth;
+            }
+            else if (depth == 2 && manifest.compare(pos, 7, "\"name\":") == 0)
+            {
+                pos += 7;
+                if (pos < manifest.size() && manifest[pos] == '"')
+                {
+                    ++pos;
+                    std::string value;
+                    while (pos < manifest.size() && manifest[pos] != '"')
+                    {
+                        if (manifest[pos] == '\\' && pos + 1 < manifest.size())
+                        {
+                            value.push_back(manifest[pos + 1]);
+                            pos += 2;
+                            continue;
+                        }
+                        value.push_back(manifest[pos++]);
+                    }
+                    const std::string prefix = module_name + ".";
+                    if (value.compare(0, prefix.size(), prefix) == 0)
+                    {
+                        value = value.substr(prefix.size());
+                    }
+                    names.push_back(std::move(value));
+                }
+            }
+            ++pos;
+        }
+        return names;
+    }
+
     std::string diagnostic_json(const Diagnostic &diagnostic)
     {
-        return std::string("{\"code\":") + json_string(diagnostic.code) +
-               ",\"severity\":\"error\",\"message\":" + json_string(diagnostic.message) +
-               ",\"line\":" + std::to_string(diagnostic.line) +
-               ",\"column\":" + std::to_string(diagnostic.column) +
-               ",\"start\":" + std::to_string(diagnostic.start) +
-               ",\"end\":" + std::to_string(diagnostic.end) + "}";
+        std::string out = std::string("{\"code\":") + json_string(diagnostic.code) +
+                          ",\"severity\":" + json_string(diagnostic.severity) +
+                          ",\"message\":" + json_string(diagnostic.message) +
+                          ",\"explanation\":" + json_string(diagnostic.explanation) +
+                          ",\"line\":" + std::to_string(diagnostic.line) +
+                          ",\"column\":" + std::to_string(diagnostic.column) +
+                          ",\"start\":" + std::to_string(diagnostic.start) +
+                          ",\"end\":" + std::to_string(diagnostic.end) + ",\"notes\":[";
+        for (std::size_t i = 0; i < diagnostic.notes.size(); ++i)
+        {
+            if (i > 0)
+            {
+                out.push_back(',');
+            }
+            const DiagnosticNote &note = diagnostic.notes[i];
+            out += "{\"label\":" + json_string(note.label) +
+                   ",\"line\":" + std::to_string(note.line) +
+                   ",\"column\":" + std::to_string(note.column) + "}";
+        }
+        out += "],\"suggestions\":[";
+        for (std::size_t i = 0; i < diagnostic.suggestions.size(); ++i)
+        {
+            if (i > 0)
+            {
+                out.push_back(',');
+            }
+            const DiagnosticEdit &edit = diagnostic.suggestions[i];
+            out += "{\"start\":" + std::to_string(edit.start) +
+                   ",\"end\":" + std::to_string(edit.end) +
+                   ",\"replacement\":" + json_string(edit.replacement) + "}";
+        }
+        out += "]}";
+        return out;
+    }
+
+    std::string diagnostic_text(const std::string &source_name, const std::string &source,
+                                const Diagnostic &diagnostic)
+    {
+        std::uint32_t line_no = diagnostic.line == 0 ? 1 : diagnostic.line;
+        std::size_t line_start = 0;
+        std::uint32_t current = 1;
+        while (current < line_no && line_start < source.size())
+        {
+            if (source[line_start++] == '\n')
+            {
+                ++current;
+            }
+        }
+        std::size_t line_end = source.find('\n', line_start);
+        if (line_end == std::string::npos)
+        {
+            line_end = source.size();
+        }
+        std::string line = source.substr(line_start, line_end - line_start);
+        if (!line.empty() && line.back() == '\r')
+        {
+            line.pop_back();
+        }
+        std::string out = source_name + ":" + std::to_string(diagnostic.line) + ":" +
+                          std::to_string(diagnostic.column) + ": " + diagnostic.severity + "[" +
+                          diagnostic.code + "]: " + diagnostic.message + "\n  " + line + "\n  ";
+        std::uint32_t column = diagnostic.column == 0 ? 1 : diagnostic.column;
+        std::uint32_t width = 1;
+        if (diagnostic.end > diagnostic.start)
+        {
+            width = diagnostic.end - diagnostic.start;
+        }
+        for (std::uint32_t i = 1; i < column; ++i)
+        {
+            out.push_back(' ');
+        }
+        for (std::uint32_t i = 0; i < width && i < 80; ++i)
+        {
+            out.push_back('^');
+        }
+        out.push_back('\n');
+        if (!diagnostic.explanation.empty())
+        {
+            out += diagnostic.explanation;
+            out.push_back('\n');
+        }
+        for (const DiagnosticNote &note : diagnostic.notes)
+        {
+            out += "note: " + note.label + "\n";
+        }
+        for (const DiagnosticEdit &edit : diagnostic.suggestions)
+        {
+            out += "suggestion: " + edit.replacement + "\n";
+        }
+        return out;
     }
 
     CompileResult compile_source(const std::string &source, const std::string &module_name,
@@ -6374,7 +6854,7 @@ namespace lucid
             unit.name = name;
             unit.source_name = file_name;
             unit.source = text;
-            if (!parse_unit_source(text, unit.ast, result.diagnostic))
+            if (!parse_unit_source(text, unit.ast, result.diagnostic, result.diagnostics))
             {
                 if (name != module_name)
                 {
@@ -6466,6 +6946,7 @@ namespace lucid
         Compiler compiler(module, diag, warnings);
         compiler.naming_warnings = options.naming_warnings;
         compiler.keep_locals = !options.strip_locals;
+        compiler.previous_state_names = state_names_from_manifest(options.previous_manifest, module_name);
         std::vector<std::pair<std::string, AstModule *>> compiled;
         compiled.reserve(units.size());
         for (SourceUnit &unit : units)
@@ -6482,6 +6963,10 @@ namespace lucid
                 result.diagnostic.message = "compilation failed";
             }
             result.warnings = std::move(warnings);
+            if (result.diagnostics.empty() && result.diagnostic.valid)
+            {
+                result.diagnostics.push_back(result.diagnostic);
+            }
             return result;
         }
 

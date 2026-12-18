@@ -232,6 +232,66 @@ export def calc() -> Float:
         CHECK(json.find("\"line\":2") != std::string::npos);
         CHECK(json.find("\"severity\":\"error\"") != std::string::npos);
 
+        const std::string near = "export Int f()\n    Int value = 1\n    return valu\nend\n";
+        lucid::Diagnostic spelling = test::compile_fail(near);
+        CHECK(spelling.code == "unknown-name");
+        CHECK(!spelling.suggestions.empty());
+        CHECK(spelling.suggestions[0].replacement == "value");
+        CHECK(lucid::diagnostic_text("main.luc", near, spelling).find("suggestion: value") !=
+              std::string::npos);
+
+        lucid::Diagnostic mixed = test::compile_fail(
+            "export Int f()\n    Float x = 1.5\n    return x\nend\n");
+        CHECK(mixed.code == "int-float-mix");
+        CHECK(mixed.explanation.find("Int and Float") != std::string::npos);
+
+        lucid::Diagnostic condition = test::compile_fail(
+            "export Int f()\n    Int x = 1\n    if x then\n        return x\n    end\nend\n");
+        CHECK(condition.code == "condition-not-bool");
+
+        lucid::Diagnostic optional = test::compile_fail(
+            "export Int f()\n    Int? value = Some(1)\n    return value\nend\n");
+        CHECK(optional.code == "unchecked-optional");
+        CHECK(!optional.suggestions.empty());
+        CHECK(optional.suggestions[0].replacement == "!");
+
+        lucid::Diagnostic missing_return = test::compile_fail("export Int f()\nend\n");
+        CHECK(missing_return.code == "missing-return");
+        CHECK(!missing_return.suggestions.empty());
+        CHECK(missing_return.suggestions[0].replacement.find("return 0") != std::string::npos);
+
+        lucid::Diagnostic colon = test::compile_fail("state attempts Int = 0\n");
+        CHECK(colon.code == "missing-colon");
+        CHECK(!colon.suggestions.empty());
+        CHECK(colon.suggestions[0].replacement == ":");
+
+        lucid::Diagnostic field = test::compile_fail("class Box\n    Int value\nend\n");
+        CHECK(field.code == "missing-field-default");
+        CHECK(field.suggestions[0].replacement == " = 0");
+
+        lucid::Diagnostic waited = test::compile_fail("export Int bad()\n    return wait\nend\n");
+        CHECK(waited.code == "invalid-wait");
+
+        lucid::CompileOptions formerly_options;
+        formerly_options.previous_manifest =
+            "{\"schema\":\"lucid.manifest/1\",\"states\":[{\"name\":\"main.tries\",\"type\":{\"kind\":\"int\"}}]}";
+        lucid::CompileResult renamed = lucid::compile_source(
+            "state attempts: Int = 0\n", "main", "main.luc", formerly_options);
+        CHECK(!renamed.ok);
+        CHECK(renamed.diagnostic.code == "missing-formerly");
+        CHECK(!renamed.diagnostic.suggestions.empty());
+        CHECK(renamed.diagnostic.suggestions[0].replacement.find("@formerly(\"tries\")") !=
+              std::string::npos);
+
+        lucid::CompileResult kept = lucid::compile_source(
+            "@formerly(\"tries\")\nstate attempts: Int = 0\n", "main", "main.luc", formerly_options);
+        CHECK(kept.ok);
+
+        lucid::CompileResult batch = lucid::compile_source(
+            "state a Int = 0\nstate b Int = 0\n", "main", "main.luc");
+        CHECK(!batch.ok);
+        CHECK(batch.diagnostics.size() >= 2);
+
         const std::filesystem::path cache =
             std::filesystem::temp_directory_path() / "lucid-cache-milestone6";
         std::filesystem::remove_all(cache);

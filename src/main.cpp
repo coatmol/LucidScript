@@ -54,10 +54,10 @@ namespace
         return stem;
     }
 
-    void report_diagnostic(const std::string &source_name, const lucid::Diagnostic &diag)
+    void report_diagnostic(const std::string &source_name, const std::string &source,
+                           const lucid::Diagnostic &diag)
     {
-        std::fprintf(stderr, "%s:%u:%u: error: %s\n", source_name.c_str(), diag.line,
-                     diag.column, diag.message.c_str());
+        std::fputs(lucid::diagnostic_text(source_name, source, diag).c_str(), stderr);
     }
 
     void report_warning(const std::string &source_name, const lucid::Diagnostic &diag)
@@ -82,7 +82,11 @@ namespace
             lucid::compile_source(source, module_name_from_path(path), path, options);
         if (!result.ok)
         {
-            report_diagnostic(path, result.diagnostic);
+            report_diagnostic(path, source, result.diagnostic);
+            for (std::size_t i = 1; i < result.diagnostics.size(); ++i)
+            {
+                report_diagnostic(path, source, result.diagnostics[i]);
+            }
             for (const lucid::Diagnostic &warning : result.warnings)
             {
                 report_warning(path, warning);
@@ -151,13 +155,34 @@ namespace
 
     int command_check(int argc, char **argv)
     {
-        if (argc != 3)
+        if (argc < 3)
         {
-            std::fprintf(stderr, "usage: lucid check <file.luc>\n");
+            std::fprintf(stderr,
+                         "usage: lucid check <file.luc> [--previous-manifest <file.json>]\n");
             return 2;
         }
+        lucid::CompileOptions options;
+        for (int i = 3; i < argc; ++i)
+        {
+            std::string arg = argv[i];
+            if (arg == "--previous-manifest" && i + 1 < argc)
+            {
+                std::string manifest;
+                if (!read_file(argv[++i], manifest))
+                {
+                    std::fprintf(stderr, "lucid: cannot read '%s'\n", argv[i]);
+                    return 1;
+                }
+                options.previous_manifest = std::move(manifest);
+            }
+            else
+            {
+                std::fprintf(stderr, "lucid: unknown or incomplete option '%s'\n", arg.c_str());
+                return 2;
+            }
+        }
         lucid::Module module;
-        if (!compile_to_module(argv[2], module))
+        if (!compile_to_module(argv[2], module, options))
         {
             return 1;
         }
