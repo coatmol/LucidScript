@@ -4,8 +4,8 @@
 const config = {
   title: 'LucidScript',
   tagline: 'An embeddable language with an explicit value and error model',
-  url: 'https://lucidscript.local',
-  baseUrl: '/',
+  url: 'https://coatmol.github.io',
+  baseUrl: '/LucidScript/',
   onBrokenLinks: 'throw',
   markdown: {
     hooks: {
