@@ -24,7 +24,8 @@ namespace lucid
         Index,
         TupleLiteral,
         ArrayLiteral,
-        Group
+        Group,
+        Lambda
     };
 
     struct Expr;
@@ -43,6 +44,7 @@ namespace lucid
         double float_value = 0.0;
         bool bool_value = false;
         std::vector<ExprPtr> children;
+        std::vector<std::string> names;
     };
 
     struct Param

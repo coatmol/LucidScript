@@ -142,6 +142,7 @@ namespace lucid
                     }
                     break;
                 case TypeForm::Class:
+                case TypeForm::Function:
                     break;
                 case TypeForm::Primitive:
                     break;
@@ -471,6 +472,8 @@ namespace lucid
                 }
                 case TypeForm::Class:
                     return fail("class values are not constants");
+                case TypeForm::Function:
+                    return true;
                 case TypeForm::Primitive:
                     return fail("unknown type tag in module");
                 }
@@ -594,7 +597,27 @@ namespace lucid
                 functions.u32(fn.code_offset);
                 functions.u32(fn.code_count);
                 functions.u32(fn.max_stack);
-                functions.u32(fn.flags);
+                std::uint32_t flags = fn.flags;
+                if (!fn.cell_slots.empty() || !fn.capture_slots.empty())
+                {
+                    flags |= kFunctionFlagCells;
+                }
+                functions.u32(flags);
+                if ((flags & kFunctionFlagCells) != 0)
+                {
+                    functions.u16(static_cast<std::uint16_t>(fn.cell_slots.size()));
+                    for (std::uint16_t slot : fn.cell_slots)
+                    {
+                        functions.u16(slot);
+                    }
+                    functions.u16(static_cast<std::uint16_t>(fn.capture_slots.size()));
+                    for (std::size_t slot = 0; slot < fn.capture_slots.size(); ++slot)
+                    {
+                        functions.u16(fn.capture_slots[slot]);
+                        std::uint16_t from = slot < fn.capture_from.size() ? fn.capture_from[slot] : 0;
+                        functions.u16(from);
+                    }
+                }
             }
             write_section(sections, kSectionFunctions, functions.bytes);
         }
@@ -894,7 +917,7 @@ namespace lucid
                     return bad(types.error.empty() ? "type section is truncated" : types.error);
                 }
                 if (form < static_cast<std::uint8_t>(TypeForm::Optional) ||
-                    form > static_cast<std::uint8_t>(TypeForm::Class))
+                    form > static_cast<std::uint8_t>(TypeForm::Function))
                 {
                     return bad("type section has an unknown type form");
                 }
@@ -1195,6 +1218,61 @@ namespace lucid
                 {
                     return bad(functions.error);
                 }
+                if ((fn.flags & ~kFunctionFlagCells) != 0)
+                {
+                    return bad("function has unknown flags");
+                }
+                if ((fn.flags & kFunctionFlagCells) != 0)
+                {
+                    std::uint16_t cell_count = 0;
+                    if (!functions.u16(cell_count))
+                    {
+                        return bad(functions.error.empty() ? "function cell table is truncated"
+                                                           : functions.error);
+                    }
+                    if (cell_count > local_count)
+                    {
+                        return bad("function cell table is invalid");
+                    }
+                    for (std::uint16_t n = 0; n < cell_count; ++n)
+                    {
+                        std::uint16_t slot = 0;
+                        if (!functions.u16(slot))
+                        {
+                            return bad(functions.error);
+                        }
+                        if (slot >= local_count)
+                        {
+                            return bad("function cell slot is out of range");
+                        }
+                        fn.cell_slots.push_back(slot);
+                    }
+                    std::uint16_t capture_count = 0;
+                    if (!functions.u16(capture_count))
+                    {
+                        return bad(functions.error.empty() ? "function capture table is truncated"
+                                                           : functions.error);
+                    }
+                    if (capture_count > cell_count)
+                    {
+                        return bad("function capture table is invalid");
+                    }
+                    for (std::uint16_t n = 0; n < capture_count; ++n)
+                    {
+                        std::uint16_t slot = 0;
+                        std::uint16_t from = 0;
+                        if (!functions.u16(slot) || !functions.u16(from))
+                        {
+                            return bad(functions.error);
+                        }
+                        if (slot >= local_count)
+                        {
+                            return bad("function capture slot is out of range");
+                        }
+                        fn.capture_slots.push_back(slot);
+                        fn.capture_from.push_back(from);
+                    }
+                }
                 if (fn.max_stack == 0 || fn.max_stack > limits.max_stack)
                 {
                     return bad("function max_stack is out of range");
@@ -1485,6 +1563,8 @@ namespace lucid
             case TypeForm::Class:
                 error = "class values are not constants";
                 return false;
+            case TypeForm::Function:
+                return value.items.empty() && value.words.empty() && value.tag == 0;
             case TypeForm::Primitive:
                 break;
             }
@@ -1736,6 +1816,15 @@ namespace lucid
                         }
                     }
                 }
+                else if (desc.form == TypeForm::Function)
+                {
+                    if (desc.children.empty() || !desc.fields.empty() || !desc.members.empty() ||
+                        desc.word_count != 0 || !desc.name.empty())
+                    {
+                        error = "function type is malformed";
+                        return false;
+                    }
+                }
                 else
                 {
                     error = "type section has an unknown type form";
@@ -1944,9 +2033,33 @@ namespace lucid
                     return fail("invalid function local type");
                 }
             }
-            if (fn.flags != 0)
+            if ((fn.flags & ~kFunctionFlagCells) != 0)
             {
                 return fail("function has unknown flags");
+            }
+            if ((fn.flags & kFunctionFlagCells) == 0 &&
+                (!fn.cell_slots.empty() || !fn.capture_slots.empty()))
+            {
+                return fail("function cell table is missing");
+            }
+            if (fn.capture_slots.size() != fn.capture_from.size())
+            {
+                return fail("function capture table is invalid");
+            }
+            std::unordered_set<std::uint16_t> cell_set;
+            for (std::uint16_t slot : fn.cell_slots)
+            {
+                if (slot >= fn.locals.size() || !cell_set.insert(slot).second)
+                {
+                    return fail("function cell slot is out of range");
+                }
+            }
+            for (std::uint16_t slot : fn.capture_slots)
+            {
+                if (cell_set.find(slot) == cell_set.end())
+                {
+                    return fail("function capture is not a cell");
+                }
             }
         }
         names.clear();
@@ -2827,6 +2940,77 @@ namespace lucid
                         !push(TypeKind::String))
                     {
                         return fail("StringGet is invalid");
+                    }
+                    break;
+                }
+                case Op::NewClosure:
+                {
+                    if (ins.a >= module.types.size() ||
+                        module.types[ins.a].form != TypeForm::Function ||
+                        ins.b >= module.functions.size())
+                    {
+                        return fail("NewClosure is invalid");
+                    }
+                    const ModuleType &fn_type = module.types[ins.a];
+                    const Function &target = module.functions[ins.b];
+                    if (fn_type.children.size() != target.signature.params.size() + 1 ||
+                        fn_type.children.back() != target.signature.ret)
+                    {
+                        return fail("NewClosure type does not match the function");
+                    }
+                    for (std::size_t p = 0; p < target.signature.params.size(); ++p)
+                    {
+                        if (fn_type.children[p] != target.signature.params[p])
+                        {
+                            return fail("NewClosure type does not match the function");
+                        }
+                    }
+                    if (!push(TypeId{ins.a}))
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                case Op::CallValue:
+                {
+                    if (ins.b >= module.types.size() ||
+                        module.types[ins.b].form != TypeForm::Function ||
+                        module.types[ins.b].children.empty())
+                    {
+                        return fail("CallValue is invalid");
+                    }
+                    const ModuleType &fn_type = module.types[ins.b];
+                    for (std::size_t p = fn_type.children.size() - 1; p > 0; --p)
+                    {
+                        if (!pop(fn_type.children[p - 1]))
+                        {
+                            return false;
+                        }
+                    }
+                    if (!pop(TypeId{static_cast<std::uint16_t>(ins.b)}) || !push(fn_type.children.back()))
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                case Op::RenewCell:
+                {
+                    if (ins.b != 0 || ins.a >= fn.locals.size())
+                    {
+                        return fail("RenewCell is invalid");
+                    }
+                    bool found = false;
+                    for (std::uint16_t slot : fn.cell_slots)
+                    {
+                        if (slot == ins.a)
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found)
+                    {
+                        return fail("RenewCell target is not a cell");
                     }
                     break;
                 }

@@ -212,6 +212,7 @@ namespace
     void test_collections();
     void test_iteration_assert_snapshots();
     void test_classes();
+    void test_closures();
 
 } // namespace
 
@@ -296,6 +297,7 @@ int main()
     test_collections();
     test_iteration_assert_snapshots();
     test_classes();
+    test_closures();
     std::printf("value_tests passed\n");
     return 0;
 }
@@ -1367,5 +1369,190 @@ namespace
         CHECK(run_int("Collect", collect_limit) == LUCID_OK);
         std::uint64_t hold_limit = frame_bytes(hold) + 3 * object_bytes - 1;
         CHECK(run_int("Hold", hold_limit) == LUCID_ERR_LIMIT_MEMORY);
+    }
+
+    void test_closures()
+    {
+        lucid::Diagnostic bare = test::compile_fail(
+            "export Int Bad()\n"
+            "    return (lambda x: x)(1)\n"
+            "end\n");
+        CHECK(bare.message.find("function type") != std::string::npos);
+
+        std::string fields;
+        for (int i = 0; i < 64; ++i)
+        {
+            fields += "    Int f" + std::to_string(i) + " = 0\n";
+        }
+        std::string locals;
+        std::string sum = "n";
+        for (int i = 0; i < 48; ++i)
+        {
+            locals += "    Int a" + std::to_string(i) + " = 1\n";
+            sum += " + a" + std::to_string(i);
+        }
+        std::string source =
+            "Int id(Int n)\n"
+            "    return n\n"
+            "end\n"
+            "export Int Apply()\n"
+            "    (Int) -> Int f = id\n"
+            "    return f(4)\n"
+            "end\n"
+            "export Int Adder()\n"
+            "    (Int, Int) -> Int add = lambda x, y: x + y\n"
+            "    return add(2, 3)\n"
+            "end\n"
+            "export Int Capture()\n"
+            "    Int box = 1\n"
+            "    (Int) -> Int inc = lambda n: box + n\n"
+            "    box = 10\n"
+            "    return inc(1)\n"
+            "end\n"
+            "(Int) -> Int make()\n"
+            "    Int x = 3\n"
+            "    (Int) -> Int f = lambda n: n + x\n"
+            "    return f\n"
+            "end\n"
+            "export Int Escape()\n"
+            "    (Int) -> Int f = make()\n"
+            "    return f(4)\n"
+            "end\n"
+            "export Int Loop()\n"
+            "    Array<() -> Int> fs = []\n"
+            "    for n in range(3) do\n"
+            "        fs.push(lambda: n)\n"
+            "    end\n"
+            "    return fs[0]() + fs[1]() + fs[2]()\n"
+            "end\n"
+            "(Int) -> Int saved\n"
+            "export Int Save()\n"
+            "    saved = lambda n: n + 1\n"
+            "    return 1\n"
+            "end\n"
+            "export Int Again()\n"
+            "    return saved(4)\n"
+            "end\n"
+            "class Fat\n" +
+            fields +
+            "end\n"
+            "Void spill()\n" +
+            locals +
+            "    (Int) -> Int f = lambda n: " + sum + "\n"
+            "end\n"
+            "(Int) -> Int keep()\n" +
+            locals +
+            "    return lambda n: " + sum + "\n"
+            "end\n"
+            "export Int Collect()\n"
+            "    spill()\n"
+            "    Fat()\n"
+            "    return 1\n"
+            "end\n"
+            "export Int Hold()\n"
+            "    (Int) -> Int kept = keep()\n"
+            "    Fat()\n"
+            "    return kept(0)\n"
+            "end\n";
+        lucid::Module module = test::compile_ok(source);
+        std::string verify_error;
+        CHECK(lucid::verify_module(module, lucid::ModuleLimits{}, verify_error));
+        lucid::Module loaded = test::load_ok(lucid::write_module(module));
+        CHECK(lucid::verify_module(loaded, lucid::ModuleLimits{}, verify_error));
+
+        auto call = [](const lucid::Module &mod, const char *name) {
+            lucid::VmContext context;
+            context.module = &mod;
+            context.max_stack_depth = 16;
+            context.memory_limit = 1u << 20;
+            lucid::VmExecution execution;
+            lucid::VmError error;
+            CHECK(lucid::vm_start(context, test::find_function(mod, name), {}, execution, error) ==
+                  LUCID_OK);
+            CHECK(lucid::vm_run(context, execution, 1000000, error) == LUCID_OK);
+            return execution.result;
+        };
+        CHECK_EQ(call(module, "Apply").integer, 4);
+        CHECK_EQ(call(module, "Adder").integer, 5);
+        CHECK_EQ(call(module, "Capture").integer, 11);
+        CHECK_EQ(call(module, "Escape").integer, 7);
+        CHECK_EQ(call(module, "Loop").integer, 3);
+        CHECK_EQ(call(loaded, "Loop").integer, 3);
+        CHECK_EQ(call(loaded, "Escape").integer, 7);
+
+        std::vector<lucid::Value> state(module.states.size());
+        for (std::size_t i = 0; i < module.states.size(); ++i)
+        {
+            state[i] = lucid::Value::from_constant(module, module.states[i].default_value);
+        }
+        lucid::GcHeap heap;
+        auto persisted = [&](const char *name) {
+            lucid::VmContext context;
+            context.module = &module;
+            context.state = &state;
+            context.heap = &heap;
+            context.max_stack_depth = 16;
+            context.memory_limit = 1u << 20;
+            context.base_memory =
+                static_cast<std::uint64_t>(state.size()) * sizeof(lucid::Value);
+            lucid::VmExecution execution;
+            lucid::VmError error;
+            CHECK(lucid::vm_start(context, test::find_function(module, name), {}, execution,
+                                  error) == LUCID_OK);
+            CHECK(lucid::vm_run(context, execution, 1000000, error) == LUCID_OK);
+            return execution.result;
+        };
+        CHECK_EQ(persisted("Save").integer, 1);
+        CHECK_EQ(persisted("Again").integer, 5);
+
+        auto frame_bytes = [](const lucid::Function &fn) {
+            return 64 + static_cast<std::uint64_t>(fn.locals.size()) * sizeof(lucid::Value) +
+                   8 * sizeof(lucid::Value);
+        };
+        const lucid::Function &collect = module.functions[test::find_function(module, "Collect")];
+        const lucid::Function &spill = module.functions[test::find_function(module, "spill")];
+        const lucid::Function &keep = module.functions[test::find_function(module, "keep")];
+        const lucid::Function &hold = module.functions[test::find_function(module, "Hold")];
+        std::size_t fat_fields = 0;
+        std::size_t captures = 0;
+        for (const lucid::ModuleType &desc : module.types)
+        {
+            if (desc.form == lucid::TypeForm::Class && desc.name == "Fat")
+            {
+                fat_fields = desc.fields.size();
+            }
+        }
+        for (const lucid::Function &fn : module.functions)
+        {
+            if (fn.name.rfind("lambda@", 0) == 0 && fn.capture_from.size() > captures)
+            {
+                captures = fn.capture_from.size();
+            }
+        }
+        std::uint64_t retained = static_cast<std::uint64_t>(captures) * lucid::cell_object_bytes() +
+                                 lucid::closure_object_bytes(captures);
+        std::uint64_t fat_bytes = lucid::class_object_bytes(fat_fields);
+        CHECK(frame_bytes(spill) < fat_bytes);
+        CHECK(frame_bytes(keep) < fat_bytes);
+        CHECK(retained > frame_bytes(spill));
+        auto run_limit = [&](const char *name, std::uint64_t limit) {
+            lucid::VmContext context;
+            context.module = &module;
+            context.max_stack_depth = 16;
+            context.memory_limit = limit;
+            lucid::VmExecution execution;
+            lucid::VmError error;
+            lucid_status started =
+                lucid::vm_start(context, test::find_function(module, name), {}, execution, error);
+            if (started != LUCID_OK)
+            {
+                return started;
+            }
+            return lucid::vm_run(context, execution, 1000000, error);
+        };
+        std::uint64_t collect_limit = frame_bytes(collect) + retained + fat_bytes - 1;
+        CHECK(run_limit("Collect", collect_limit) == LUCID_OK);
+        std::uint64_t hold_limit = frame_bytes(hold) + retained + fat_bytes - 1;
+        CHECK(run_limit("Hold", hold_limit) == LUCID_ERR_LIMIT_MEMORY);
     }
 }

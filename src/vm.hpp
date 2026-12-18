@@ -101,7 +101,15 @@ namespace lucid
         std::uint32_t ip = 0; // absolute instruction index
         std::vector<Value> locals;
         std::vector<Value> stack;
+        std::vector<std::uint32_t> cells;
         std::uint64_t charged = 0;
+    };
+
+    enum class GcKind : std::uint8_t
+    {
+        Instance = 0,
+        Cell = 1,
+        Closure = 2
     };
 
     struct GcObject
@@ -111,6 +119,9 @@ namespace lucid
         bool live = false;
         bool marked = false;
         std::uint64_t bytes = 0;
+        GcKind kind = GcKind::Instance;
+        std::uint32_t function = 0;
+        std::vector<std::uint32_t> cells;
     };
 
     struct GcHeap
@@ -148,6 +159,7 @@ namespace lucid
         std::uint32_t max_stack_depth = 0;
         std::uint64_t memory_limit = 0;
         std::uint64_t base_memory = 0;
+        GcHeap *heap = nullptr;
     };
 
     lucid_status vm_start(const VmContext &context, std::uint32_t function_index,
@@ -160,6 +172,21 @@ namespace lucid
     inline std::uint64_t class_object_bytes(std::size_t field_count)
     {
         return 32 + static_cast<std::uint64_t>(field_count) * sizeof(Value);
+    }
+
+    inline std::uint64_t cell_object_bytes()
+    {
+        return 32 + static_cast<std::uint64_t>(sizeof(Value));
+    }
+
+    inline std::uint64_t closure_object_bytes(std::size_t capture_count)
+    {
+        return 48 + static_cast<std::uint64_t>(capture_count) * 8;
+    }
+
+    inline GcHeap &vm_heap(const VmContext &context, VmExecution &execution)
+    {
+        return context.heap != nullptr ? *context.heap : execution.heap;
     }
 
 } // namespace lucid

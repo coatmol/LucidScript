@@ -259,6 +259,12 @@ namespace lucid
             return "SetObjectField";
         case Op::CallMethod:
             return "CallMethod";
+        case Op::NewClosure:
+            return "NewClosure";
+        case Op::CallValue:
+            return "CallValue";
+        case Op::RenewCell:
+            return "RenewCell";
         }
         return "<invalid>";
     }
@@ -310,6 +316,9 @@ namespace lucid
         case Op::GetObjectField:
         case Op::SetObjectField:
         case Op::CallMethod:
+        case Op::NewClosure:
+        case Op::CallValue:
+        case Op::RenewCell:
             return true;
         default:
             return false;
@@ -572,6 +581,25 @@ namespace lucid
                 }
                 return "Map<" + display_type(module, desc.children[0], depth + 1) + ", " +
                        display_type(module, desc.children[1], depth + 1) + ">";
+            case TypeForm::Function:
+            {
+                if (desc.children.empty())
+                {
+                    return "(?) -> ?";
+                }
+                std::string text = "(";
+                for (std::size_t i = 0; i + 1 < desc.children.size(); ++i)
+                {
+                    if (i > 0)
+                    {
+                        text += ", ";
+                    }
+                    text += display_type(module, desc.children[i], depth + 1);
+                }
+                text += ") -> ";
+                text += display_type(module, desc.children.back(), depth + 1);
+                return text;
+            }
             }
             return "<invalid>";
         }
@@ -590,6 +618,7 @@ namespace lucid
             case TypeForm::Enum:
                 return true;
             case TypeForm::Class:
+            case TypeForm::Function:
                 return false;
             case TypeForm::Optional:
                 return desc.children.size() == 1 &&
@@ -645,6 +674,12 @@ namespace lucid
     bool is_class_type(const Module &module, TypeId id)
     {
         return type_index_valid(module, id) && module.types[id.value].form == TypeForm::Class;
+    }
+
+    bool is_function_type(const Module &module, TypeId id)
+    {
+        return type_index_valid(module, id) && module.types[id.value].form == TypeForm::Function &&
+               !module.types[id.value].children.empty();
     }
 
     bool is_subclass(const Module &module, TypeId actual, TypeId expected)

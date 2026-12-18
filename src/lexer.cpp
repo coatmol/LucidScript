@@ -127,6 +127,7 @@ namespace lucid
                     {"enum", TokenKind::KwEnum},
                     {"class", TokenKind::KwClass},
                     {"super", TokenKind::KwSuper},
+                    {"lambda", TokenKind::KwLambda},
                     {"const", TokenKind::KwConst},
                     {"handle", TokenKind::KwHandle}};
                 auto it = keywords.find(text);
@@ -892,6 +893,8 @@ namespace lucid
             return "'class'";
         case TokenKind::KwSuper:
             return "'super'";
+        case TokenKind::KwLambda:
+            return "'lambda'";
         case TokenKind::KwAssert:
             return "'assert'";
         case TokenKind::KwConst:

@@ -56,6 +56,8 @@ Conditions are `Bool`. `and`, `or`, and `not` operate only on `Bool`, and `and` 
 
 `assert condition` traps when the condition is false. An optional message is a string: `assert ready, "not ready"`. The condition must be `Bool`.
 
+A function type is `(T1, T2) -> R`, or `() -> R` when there are no parameters. `lambda x, y: x + y` is a function value. Its parameter and return types come from the expected function type. A lambda with no expected function type is rejected. `lambda: expr` has no parameters. A lambda captures local bindings. An assigned captured local is shared by the closure and the function that created it. A loop variable is a fresh binding on every iteration.
+
 `class Name` and `class Name(Base)` declare a class. The body is fields (`Type name = constant`) and methods (`Type name(...)` ... `end`). `self` is the receiver. `super().init(...)` and `super().method(...)` are the base initializer and a base method. A trailing parameter default is a constant: `Int start = 0`.
 
 ## Expressions

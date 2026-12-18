@@ -51,9 +51,9 @@ Map<String, Int>
 
 ## What can cross the host boundary
 
-Primitives and structs can be export or extern parameter and return types. Enums, optionals, tuples, results, arrays, maps, and classes cannot. An internal function may still return them; the host calls only exports.
+Primitives and structs can be export or extern parameter and return types. Enums, optionals, tuples, results, arrays, maps, classes, and function values cannot. An internal function may still return them; the host calls only exports.
 
-Structs, enums, optionals, tuples, arrays, and maps are serializable when every element they contain is serializable. `Result` state is not serializable. Class values are not serializable and cannot be stored in module state.
+Structs, enums, optionals, tuples, arrays, and maps are serializable when every element they contain is serializable. `Result` state is not serializable. Class values are not serializable and cannot be stored in module state. Function values are not serializable. They can be stored in state, a field, or a collection, and called after the function that created them has returned. An uninitialized function state value is null; calling it traps.
 
 ## Classes
 

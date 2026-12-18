@@ -131,6 +131,15 @@ namespace lucid
                     }
                     break;
                 }
+                if (match(TokenKind::Arrow))
+                {
+                    std::string ret;
+                    if (!parse_type(ret))
+                    {
+                        return false;
+                    }
+                    out += " -> " + ret;
+                }
                 return true;
             }
 
@@ -176,7 +185,14 @@ namespace lucid
                     {
                         return false;
                     }
-                    out = first;
+                    if (first.find("->") != std::string::npos || first == "()")
+                    {
+                        out = "(" + first + ")";
+                    }
+                    else
+                    {
+                        out = first;
+                    }
                     return true;
                 }
 
@@ -667,6 +683,41 @@ namespace lucid
                     advance();
                     auto expr = make_expr(ExprKind::Name, token);
                     expr->text = "super";
+                    return parse_postfix(std::move(expr));
+                }
+                if (token.kind == TokenKind::KwLambda)
+                {
+                    advance();
+                    auto expr = make_expr(ExprKind::Lambda, token);
+                    if (!check(TokenKind::Colon))
+                    {
+                        while (!check(TokenKind::EndOfFile))
+                        {
+                            if (!check(TokenKind::Identifier))
+                            {
+                                fail("expected a lambda parameter");
+                                return nullptr;
+                            }
+                            const Token &param = advance();
+                            expr->names.push_back(param.text);
+                            if (match(TokenKind::Comma))
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    if (!expect(TokenKind::Colon, "':'"))
+                    {
+                        return nullptr;
+                    }
+                    ExprPtr body = parse_expr();
+                    if (!body)
+                    {
+                        return nullptr;
+                    }
+                    expr->children.push_back(std::move(body));
+                    expr->end = expr->children.back()->end;
                     return parse_postfix(std::move(expr));
                 }
                 if (token.kind == TokenKind::Identifier)
@@ -1409,6 +1460,7 @@ namespace lucid
                     token.kind == TokenKind::StringLiteral ||
                     token.kind == TokenKind::KwTrue || token.kind == TokenKind::KwFalse ||
                     token.kind == TokenKind::KwSuper ||
+                    token.kind == TokenKind::KwLambda ||
                     token.kind == TokenKind::Minus || token.kind == TokenKind::KwNot ||
                     token.kind == TokenKind::Hash)
                 {

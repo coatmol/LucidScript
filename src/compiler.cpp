@@ -98,8 +98,17 @@ namespace lucid
             std::vector<LoopContext> loops;
 
             Function *current = nullptr;
+            std::uint32_t current_index = 0;
             TypeId current_return = TypeKind::None;
             std::uint32_t current_offset = 0;
+
+            struct PendingLambda
+            {
+                std::uint32_t index = 0;
+                const Expr *expr = nullptr;
+                std::vector<std::string> captures;
+            };
+            std::vector<PendingLambda> pending_lambdas;
 
             Compiler(Module &out_module, Diagnostic &out_diag,
                      std::vector<Diagnostic> &out_warnings)
@@ -655,6 +664,13 @@ namespace lucid
                     {
                         return parse_result_type(name, out, line, column);
                     }
+                    std::string function_params;
+                    std::string function_return;
+                    if (split_function_syntax(name, function_params, function_return))
+                    {
+                        return parse_function_type(function_params, function_return, out, line,
+                                                   column);
+                    }
                     if (!name.empty() && name.front() == '(')
                     {
                         return parse_tuple_type(name, out, line, column);
@@ -874,6 +890,18 @@ namespace lucid
                     is_local = false;
                     return sit->second.type;
                 }
+                auto fit = functions.find(expr.text);
+                if (fit != functions.end())
+                {
+                    is_local = false;
+                    state_index = 0xFFFFFFFFu;
+                    TypeId type = TypeKind::None;
+                    if (!intern_function(fit->second.sig, type, expr.line, expr.column))
+                    {
+                        return TypeKind::None;
+                    }
+                    return type;
+                }
                 error_expr(expr, "unknown name '" + expr.text + "'");
                 return TypeKind::None;
             }
@@ -963,6 +991,10 @@ namespace lucid
                 if (desc.form == TypeForm::Class)
                 {
                     return true;
+                }
+                if (desc.form == TypeForm::Function)
+                {
+                    return false;
                 }
                 for (TypeId child : desc.children)
                 {
@@ -1605,6 +1637,8 @@ namespace lucid
                         return TypeKind::None;
                     }
                     return infer_expr(*expr.children[0]);
+                case ExprKind::Lambda:
+                    return infer_lambda(expr, has_expected, expected);
                 case ExprKind::Name:
                 {
                     std::uint32_t i = 0;
@@ -1949,6 +1983,22 @@ namespace lucid
                         }
                         return constructed;
                     }
+                    if (expr.text.empty())
+                    {
+                        return infer_value_call(expr);
+                    }
+                    auto local_fn = locals.find(expr.text);
+                    if (local_fn != locals.end() &&
+                        is_function_type(module, local_fn->second.type))
+                    {
+                        return infer_typed_call(expr, local_fn->second.type, 0);
+                    }
+                    auto state_fn = states.find(expr.text);
+                    if (state_fn != states.end() &&
+                        is_function_type(module, state_fn->second.type))
+                    {
+                        return infer_typed_call(expr, state_fn->second.type, 0);
+                    }
                     auto fit = functions.find(expr.text);
                     if (fit == functions.end())
                     {
@@ -2185,6 +2235,9 @@ namespace lucid
                 case ExprKind::Group:
                     compile_expr(*expr.children[0], true, actual);
                     return;
+                case ExprKind::Lambda:
+                    compile_lambda_value(expr, actual);
+                    return;
                 case ExprKind::Name:
                 {
                     std::uint32_t local_slot = 0;
@@ -2193,6 +2246,23 @@ namespace lucid
                     lookup_name_type(expr, local_slot, state_index, is_local);
                     if (failed)
                     {
+                        return;
+                    }
+                    if (!is_local && state_index == 0xFFFFFFFFu)
+                    {
+                        auto fit = functions.find(expr.text);
+                        if (fit == functions.end())
+                        {
+                            error_expr(expr, "unknown function '" + expr.text + "'");
+                            return;
+                        }
+                        TypeId type = TypeKind::None;
+                        if (!intern_function(fit->second.sig, type, expr.line, expr.column))
+                        {
+                            return;
+                        }
+                        emit(Op::NewClosure, 0, static_cast<std::uint16_t>(type.value),
+                             fit->second.index, expr.line, expr.column);
                         return;
                     }
                     if (local_slot > 0xFFFF || state_index > 0xFFFF)
@@ -2543,6 +2613,26 @@ namespace lucid
                             compile_expr(*expr.children[i], true, desc.fields[i].type);
                         }
                         emit(Op::NewStruct, 0, 0, constructed.value, expr.line, expr.column);
+                        return;
+                    }
+                    if (expr.text.empty())
+                    {
+                        compile_value_call(expr);
+                        return;
+                    }
+                    auto local_fn = locals.find(expr.text);
+                    if (local_fn != locals.end() &&
+                        is_function_type(module, local_fn->second.type))
+                    {
+                        compile_loaded_call(expr, local_fn->second.type, true, local_fn->second.slot);
+                        return;
+                    }
+                    auto state_fn = states.find(expr.text);
+                    if (state_fn != states.end() &&
+                        is_function_type(module, state_fn->second.type))
+                    {
+                        compile_loaded_call(expr, state_fn->second.type, false,
+                                            state_fn->second.index);
                         return;
                     }
                     auto fit = functions.find(expr.text);
@@ -3061,8 +3151,7 @@ namespace lucid
                         locals[stmt.names[0]] = LocalSlot{name_slot, TypeKind::Int};
                         emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
                              stmt.column);
-                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(name_slot), 0, stmt.line,
-                             stmt.column);
+                        emit_loop_store(name_slot, stmt.names[0], stmt.body, stmt.line, stmt.column);
                         LoopContext ctx;
                         loops.push_back(std::move(ctx));
                         bool saved_self = self_ready;
@@ -3136,16 +3225,17 @@ namespace lucid
                             locals[stmt.names[1]] = LocalSlot{name_slot, TypeKind::String};
                             emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0,
                                  stmt.line, stmt.column);
-                            emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(index_name), 0,
-                                 stmt.line, stmt.column);
+                            emit_loop_store(index_name, stmt.names[0], stmt.body, stmt.line,
+                                            stmt.column);
                         }
                         emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(collection_slot), 0,
                              stmt.line, stmt.column);
                         emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
                              stmt.column);
                         emit(Op::StringGet, 0, 0, 0, stmt.line, stmt.column);
-                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(name_slot), 0, stmt.line,
-                             stmt.column);
+                        emit_loop_store(name_slot,
+                                        stmt.names.size() == 2 ? stmt.names[1] : stmt.names[0],
+                                        stmt.body, stmt.line, stmt.column);
                         LoopContext ctx;
                         loops.push_back(std::move(ctx));
                         bool saved_self = self_ready;
@@ -3245,20 +3335,21 @@ namespace lucid
                         {
                             emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0,
                                  stmt.line, stmt.column);
-                            emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(name_slots[0]), 0,
-                                 stmt.line, stmt.column);
+                            emit_loop_store(name_slots[0], stmt.names[0], stmt.body, stmt.line,
+                                            stmt.column);
                         }
                         emit(Op::ArrayGet, 0, 0, collection.value, stmt.line, stmt.column);
                         std::uint32_t element_slot =
                             stmt.names.size() == 2 ? name_slots[1] : name_slots[0];
-                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(element_slot), 0,
-                             stmt.line, stmt.column);
+                        emit_loop_store(element_slot,
+                                        stmt.names.size() == 2 ? stmt.names[1] : stmt.names[0],
+                                        stmt.body, stmt.line, stmt.column);
                     }
                     else
                     {
                         emit(Op::MapKeyAt, 0, 0, collection.value, stmt.line, stmt.column);
-                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(name_slots[0]), 0,
-                             stmt.line, stmt.column);
+                        emit_loop_store(name_slots[0], stmt.names[0], stmt.body, stmt.line,
+                                        stmt.column);
                         if (stmt.names.size() == 2)
                         {
                             emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(collection_slot), 0,
@@ -3266,8 +3357,8 @@ namespace lucid
                             emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0,
                                  stmt.line, stmt.column);
                             emit(Op::MapValueAt, 0, 0, collection.value, stmt.line, stmt.column);
-                            emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(name_slots[1]), 0,
-                                 stmt.line, stmt.column);
+                            emit_loop_store(name_slots[1], stmt.names[1], stmt.body, stmt.line,
+                                            stmt.column);
                         }
                     }
                     LoopContext ctx;
@@ -3989,10 +4080,17 @@ namespace lucid
                 {
                     return ConstantValue::string_value("");
                 }
-                if (type_index_valid(module, type))
-                {
-                    const ModuleType &desc = module.types[type.value];
-                    if (desc.form == TypeForm::Enum)
+                    if (type_index_valid(module, type) &&
+                        module.types[type.value].form == TypeForm::Function)
+                    {
+                        ConstantValue value;
+                        value.type = type;
+                        return value;
+                    }
+                    if (type_index_valid(module, type))
+                    {
+                        const ModuleType &desc = module.types[type.value];
+                        if (desc.form == TypeForm::Enum)
                     {
                         ConstantValue value;
                         value.type = type;
@@ -4269,8 +4367,592 @@ namespace lucid
                 return error_expr(expr, "state default must be a constant literal");
             }
 
+            bool split_function_syntax(const std::string &name, std::string &params,
+                                       std::string &ret) const
+            {
+                int depth = 0;
+                for (std::size_t i = 0; i + 4 <= name.size(); ++i)
+                {
+                    char c = name[i];
+                    if (c == '(' || c == '<')
+                    {
+                        ++depth;
+                        continue;
+                    }
+                    if ((c == ')' || c == '>') && depth > 0)
+                    {
+                        --depth;
+                        continue;
+                    }
+                    if (depth == 0 && name.compare(i, 4, " -> ") == 0)
+                    {
+                        params = trim_copy(name.substr(0, i));
+                        ret = trim_copy(name.substr(i + 4));
+                        return !params.empty() && !ret.empty();
+                    }
+                }
+                return false;
+            }
+
+            std::vector<std::string> split_type_list(std::string text) const
+            {
+                text = trim_copy(text);
+                if (text == "()")
+                {
+                    return {};
+                }
+                if (text.size() >= 2 && text.front() == '(' && text.back() == ')')
+                {
+                    int depth = 0;
+                    bool wraps = true;
+                    for (std::size_t i = 0; i < text.size(); ++i)
+                    {
+                        char c = text[i];
+                        if (c == '(' || c == '<')
+                        {
+                            ++depth;
+                        }
+                        else if ((c == ')' || c == '>') && depth > 0)
+                        {
+                            --depth;
+                            if (depth == 0 && i + 1 != text.size())
+                            {
+                                wraps = false;
+                            }
+                        }
+                    }
+                    if (wraps && depth == 0)
+                    {
+                        text = trim_copy(text.substr(1, text.size() - 2));
+                    }
+                }
+                std::vector<std::string> parts;
+                if (text.empty())
+                {
+                    return parts;
+                }
+                std::string piece;
+                int depth = 0;
+                for (char c : text)
+                {
+                    if (c == '(' || c == '<')
+                    {
+                        ++depth;
+                    }
+                    else if ((c == ')' || c == '>') && depth > 0)
+                    {
+                        --depth;
+                    }
+                    if (c == ',' && depth == 0)
+                    {
+                        std::string item = trim_copy(piece);
+                        if (!item.empty())
+                        {
+                            parts.push_back(item);
+                        }
+                        piece.clear();
+                        continue;
+                    }
+                    piece.push_back(c);
+                }
+                std::string item = trim_copy(piece);
+                if (!item.empty())
+                {
+                    parts.push_back(item);
+                }
+                return parts;
+            }
+
+            bool intern_function(const FunctionSig &sig, TypeId &out, std::uint32_t line,
+                                 std::uint32_t column)
+            {
+                for (std::size_t i = 0; i < module.types.size(); ++i)
+                {
+                    const ModuleType &desc = module.types[i];
+                    if (desc.form != TypeForm::Function ||
+                        desc.children.size() != sig.params.size() + 1 ||
+                        desc.children.back() != sig.ret)
+                    {
+                        continue;
+                    }
+                    bool match = true;
+                    for (std::size_t p = 0; match && p < sig.params.size(); ++p)
+                    {
+                        match = desc.children[p] == sig.params[p];
+                    }
+                    if (match)
+                    {
+                        out = TypeId{static_cast<std::uint16_t>(i)};
+                        return true;
+                    }
+                }
+                if (module.types.size() >= 256)
+                {
+                    return error(line, column, "module type table exceeds 256 types");
+                }
+                ModuleType desc;
+                desc.form = TypeForm::Function;
+                desc.children = sig.params;
+                desc.children.push_back(sig.ret);
+                out = TypeId{static_cast<std::uint16_t>(module.types.size())};
+                module.types.push_back(std::move(desc));
+                return true;
+            }
+
+            bool parse_function_type(const std::string &params_text, const std::string &return_text,
+                                     TypeId &out, std::uint32_t line, std::uint32_t column)
+            {
+                FunctionSig sig;
+                for (const std::string &param : split_type_list(params_text))
+                {
+                    TypeId type = TypeKind::None;
+                    if (!parse_type_name(param, type, line, column))
+                    {
+                        return false;
+                    }
+                    sig.params.push_back(type);
+                }
+                if (!parse_type_name(return_text, sig.ret, line, column))
+                {
+                    return false;
+                }
+                return intern_function(sig, out, line, column);
+            }
+
+            void note_cell(std::uint16_t slot)
+            {
+                Function &fn = module.functions[current_index];
+                current = &fn;
+                for (std::uint16_t existing : fn.cell_slots)
+                {
+                    if (existing == slot)
+                    {
+                        return;
+                    }
+                }
+                fn.cell_slots.push_back(slot);
+            }
+
+            bool expr_captures(const Expr &expr, const std::string &name,
+                               const std::unordered_set<std::string> &shadow)
+            {
+                if (expr.kind == ExprKind::Lambda)
+                {
+                    std::unordered_set<std::string> inner = shadow;
+                    for (const std::string &param : expr.names)
+                    {
+                        inner.insert(param);
+                    }
+                    for (const ExprPtr &child : expr.children)
+                    {
+                        if (child && expr_captures(*child, name, inner))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                if ((expr.kind == ExprKind::Name || expr.kind == ExprKind::Call) &&
+                    expr.text == name && shadow.find(name) == shadow.end())
+                {
+                    return true;
+                }
+                for (const ExprPtr &child : expr.children)
+                {
+                    if (child && expr_captures(*child, name, shadow))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            bool stmt_captures(const Stmt &stmt, const std::string &name,
+                               const std::unordered_set<std::string> &shadow)
+            {
+                if (stmt.kind == StmtKind::For)
+                {
+                    if (stmt.expr && expr_captures(*stmt.expr, name, shadow))
+                    {
+                        return true;
+                    }
+                    std::unordered_set<std::string> inner = shadow;
+                    for (const std::string &loop_name : stmt.names)
+                    {
+                        inner.insert(loop_name);
+                    }
+                    return block_captures(stmt.body, name, inner);
+                }
+                if (stmt.expr && expr_captures(*stmt.expr, name, shadow))
+                {
+                    return true;
+                }
+                if (stmt.target && expr_captures(*stmt.target, name, shadow))
+                {
+                    return true;
+                }
+                if (block_captures(stmt.body, name, shadow) ||
+                    block_captures(stmt.else_body, name, shadow))
+                {
+                    return true;
+                }
+                return false;
+            }
+
+            bool block_captures(const std::vector<StmtPtr> &body, const std::string &name,
+                                std::unordered_set<std::string> shadow)
+            {
+                for (const StmtPtr &stmt : body)
+                {
+                    if (!stmt)
+                    {
+                        continue;
+                    }
+                    if (stmt_captures(*stmt, name, shadow))
+                    {
+                        return true;
+                    }
+                    if (stmt->kind == StmtKind::Assign && stmt->has_type && !stmt->name.empty())
+                    {
+                        shadow.insert(stmt->name);
+                    }
+                }
+                return false;
+            }
+
+            void emit_loop_store(std::uint32_t slot, const std::string &name,
+                                 const std::vector<StmtPtr> &body, std::uint32_t line,
+                                 std::uint32_t column)
+            {
+                if (block_captures(body, name, {}))
+                {
+                    note_cell(static_cast<std::uint16_t>(slot));
+                    emit(Op::RenewCell, 0, static_cast<std::uint16_t>(slot), 0, line, column);
+                }
+                emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(slot), 0, line, column);
+            }
+
+            void collect_free(const Expr &expr, const std::unordered_set<std::string> &shadow,
+                              std::vector<std::string> &out, std::unordered_set<std::string> &seen)
+            {
+                if (expr.kind == ExprKind::Lambda)
+                {
+                    std::unordered_set<std::string> inner = shadow;
+                    for (const std::string &param : expr.names)
+                    {
+                        inner.insert(param);
+                    }
+                    for (const ExprPtr &child : expr.children)
+                    {
+                        if (child)
+                        {
+                            collect_free(*child, inner, out, seen);
+                        }
+                    }
+                    return;
+                }
+                auto consider = [&](const std::string &text) {
+                    if (text.empty() || shadow.find(text) != shadow.end() ||
+                        !seen.insert(text).second || locals.find(text) == locals.end())
+                    {
+                        return;
+                    }
+                    out.push_back(text);
+                };
+                if (expr.kind == ExprKind::Name)
+                {
+                    consider(expr.text);
+                }
+                else if (expr.kind == ExprKind::Call)
+                {
+                    consider(expr.text);
+                }
+                for (const ExprPtr &child : expr.children)
+                {
+                    if (child)
+                    {
+                        collect_free(*child, shadow, out, seen);
+                    }
+                }
+            }
+
+            void collect_captures(const Expr &lambda, std::vector<std::string> &out)
+            {
+                std::unordered_set<std::string> shadow(lambda.names.begin(), lambda.names.end());
+                std::unordered_set<std::string> seen;
+                for (const ExprPtr &child : lambda.children)
+                {
+                    if (child)
+                    {
+                        collect_free(*child, shadow, out, seen);
+                    }
+                }
+            }
+
+            TypeId infer_typed_call(const Expr &expr, TypeId fn_type, std::size_t first_arg)
+            {
+                if (!is_function_type(module, fn_type))
+                {
+                    error_expr(expr, "call target is not a function");
+                    return TypeKind::None;
+                }
+                std::vector<TypeId> params(module.types[fn_type.value].children.begin(),
+                                           module.types[fn_type.value].children.end() - 1);
+                TypeId ret = module.types[fn_type.value].children.back();
+                if (expr.children.size() - first_arg != params.size())
+                {
+                    error_expr(expr, "function expects " + std::to_string(params.size()) +
+                                         " arguments");
+                    return TypeKind::None;
+                }
+                for (std::size_t i = 0; i < params.size(); ++i)
+                {
+                    TypeId actual = infer_expr(*expr.children[first_arg + i], true, params[i]);
+                    if (failed || !check_assignable(actual, params[i], *expr.children[first_arg + i]))
+                    {
+                        return TypeKind::None;
+                    }
+                }
+                return ret;
+            }
+
+            TypeId infer_value_call(const Expr &expr)
+            {
+                if (expr.children.empty())
+                {
+                    error_expr(expr, "call target is not a function");
+                    return TypeKind::None;
+                }
+                TypeId callee = infer_expr(*expr.children[0]);
+                if (failed)
+                {
+                    return TypeKind::None;
+                }
+                return infer_typed_call(expr, callee, 1);
+            }
+
+            void emit_call_args(const Expr &expr, TypeId fn_type, std::size_t first_arg)
+            {
+                std::vector<TypeId> params(module.types[fn_type.value].children.begin(),
+                                           module.types[fn_type.value].children.end() - 1);
+                for (std::size_t i = 0; i < params.size(); ++i)
+                {
+                    compile_expr(*expr.children[first_arg + i], true, params[i]);
+                }
+                emit(Op::CallValue, 0, 0, fn_type.value, expr.line, expr.column);
+            }
+
+            void compile_value_call(const Expr &expr)
+            {
+                if (expr.children.empty())
+                {
+                    error_expr(expr, "call target is not a function");
+                    return;
+                }
+                TypeId callee = infer_expr(*expr.children[0]);
+                if (failed)
+                {
+                    return;
+                }
+                compile_expr(*expr.children[0], true, callee);
+                emit_call_args(expr, callee, 1);
+            }
+
+            void compile_loaded_call(const Expr &expr, TypeId fn_type, bool is_local,
+                                     std::uint32_t slot)
+            {
+                if (is_local)
+                {
+                    emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(slot), 0, expr.line,
+                         expr.column);
+                }
+                else
+                {
+                    emit(Op::LoadState, 0, static_cast<std::uint16_t>(slot), 0, expr.line,
+                         expr.column);
+                }
+                emit_call_args(expr, fn_type, 0);
+            }
+
+            TypeId infer_lambda(const Expr &expr, bool has_expected, TypeId expected)
+            {
+                if (expr.children.size() != 1)
+                {
+                    error_expr(expr, "lambda requires an expression");
+                    return TypeKind::None;
+                }
+                if (!has_expected || !is_function_type(module, expected))
+                {
+                    error_expr(expr, "lambda requires an expected function type");
+                    return TypeKind::None;
+                }
+                std::vector<TypeId> params(module.types[expected.value].children.begin(),
+                                           module.types[expected.value].children.end() - 1);
+                TypeId ret = module.types[expected.value].children.back();
+                if (params.size() != expr.names.size())
+                {
+                    error_expr(expr, "lambda has " + std::to_string(expr.names.size()) +
+                                         " parameters but the function type expects " +
+                                         std::to_string(params.size()));
+                    return TypeKind::None;
+                }
+                std::unordered_set<std::string> seen;
+                for (const std::string &name : expr.names)
+                {
+                    if (!seen.insert(name).second)
+                    {
+                        error_expr(expr, "duplicate parameter '" + name + "'");
+                        return TypeKind::None;
+                    }
+                }
+                std::vector<std::string> captures;
+                collect_captures(expr, captures);
+                auto saved_locals = locals;
+                TypeId saved_ret = current_return;
+                bool saved_method = in_method;
+                locals.clear();
+                for (std::size_t i = 0; i < expr.names.size(); ++i)
+                {
+                    locals[expr.names[i]] = LocalSlot{static_cast<std::uint32_t>(i), params[i]};
+                }
+                for (std::size_t i = 0; i < captures.size(); ++i)
+                {
+                    auto lit = saved_locals.find(captures[i]);
+                    locals[captures[i]] = LocalSlot{
+                        static_cast<std::uint32_t>(params.size() + i), lit->second.type};
+                }
+                current_return = ret;
+                in_method = false;
+                TypeId body = infer_expr(*expr.children[0], true, ret);
+                locals = std::move(saved_locals);
+                current_return = saved_ret;
+                in_method = saved_method;
+                if (failed || !check_assignable(body, ret, *expr.children[0]))
+                {
+                    return TypeKind::None;
+                }
+                return expected;
+            }
+
+            std::uint32_t register_lambda(const Expr &expr, TypeId type,
+                                          const std::vector<std::string> &captures)
+            {
+                std::vector<TypeId> params(module.types[type.value].children.begin(),
+                                           module.types[type.value].children.end() - 1);
+                TypeId ret = module.types[type.value].children.back();
+                Function fn;
+                fn.name = "lambda@" + std::to_string(module.functions.size());
+                fn.signature.params = params;
+                fn.signature.ret = ret;
+                fn.locals = params;
+                for (const std::string &name : captures)
+                {
+                    auto lit = locals.find(name);
+                    fn.locals.push_back(lit->second.type);
+                    fn.capture_slots.push_back(
+                        static_cast<std::uint16_t>(fn.locals.size() - 1));
+                    fn.capture_from.push_back(static_cast<std::uint16_t>(lit->second.slot));
+                    fn.cell_slots.push_back(fn.capture_slots.back());
+                }
+                std::uint32_t parent = current_index;
+                std::uint32_t index = static_cast<std::uint32_t>(module.functions.size());
+                module.functions.push_back(std::move(fn));
+                current_index = parent;
+                current = &module.functions[current_index];
+                for (const std::string &name : captures)
+                {
+                    note_cell(static_cast<std::uint16_t>(locals[name].slot));
+                }
+                PendingLambda pending;
+                pending.index = index;
+                pending.expr = &expr;
+                pending.captures = captures;
+                pending_lambdas.push_back(std::move(pending));
+                return index;
+            }
+
+            void compile_lambda_value(const Expr &expr, TypeId type)
+            {
+                if (!is_function_type(module, type))
+                {
+                    error_expr(expr, "lambda requires an expected function type");
+                    return;
+                }
+                std::vector<std::string> captures;
+                collect_captures(expr, captures);
+                if (in_method && !self_ready)
+                {
+                    for (const std::string &name : captures)
+                    {
+                        if (name == "self")
+                        {
+                            error_expr(expr, "init must call super().init before using self");
+                            return;
+                        }
+                    }
+                }
+                std::uint32_t index = register_lambda(expr, type, captures);
+                emit(Op::NewClosure, 0, static_cast<std::uint16_t>(type.value), index, expr.line,
+                     expr.column);
+            }
+
+            void compile_pending_lambda(PendingLambda pending)
+            {
+                current_index = pending.index;
+                current = &module.functions[current_index];
+                current_offset = static_cast<std::uint32_t>(module.code.size());
+                current->code_offset = current_offset;
+                current->lines.clear();
+                TypeId ret = current->signature.ret;
+                locals.clear();
+                narrowed.clear();
+                loops.clear();
+                in_method = false;
+                self_ready = true;
+                current_return = ret;
+                const Expr &expr = *pending.expr;
+                for (std::size_t i = 0; i < expr.names.size(); ++i)
+                {
+                    locals[expr.names[i]] =
+                        LocalSlot{static_cast<std::uint32_t>(i), current->locals[i]};
+                }
+                for (std::size_t i = 0; i < pending.captures.size(); ++i)
+                {
+                    std::uint32_t slot =
+                        static_cast<std::uint32_t>(current->signature.params.size() + i);
+                    locals[pending.captures[i]] = LocalSlot{slot, current->locals[slot]};
+                }
+                if (!expr.children.empty())
+                {
+                    compile_expr(*expr.children[0], true, ret);
+                }
+                if (failed)
+                {
+                    return;
+                }
+                emit(Op::Return, 0, 0, 0, expr.line, expr.column);
+                Function &done = module.functions[current_index];
+                done.code_count = static_cast<std::uint32_t>(module.code.size() - current_offset);
+                std::uint32_t max_stack = done.code_count + 16;
+                if (max_stack > 65535)
+                {
+                    max_stack = 65535;
+                }
+                if (max_stack < 8)
+                {
+                    max_stack = 8;
+                }
+                done.max_stack = max_stack;
+                if (!done.cell_slots.empty() || !done.capture_slots.empty())
+                {
+                    done.flags |= kFunctionFlagCells;
+                }
+                current = nullptr;
+            }
+
             void compile_function(std::uint32_t index, Stmt &stmt)
             {
+                current_index = index;
                 Function &fn = module.functions[index];
                 current = &fn;
                 current_return = fn.signature.ret;
@@ -4308,20 +4990,23 @@ namespace lucid
                 in_method = false;
                 if (flow)
                 {
-                    if (fn.signature.ret == TypeKind::None)
+                    TypeId ret = module.functions[current_index].signature.ret;
+                    std::string fn_name = module.functions[current_index].name;
+                    if (ret == TypeKind::None)
                     {
                         std::uint32_t line = stmt.end ? stmt.line : stmt.line;
                         emit(Op::ReturnNone, 0, 0, 0, line, stmt.column);
                     }
                     else
                     {
-                        error_stmt(stmt, "function '" + fn.name +
+                        error_stmt(stmt, "function '" + fn_name +
                                              "' may finish without returning a value");
                         return;
                     }
                 }
-                fn.code_count = static_cast<std::uint32_t>(module.code.size() - current_offset);
-                std::uint32_t max_stack = fn.code_count + 16;
+                Function &done = module.functions[current_index];
+                done.code_count = static_cast<std::uint32_t>(module.code.size() - current_offset);
+                std::uint32_t max_stack = done.code_count + 16;
                 if (max_stack > 65535)
                 {
                     max_stack = 65535;
@@ -4330,7 +5015,11 @@ namespace lucid
                 {
                     max_stack = 8;
                 }
-                fn.max_stack = max_stack;
+                done.max_stack = max_stack;
+                if (!done.cell_slots.empty() || !done.capture_slots.empty())
+                {
+                    done.flags |= kFunctionFlagCells;
+                }
                 current = nullptr;
             }
 
@@ -4355,6 +5044,15 @@ namespace lucid
                 for (std::size_t i = 0; i < function_ast.size(); ++i)
                 {
                     compile_function(static_cast<std::uint32_t>(i), *function_ast[i]);
+                    if (failed)
+                    {
+                        return false;
+                    }
+                }
+                for (std::size_t i = 0; i < pending_lambdas.size(); ++i)
+                {
+                    PendingLambda pending = pending_lambdas[i];
+                    compile_pending_lambda(pending);
                     if (failed)
                     {
                         return false;

@@ -120,6 +120,7 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
     context.max_stack_depth = data->limits.max_stack_depth;
     context.memory_limit = data->limits.memory_bytes;
     context.base_memory = instance_memory_bytes(*data);
+    context.heap = &data->heap;
 
     VmExecution execution;
     VmError vm_error;

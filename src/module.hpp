@@ -97,7 +97,8 @@ namespace lucid
         Enum = 5,
         Array = 6,
         Map = 7,
-        Class = 8
+        Class = 8,
+        Function = 9
     };
 
     struct StructFieldDesc
@@ -232,8 +233,13 @@ namespace lucid
         NewObject = 81,
         GetObjectField = 82,
         SetObjectField = 83,
-        CallMethod = 84
+        CallMethod = 84,
+        NewClosure = 85,
+        CallValue = 86,
+        RenewCell = 87
     };
+
+    constexpr std::uint32_t kFunctionFlagCells = 1;
 
     const char *op_name(Op op);
     bool op_has_operand(Op op);
@@ -303,6 +309,9 @@ namespace lucid
         std::uint32_t max_stack = 0;
         std::uint32_t flags = 0;
         std::vector<LineInfo> lines;
+        std::vector<std::uint16_t> cell_slots;
+        std::vector<std::uint16_t> capture_slots;
+        std::vector<std::uint16_t> capture_from;
     };
 
     struct Module
@@ -330,6 +339,7 @@ namespace lucid
     bool is_abi_return(const Module &module, TypeId id);
     bool is_serializable_type(const Module &module, TypeId id);
     bool is_class_type(const Module &module, TypeId id);
+    bool is_function_type(const Module &module, TypeId id);
     bool is_subclass(const Module &module, TypeId actual, TypeId expected);
 
     struct Diagnostic

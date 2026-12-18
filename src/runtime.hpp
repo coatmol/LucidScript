@@ -214,6 +214,7 @@ namespace lucid
         {
             std::shared_ptr<ModuleData> module;
             std::vector<Value> state;
+            GcHeap heap;
             std::vector<HostBinding> imports;
             lucid_limits limits;
             bool poisoned = false;
