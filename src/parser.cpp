@@ -237,6 +237,29 @@ namespace lucid
                             token_kind_name(peek().kind));
             }
 
+            bool parse_type_parameters(std::vector<std::string> &params)
+            {
+                if (!match(TokenKind::Less)) return true;
+                do
+                {
+                    if (!expect(TokenKind::Identifier, "a type parameter")) return false;
+                    params.push_back(tokens[index - 1].text);
+                } while (match(TokenKind::Comma));
+                return expect(TokenKind::Greater, "'>'");
+            }
+
+            bool parse_import_alias(ImportAlias &alias)
+            {
+                if (!check(TokenKind::Identifier) || peek().text != "as")
+                    return true;
+                advance();
+                if (!expect(TokenKind::Identifier, "an import alias"))
+                    return false;
+                const Token &name = tokens[index - 1];
+                alias = {name.text, static_cast<std::uint32_t>(name.start)};
+                return true;
+            }
+
             bool expect_newline()
             {
                 if (check(TokenKind::Newline))
@@ -705,6 +728,29 @@ namespace lucid
                 }
                 while (true)
                 {
+                    if (base->kind == ExprKind::Name && check(TokenKind::Colon) &&
+                        check(TokenKind::Colon, 1) && check(TokenKind::Less, 2))
+                    {
+                        advance();
+                        advance();
+                        const Token &open = advance();
+                        auto call = make_expr(ExprKind::Call, open);
+                        call->line = base->line;
+                        call->column = base->column;
+                        call->start = base->start;
+                        call->text = base->text;
+                        do
+                        {
+                            std::string type;
+                            if (!parse_type(type)) return nullptr;
+                            call->type_arguments.push_back(std::move(type));
+                        } while (match(TokenKind::Comma));
+                        if (!expect(TokenKind::Greater, "'>'") || !expect(TokenKind::LParen, "'('"))
+                            return nullptr;
+                        base = parse_call_arguments(std::move(call));
+                        if (!base) return nullptr;
+                        continue;
+                    }
                     if (check(TokenKind::LParen))
                     {
                         const Token &open = advance();
@@ -1721,10 +1767,59 @@ namespace lucid
                 return stmt;
             }
 
+            bool match_header() const
+            {
+                if (!check(TokenKind::Identifier) || peek().text != "match") return false;
+                std::size_t end = 1;
+                while (peek(end).kind != TokenKind::Newline &&
+                       peek(end).kind != TokenKind::EndOfFile) ++end;
+                return peek(end - 1).kind == TokenKind::Colon;
+            }
+
+            StmtPtr parse_match(const Token &token)
+            {
+                auto stmt = std::make_unique<Stmt>();
+                stmt->kind = StmtKind::Match;
+                stmt->line = token.line;
+                stmt->column = token.column;
+                stmt->start = static_cast<std::uint32_t>(token.start);
+                stmt->expr = parse_expr();
+                if (!stmt->expr || !expect(TokenKind::Colon, "':'") || !expect_newline())
+                    return nullptr;
+                skip_layout();
+                while (check(TokenKind::Identifier) && peek().text == "case")
+                {
+                    const Token &head = advance();
+                    auto arm = std::make_unique<Stmt>();
+                    arm->kind = StmtKind::MatchArm;
+                    arm->line = head.line;
+                    arm->column = head.column;
+                    arm->start = static_cast<std::uint32_t>(head.start);
+                    arm->expr = parse_expr();
+                    if (!arm->expr || !parse_legacy_block(arm->body)) return nullptr;
+                    arm->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                    stmt->body.push_back(std::move(arm));
+                    skip_layout();
+                }
+                if (stmt->body.empty())
+                {
+                    fail("match requires at least one case");
+                    return nullptr;
+                }
+                if (!end_block(*stmt)) return nullptr;
+                (void)match(TokenKind::Newline);
+                return stmt;
+            }
+
             StmtPtr parse_statement()
             {
                 skip_layout();
                 const Token &token = peek();
+                if (match_header())
+                {
+                    advance();
+                    return parse_match(token);
+                }
                 if (token.kind == TokenKind::KwIf)
                 {
                     advance();
@@ -1888,7 +1983,7 @@ namespace lucid
                 stmt->name_start = static_cast<std::uint32_t>(name.start);
                 stmt->exported = exported;
                 stmt->is_extern = is_extern;
-                if (!parse_params(stmt->params))
+                if (!parse_type_parameters(stmt->type_parameters) || !parse_params(stmt->params))
                 {
                     return nullptr;
                 }
@@ -1946,6 +2041,12 @@ namespace lucid
                 stmt->is_extern = is_extern;
                 stmt->is_const = is_const;
 
+                if (!parse_type_parameters(stmt->type_parameters)) return nullptr;
+                if (!stmt->type_parameters.empty() && !check(TokenKind::LParen))
+                {
+                    fail("type parameters require a function declaration");
+                    return nullptr;
+                }
                 if (check(TokenKind::LParen))
                 {
                     stmt->kind = is_extern ? StmtKind::ExternDef : StmtKind::FunctionDef;
@@ -2202,7 +2303,7 @@ namespace lucid
                 stmt->name = name.text;
                 stmt->name_start = static_cast<std::uint32_t>(name.start);
                 stmt->exported = exported;
-                if (!expect_newline())
+                if (!parse_type_parameters(stmt->type_parameters) || !expect_newline())
                 {
                     return nullptr;
                 }
@@ -2296,8 +2397,16 @@ namespace lucid
                         stmt->name_starts.push_back(static_cast<std::uint32_t>(peek().start));
                         stmt->names.push_back(advance().text);
                         stmt->member_attributes.push_back(std::move(member_attributes));
+                        auto &payload = stmt->enum_payloads.emplace_back();
+                        if (match(TokenKind::LParen))
+                        {
+                            payload.line = peek().line;
+                            payload.column = peek().column;
+                            parsed = parse_type(payload.type_name, payload.type_span) &&
+                                     expect(TokenKind::RParen, "')'");
+                        }
                         (void)match(TokenKind::Comma);
-                        if (!expect_newline())
+                        if (parsed && !expect_newline())
                         {
                             parsed = false;
                         }
@@ -2436,7 +2545,7 @@ namespace lucid
                         stmt->start = static_cast<std::uint32_t>(token.start);
                         stmt->name = name.text;
                         stmt->name_start = static_cast<std::uint32_t>(name.start);
-                        if (!expect_newline())
+                        if (!parse_import_alias(stmt->module_alias) || !expect_newline())
                         {
                             { capture_error(); synchronize(); continue; }
                         }
@@ -2469,9 +2578,8 @@ namespace lucid
                         stmt->start = static_cast<std::uint32_t>(token.start);
                         stmt->name = module_name.text;
                         stmt->name_start = static_cast<std::uint32_t>(module_name.start);
-                        stmt->name_starts.push_back(static_cast<std::uint32_t>(peek().start));
-                        stmt->names.push_back(advance().text);
-                        while (match(TokenKind::Comma))
+                        bool valid = true;
+                        do
                         {
                             if (!check(TokenKind::Identifier))
                             {
@@ -2479,8 +2587,9 @@ namespace lucid
                             }
                             stmt->name_starts.push_back(static_cast<std::uint32_t>(peek().start));
                             stmt->names.push_back(advance().text);
-                        }
-                        if (!expect_newline())
+                            valid = parse_import_alias(stmt->import_aliases.emplace_back());
+                        } while (valid && match(TokenKind::Comma));
+                        if (!valid || !expect_newline())
                         {
                             { capture_error(); synchronize(); continue; }
                         }

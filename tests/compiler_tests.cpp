@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include "vm.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -311,7 +312,7 @@ export def calc() -> Float:
         lucid::CompileOptions options;
         options.cache_enabled = true;
         options.cache_directory = cache.string();
-        const std::string source = "export Int id(Int x)\n    return x\nend\n";
+        const std::string source = "export Int Id(Int x)\n    return x\nend\n";
         lucid::CompileResult first = lucid::compile_source(source, "main", "main.luc", options);
         CHECK(first.ok);
         CHECK(!first.cache_hit);
@@ -782,10 +783,278 @@ export def calc() -> Float:
         CHECK(buffer.str().find("DistantThing") != std::string::npos);
         CHECK(buffer.str().find(R"("id":3,"result":[])") != std::string::npos);
     }
+    std::int64_t run_int(const lucid::Module &source, const std::string &name,
+                         std::vector<lucid::Value> args = {})
+    {
+        const auto module = test::load_ok(lucid::write_module(source));
+        std::vector<lucid::Value> states;
+        lucid::VmContext context;
+        context.module = &module;
+        context.state = &states;
+        context.max_stack_depth = 32;
+        context.memory_limit = 1024 * 1024;
+        lucid::VmExecution execution;
+        lucid::VmError error;
+        CHECK_EQ(lucid::vm_start(context, test::find_function(module, name), args, execution, error),
+                 LUCID_OK);
+        CHECK_EQ(lucid::vm_run(context, execution, 10000, error), LUCID_OK);
+        CHECK_EQ(execution.result.type, lucid::kTypeInt);
+        return execution.result.integer;
+    }
+
+    void test_import_aliases()
+    {
+        lucid::CompileOptions options;
+        options.bundled_sources["math"] =
+            "export Int doubleIt(Int x)\n    return x * 2\nend\n";
+        const auto result = lucid::compile_source(
+            "import math as m\nfrom math import doubleIt as twice\n"
+            "export Int run()\n    return m.doubleIt(twice(3))\nend\n",
+            "app", "app.luc", options);
+        if (!result.ok) std::fprintf(stderr, "%s\n", result.diagnostic.message.c_str());
+        CHECK(result.ok);
+        CHECK_EQ(run_int(result.module, "run"), 12);
+        const auto hidden = lucid::compile_source(
+            "import math as m\nInt run()\n    return math.doubleIt(1)\nend\n",
+            "app", "app.luc", options);
+        CHECK(!hidden.ok);
+        const auto duplicate = lucid::compile_source(
+            "import math as m\nfrom math import doubleIt as m\n",
+            "app", "app.luc", options);
+        CHECK(!duplicate.ok);
+        CHECK(duplicate.diagnostic.message.find("already used") != std::string::npos);
+        const auto declaration = lucid::compile_source(
+            "import math as m\nInt m = 1\n", "app", "app.luc", options);
+        CHECK(!declaration.ok);
+    }
+
+    void test_lsp_import_aliases()
+    {
+        std::stringstream input, output;
+        auto send = [&](const std::string &body) {
+            input << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+        };
+        send(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///C:/lucid-alias-fixture/library.luc","text":"export Int Answer()\n    return 42\nend\n"}}})");
+        send(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///C:/lucid-alias-fixture/app.luc","text":"import library as lib\nfrom library import Answer as answer\nInt run()\n    return lib.Answer() + answer()\nend\n"}}})");
+        send(R"({"jsonrpc":"2.0","id":1,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///C:/lucid-alias-fixture/app.luc"},"position":{"line":3,"character":16}}})");
+        send(R"({"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///C:/lucid-alias-fixture/app.luc"},"position":{"line":3,"character":27}}})");
+        send(R"({"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///C:/lucid-alias-fixture/app.luc"},"position":{"line":3,"character":27},"newName":"respond"}})");
+        send(R"({"jsonrpc":"2.0","method":"exit"})");
+        CHECK_EQ(lucid::run_language_server(input, output), 0);
+        const auto text = output.str();
+        const auto def = text.find(R"("id":1,"result":{)");
+        CHECK(def != std::string::npos);
+        CHECK(text.find("library.luc", def) < text.find(R"("id":2)", def));
+        const auto alias = text.find(R"("id":2,"result":{)");
+        CHECK(alias != std::string::npos);
+        CHECK(text.find(R"("line":1,"character":30)", alias) < text.find(R"("id":3)", alias));
+        const auto rename = text.find(R"("id":3,"result":{"changes":{)");
+        CHECK(rename != std::string::npos);
+        CHECK(text.find(R"("newText":"respond")", rename) != std::string::npos);
+        CHECK(text.find("library.luc", rename) == std::string::npos);
+    }
+
+    void test_compiler_lints()
+    {
+        lucid::CompileOptions options;
+        options.bundled_sources["math"] =
+            "export Int doubleIt(Int x)\n    return x * 2\nend\n";
+        const auto result = lucid::compile_source(
+            "import math as m\nfrom math import doubleIt as twice\n"
+            "Int run(Int m)\n    Int unused = 1\n    Int _ignored = 0\n"
+            "    return twice(m)\n    unused = 2\nend\n",
+            "app", "app.luc", options);
+        CHECK(result.ok);
+        auto count = [&](const std::string &code) {
+            std::size_t n = 0;
+            for (const auto &warning : result.warnings)
+                if (warning.code == code && warning.severity == "warning") ++n;
+            return n;
+        };
+        CHECK_EQ(count("unused-import"), std::size_t{1});
+        CHECK_EQ(count("unused-local"), std::size_t{1});
+        CHECK_EQ(count("shadowing"), std::size_t{1});
+        CHECK_EQ(count("unreachable-code"), std::size_t{1});
+    }
+
+    void test_enum_match()
+    {
+        const std::string prefix = "enum Mode\n    Idle\n    Busy\nend\n"
+                                   "export Int run(Bool busy)\n    Mode mode = Mode.Idle\n"
+                                   "    if busy\n        mode = Mode.Busy\n    end\n    match mode:\n";
+        const std::string idle = "    case Mode.Idle:\n        return 1\n";
+        const std::string busy = "    case Mode.Busy:\n        return 2\n";
+        const std::string end = "    end\nend\n";
+        const auto result = lucid::compile_source(prefix + idle + busy + end, "app", "app.luc");
+        if (!result.ok) std::fprintf(stderr, "%u:%u: %s\n", result.diagnostic.line,
+                                     result.diagnostic.column, result.diagnostic.message.c_str());
+        CHECK(result.ok);
+        CHECK_EQ(run_int(result.module, "run", {lucid::Value::boolean_value(false)}), 1);
+        CHECK_EQ(run_int(result.module, "run", {lucid::Value::boolean_value(true)}), 2);
+        const auto missing = lucid::compile_source(prefix + idle + end, "app", "app.luc");
+        CHECK(!missing.ok);
+        CHECK_EQ(missing.diagnostic.code, std::string("non-exhaustive-match"));
+        CHECK(missing.diagnostic.message.find("Busy") != std::string::npos);
+        const auto duplicate = lucid::compile_source(prefix + idle + idle + busy + end,
+                                                     "app", "app.luc");
+        CHECK(!duplicate.ok);
+        CHECK_EQ(duplicate.diagnostic.code, std::string("duplicate-pattern"));
+        CHECK(lucid::compile_source(prefix + idle + "    case _:\n        return 3\n" + end,
+                                    "app", "app.luc").ok);
+    }
+
+    void test_enum_payload()
+    {
+        const char *source = "enum Reading\n    Missing\n    Value(Int)\nend\n"
+                             "export Int run(Bool missing)\n"
+                             "    Reading reading = Reading.Value(42)\n"
+                             "    if missing\n        reading = Reading.Missing\n    end\n"
+                             "    match reading:\n"
+                             "    case Reading.Missing:\n        return -1\n"
+                             "    case Reading.Value(value):\n        return value\n"
+                             "    end\nend\n";
+        const auto result = lucid::compile_source(source, "app", "app.luc");
+        if (!result.ok) std::fprintf(stderr, "%u:%u: %s\n", result.diagnostic.line,
+                                     result.diagnostic.column, result.diagnostic.message.c_str());
+        CHECK(result.ok);
+        const auto bytes = lucid::write_module(result.module);
+        CHECK(lucid::load_module(bytes.data(), bytes.size()).status == lucid::LoadStatus::Ok);
+        CHECK_EQ(run_int(result.module, "run", {lucid::Value::boolean_value(false)}), 42);
+        CHECK_EQ(run_int(result.module, "run", {lucid::Value::boolean_value(true)}), -1);
+        auto invalid = result.module;
+        bool changed = false;
+        for (auto &ins : invalid.code)
+            if (ins.op == lucid::Op::UnpackVariant)
+            {
+                ins.a = 0; // the other member has no payload
+                changed = true;
+            }
+        CHECK(changed);
+        const auto invalid_bytes = lucid::write_module(invalid);
+        CHECK(lucid::load_module(invalid_bytes.data(), invalid_bytes.size()).status != lucid::LoadStatus::Ok);
+        auto wrong = lucid::compile_source(
+            "enum Reading\n    Value(Int)\nend\n"
+            "Int run()\n    Reading reading = Reading.Value(\"bad\")\n    return 0\nend\n",
+            "app", "app.luc");
+        CHECK(!wrong.ok);
+        const auto composite = test::compile_ok(
+            "enum Reading\n    Missing\n    Value(Measurement)\nend\n"
+            "struct Measurement\n    Int number\nend\n"
+            "export Int Run()\n    match Reading.Value(Measurement(7)):\n"
+            "        case Reading.Value(measurement):\n            return measurement.number\n"
+            "        case _:\n            return 0\n    end\nend\n");
+        CHECK_EQ(run_int(composite, "Run"), 7);
+    }
+
+    void test_incremental_compilation()
+    {
+        lucid::IncrementalCompiler compiler;
+        lucid::CompileOptions options;
+        options.bundled_sources["leaf"] = "export Int Answer()\n    return 40\nend\n";
+        options.bundled_sources["middle"] =
+            "from leaf import Answer\nexport Int Value()\n    return Answer()\nend\n";
+        const std::string root = "import middle\nexport Int Run()\n    return middle.Value()\nend\n";
+        auto first = compiler.compile(root, "app", "app.luc", options);
+        CHECK(first.ok);
+        CHECK_EQ(first.reused_modules, std::size_t{0});
+        auto second = compiler.compile(root + "\n", "app", "app.luc", options);
+        CHECK(second.ok);
+        CHECK_EQ(second.reused_modules, std::size_t{2});
+        CHECK_EQ(lucid::write_module(second.module),
+                 lucid::write_module(lucid::compile_source(root + "\n", "app", "app.luc", options).module));
+        options.bundled_sources["leaf"] = "export String Answer()\n    return \"bad\"\nend\n";
+        auto stale = compiler.compile(root + "\n", "app", "app.luc", options);
+        CHECK(!stale.ok);
+        CHECK_EQ(stale.reused_modules, std::size_t{0});
+        options.bundled_sources["leaf"] = "export Int Answer()\n    return 42\nend\n";
+        const auto recovered = compiler.compile(root, "app", "app.luc", options);
+        CHECK(recovered.ok);
+        CHECK_EQ(run_int(recovered.module, "Run"), 42);
+        options.strip_locals = true;
+        auto stripped = compiler.compile(root, "app", "app.luc", options);
+        CHECK(stripped.ok);
+        CHECK_EQ(stripped.reused_modules, std::size_t{0});
+        options.include_debug_lines = false;
+        auto no_lines = compiler.compile(root, "app", "app.luc", options);
+        CHECK(no_lines.ok);
+        CHECK_EQ(no_lines.reused_modules, std::size_t{0});
+        for (const auto &fn : no_lines.module.functions) CHECK(fn.lines.empty());
+        CHECK_EQ(run_int(no_lines.module, "Run"), 42);
+    }
+
+    void test_incremental_artifact_cache()
+    {
+        const auto temp = std::filesystem::temp_directory_path() / "lucid-roadmap-artifact-cache";
+        std::filesystem::remove_all(temp);
+        std::filesystem::create_directories(temp);
+        auto write = [&](const char *name, const char *text) {
+            std::ofstream file(temp / name, std::ios::binary);
+            file << text;
+            CHECK(static_cast<bool>(file));
+        };
+        write("leaf.luc", "export Int Answer()\n    return 40\nend\n");
+        write("middle.luc", "from leaf import Answer\nexport Int Value()\n    return Answer()\nend\n");
+        lucid::CompileOptions options;
+        options.cache_enabled = true;
+        options.base_directory = temp.string();
+        options.cache_directory = (temp / "cache").string();
+        auto build = [&] {
+            return lucid::compile_source("import middle\nexport Int Run()\n    return middle.Value()\nend\n",
+                                         "app", (temp / "app.luc").string(), options);
+        };
+        const auto first = build();
+        CHECK(first.ok && !first.cache_hit);
+        CHECK_EQ(run_int(first.module, "Run"), 40);
+        write("unused.luc", "Int value = 33\n");
+        CHECK(build().cache_hit);
+        write("leaf.luc", "export Int Answer()\n    return 42\nend\n");
+        const auto changed = build();
+        CHECK(changed.ok && !changed.cache_hit);
+        CHECK_EQ(run_int(changed.module, "Run"), 42);
+        std::filesystem::remove(temp / "leaf.luc");
+        CHECK(!build().ok);
+        std::filesystem::remove_all(temp);
+    }
+
+    void test_user_generics()
+    {
+        const char *source = "struct Box<T>\n    T value\nend\n"
+                             "T identity<T>(T value)\n    return value\nend\n"
+                             "T unbox<T>(Box<T> box)\n    return box.value\nend\n"
+                             "export Int Run()\n"
+                             "    () -> Int offset = lambda: 1\n"
+                             "    Box<Int> first = Box::<Int>(identity(42))\n"
+                             "    Box<Bool> second = Box::<Bool>(identity(True))\n"
+                             "    if second.value\n        return unbox::<Int>(first) + offset() - 1\n    end\n"
+                             "    return 0\nend\n";
+        const auto result = lucid::compile_source(source, "app", "app.luc");
+        if (!result.ok) std::fprintf(stderr, "%u:%u: %s\n", result.diagnostic.line,
+                                     result.diagnostic.column, result.diagnostic.message.c_str());
+        CHECK(result.ok);
+        const auto bytes = lucid::write_module(result.module);
+        CHECK(lucid::load_module(bytes.data(), bytes.size()).status == lucid::LoadStatus::Ok);
+        CHECK_EQ(run_int(result.module, "Run"), 42);
+        CHECK(!lucid::compile_source("export T identity<T>(T value)\n    return value\nend\n",
+                                     "app", "app.luc").ok);
+        CHECK(!lucid::compile_source("struct Box<T>\n    T value\nend\n"
+                                     "Int bad()\n    Box<String> box = Box::<String>(\"bad\")\n"
+                                     "    return 0\nend\n", "app", "app.luc").ok);
+        CHECK(!lucid::compile_source("struct Box<T>\n    T value\nend\n"
+                                     "export Box<Int> Make()\n    return Box::<Int>(2)\nend\n",
+                                     "app", "app.luc").ok);
+    }
 } // namespace
 
 int main()
 {
+    test_import_aliases();
+    test_lsp_import_aliases();
+    test_compiler_lints();
+    test_enum_match();
+    test_enum_payload();
+    test_incremental_compilation();
+    test_incremental_artifact_cache();
+    test_user_generics();
     test_valid_program();
     test_extern_and_state_defaults();
     test_int_literal_to_float();

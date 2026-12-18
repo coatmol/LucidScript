@@ -606,6 +606,7 @@ namespace lucid
             Document *document = nullptr;
             Symbol *parent = nullptr;
             Document *imported = nullptr;
+            Symbol *alias_target = nullptr;
             const Stmt *statement = nullptr;
             const std::vector<AttrUse> *attributes = nullptr;
             std::string name, qualified, type;
@@ -1088,20 +1089,35 @@ namespace lucid
                 const Kind kind = *classified;
                 Bytes start = stmt.attributes.empty() ? stmt.start : stmt.attributes.front().start - 1;
                 if (stmt.type_span.end && stmt.type_span.start < start) start = stmt.type_span.start;
+                if (kind == Kind::Import)
+                {
+                    auto *source = add(doc, nullptr, stmt.name, kind,
+                                       name_span(stmt.name_start, stmt.name), {start, stmt.end},
+                                       "module", &stmt);
+                    auto dep = doc.dependencies.find(stmt.name);
+                    if (dep != doc.dependencies.end()) source->imported = dep->second;
+                    if (stmt.names.empty())
+                    {
+                        auto *binding = source;
+                        if (!stmt.module_alias.name.empty())
+                        {
+                            const auto &alias = stmt.module_alias;
+                            binding = add(doc, nullptr, alias.name, kind, name_span(alias.start, alias.name),
+                                          {start, stmt.end}, "module", &stmt);
+                            binding->alias_target = source;
+                            binding->imported = source->imported;
+                        }
+                        doc.globals.try_emplace(binding->name, binding);
+                    }
+                    return;
+                }
                 auto *symbol = add(doc, owner, stmt.name, kind, name_span(stmt.name_start, stmt.name),
                                    {start, stmt.end}, type_kind(kind) ? stmt.name : stmt.type_name, &stmt,
                                    &stmt.attributes, stmt.exported || (owner && owner->exported));
                 if (!owner)
                 {
-                    if (kind != Kind::Import || stmt.names.empty())
-                        doc.globals.try_emplace(symbol->name, symbol);
-                    if (kind != Kind::Import) doc.roots.push_back(symbol);
-                }
-                if (kind == Kind::Import)
-                {
-                    auto dep = doc.dependencies.find(stmt.name);
-                    if (dep != doc.dependencies.end()) symbol->imported = dep->second;
-                    symbol->type = "module";
+                    doc.globals.try_emplace(symbol->name, symbol);
+                    doc.roots.push_back(symbol);
                 }
                 if (kind == Kind::Class)
                 {
@@ -1184,11 +1200,14 @@ namespace lucid
                         symbol = global(doc, name.substr(dot + 1));
                     else
                     {
-                        auto dep = doc.dependencies.find(mod);
-                        if (dep != doc.dependencies.end())
-                            symbol = exported(*dep->second, name.substr(dot + 1));
+                        auto *binding = global(doc, mod);
+                        if (binding && binding->kind == Kind::Import && binding->imported)
+                            symbol = exported(*binding->imported, name.substr(dot + 1));
+                        else if (auto dep = doc.dependencies.find(mod); dep != doc.dependencies.end())
+                            symbol = exported(*dep->second, name.substr(dot + 1)); // inferred canonical type
                     }
                 }
+                if (symbol && symbol->alias_target) symbol = symbol->alias_target;
                 return symbol && type_kind(symbol->kind) ? symbol : nullptr;
             }
 
@@ -1196,6 +1215,7 @@ namespace lucid
             {
                 std::map<std::string, Symbol *> result;
                 if (!receiver) return result;
+                if (receiver->alias_target) receiver = receiver->alias_target;
                 if (receiver->kind == Kind::Import)
                 {
                     if (receiver->imported)
@@ -1248,8 +1268,17 @@ namespace lucid
                         const auto &name = item->names[i];
                         if (auto *target = exported(*dep->second, name))
                         {
-                            doc.imported_names.emplace(name, target);
                             bind(doc, name_span(item->name_starts[i], name), target, false, true);
+                            const auto &alias = item->import_aliases[i];
+                            auto *binding = target;
+                            if (!alias.name.empty())
+                            {
+                                const auto span = name_span(alias.start, alias.name);
+                                binding = add(doc, nullptr, alias.name, target->kind, span, span,
+                                              target->type, target->statement, target->attributes);
+                                binding->alias_target = target;
+                            }
+                            doc.imported_names.emplace(binding->name, binding);
                         }
                     }
                 }
@@ -1367,6 +1396,8 @@ namespace lucid
                 if (base.symbol && (base.symbol->kind == Kind::Import || type_kind(base.symbol->kind)))
                     return base.symbol;
                 if (auto *type = named_type(doc, base.type)) return type;
+                if (base.symbol && base.symbol->alias_target)
+                    return named_type(*base.symbol->alias_target->document, base.symbol->type);
                 return base.symbol ? named_type(*base.symbol->document, base.symbol->type) : nullptr;
             }
 
@@ -1428,6 +1459,29 @@ namespace lucid
                     if (param.default_value) expression(doc, *param.default_value, function);
                 }
                 for (const auto &attrs : stmt.member_attributes) attributes(doc, attrs, function);
+                for (const auto &payload : stmt.enum_payloads) type_uses(doc, payload.type_span);
+                if (stmt.kind == StmtKind::MatchArm)
+                {
+                    scope = body_scope(doc, stmt);
+                    if (function && stmt.expr && stmt.expr->kind == ExprKind::Call &&
+                        stmt.expr->text.empty() && stmt.expr->children.size() == 2 &&
+                        stmt.expr->children[1]->kind == ExprKind::Name)
+                    {
+                        expression(doc, *stmt.expr->children.front(), function);
+                        const auto &binding = *stmt.expr->children[1];
+                        if (binding.text != "_")
+                        {
+                            const auto span = name_span(binding.start, binding.text);
+                            auto *symbol = add(doc, function, binding.text, Kind::Local, span, span,
+                                               doc.inferred_type(binding));
+                            symbol->scope = scope;
+                            symbol->visible = stmt.expr->end;
+                            doc.locals.push_back(symbol);
+                        }
+                        for (const auto &child : stmt.body) visit(doc, *child, function, scope);
+                        return;
+                    }
+                }
                 std::string type = stmt.type_name;
                 if (stmt.expr)
                 {
@@ -1916,6 +1970,13 @@ namespace lucid
             if (!occ) return "null";
             const Symbol &symbol = *occ->symbol;
             if (symbol.state_namespace) return "null";
+            if (occ->declaration && symbol.alias_target)
+            {
+                const auto &target = *symbol.alias_target;
+                if (target.kind == Kind::Import && target.imported)
+                    return target.imported->location({});
+                return target.document->location(target.name_span);
+            }
             if (symbol.kind == Kind::Import && occ->declaration && symbol.imported)
                 return symbol.imported->location({});
             if (symbol.kind == Kind::Self && symbol.parent && symbol.parent->parent)
@@ -1970,7 +2031,9 @@ namespace lucid
             for (const auto &stmt : doc.parsed.module.items)
             {
                 if (stmt->kind != StmtKind::Import || stmt->name != module || stmt->names.empty()) continue;
-                const auto end = stmt->name_starts.back() + stmt->names.back().size();
+                const auto &alias = stmt->import_aliases.back();
+                const auto end = alias.name.empty() ? stmt->name_starts.back() + stmt->names.back().size()
+                                                     : alias.start + alias.name.size();
                 if (separate(end)) return doc.edit({end, end}, ", " + name);
             }
             auto anchor = Bytes{0};
@@ -2022,7 +2085,9 @@ namespace lucid
             std::set<std::string> explicitly_imported;
             for (const auto &stmt : doc.parsed.module.items)
                 if (stmt->kind == StmtKind::Import)
-                    explicitly_imported.insert(stmt->names.begin(), stmt->names.end());
+                    for (Bytes i = 0; i < stmt->names.size(); ++i)
+                        if (stmt->import_aliases[i].name.empty())
+                            explicitly_imported.insert(stmt->names[i]);
 
             // Follow source import declarations only. A candidate importing
             // this document (even indirectly) would introduce a cycle.
@@ -2541,6 +2606,7 @@ namespace lucid
 
         bool renameable(const Symbol &symbol)
         {
+            if (symbol.alias_target) return true;
             if (symbol.exported) return false;
             return type_kind(symbol.kind) || symbol.kind == Kind::Local || symbol.kind == Kind::Parameter ||
                    symbol.kind == Kind::Field || symbol.kind == Kind::EnumMember ||
@@ -2593,6 +2659,7 @@ namespace lucid
                 name == "Ok" || name == "Err")
                 return "null";
             const auto &symbol = *occ->symbol;
+            if (symbol.alias_target && name == "state") return "null";
             if (name == symbol.name) return "{\"changes\":{}}";
             const bool member = rename_member(symbol.kind);
             if (member)

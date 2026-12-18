@@ -129,7 +129,7 @@ namespace lucid
                     return std::string("{\"kind\":\"struct\",\"name\":") +
                            json_escape(metadata_name(module.name, desc.name)) + "}";
                 }
-                if (desc.form == TypeForm::Enum)
+                if (desc.form == TypeForm::Enum || desc.form == TypeForm::Variant)
                 {
                     return std::string("{\"kind\":\"enum\",\"name\":") +
                            json_escape(metadata_name(module.name, desc.name)) + "}";
@@ -547,7 +547,7 @@ namespace lucid
             bool first_enum = true;
             for (const ModuleType &type : module.types)
             {
-                if (type.form != TypeForm::Enum)
+                if (type.form != TypeForm::Enum && type.form != TypeForm::Variant)
                 {
                     continue;
                 }
@@ -569,6 +569,8 @@ namespace lucid
                     out += json_escape(type.members[i]);
                     out += ",\"ordinal\":";
                     out += std::to_string(i);
+                    if (type.form == TypeForm::Variant && type.children[i] != kTypeNone)
+                        out += ",\"payload\":" + type_json(module, type.children[i]);
                     out += ",\"attributes\":";
                     const std::vector<AttributeValue> *member_attributes =
                         i < type.member_attributes.size() ? &type.member_attributes[i] : nullptr;

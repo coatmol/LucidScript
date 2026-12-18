@@ -48,6 +48,7 @@ namespace lucid
         std::vector<ExprPtr> children;
         std::vector<std::string> names;
         std::vector<std::uint32_t> name_starts;
+        std::vector<std::string> type_arguments;
     };
 
     struct AttrArg
@@ -90,6 +91,8 @@ namespace lucid
         FunctionDef,
         StructDef,
         EnumDef,
+        Match,
+        MatchArm,
         If,
         While,
         For,
@@ -109,6 +112,12 @@ namespace lucid
 
     struct Stmt;
     using StmtPtr = std::unique_ptr<Stmt>;
+
+    struct ImportAlias
+    {
+        std::string name;
+        std::uint32_t start = 0;
+    };
 
     struct Stmt
     {
@@ -130,9 +139,13 @@ namespace lucid
         ExprPtr expr;
         ExprPtr target;
         std::vector<Param> params; // function params or struct fields
+        std::vector<std::string> type_parameters;
         std::vector<std::string> names; // for-loop vars, enum members, destructuring
         std::vector<std::uint32_t> name_starts;
+        ImportAlias module_alias;
+        std::vector<ImportAlias> import_aliases;
         std::vector<std::vector<AttrUse>> member_attributes;
+        std::vector<Param> enum_payloads; // one optional payload type per member
         std::vector<AttrUse> attributes;
         std::vector<StmtPtr> body;
         std::vector<StmtPtr> else_body;

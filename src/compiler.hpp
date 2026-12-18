@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <iosfwd>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -30,6 +31,7 @@ namespace lucid
     {
         bool ok = false;
         bool cache_hit = false;
+        std::size_t reused_modules = 0;
         Module module;
         Diagnostic diagnostic;
         std::vector<Diagnostic> diagnostics;
@@ -45,6 +47,28 @@ namespace lucid
                                  const std::string &module_name,
                                  const std::string &source_name,
                                  const CompileOptions &options = CompileOptions{});
+
+    // Keep a session alive across builds to reuse analysis and generated code for
+    // unchanged modules. Results own their data; the session is not thread-safe.
+    class IncrementalCompiler
+    {
+    public:
+        IncrementalCompiler();
+        ~IncrementalCompiler();
+        IncrementalCompiler(const IncrementalCompiler &) = delete;
+        IncrementalCompiler &operator=(const IncrementalCompiler &) = delete;
+
+        CompileResult compile(const std::string &source, const std::string &module_name,
+                              const std::string &source_name,
+                              const CompileOptions &options = CompileOptions{});
+
+    private:
+        explicit IncrementalCompiler(bool retain_checkpoints);
+        friend CompileResult compile_source(const std::string &, const std::string &,
+                                            const std::string &, const CompileOptions &);
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
 
     // Editor-only front end: inputs are already parsed and supplied by the
     // workspace. No serialized module cache or runtime is involved.

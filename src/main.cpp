@@ -57,17 +57,22 @@ namespace
     void report_diagnostic(const std::string &source_name, const std::string &source,
                            const lucid::Diagnostic &diag)
     {
-        std::fputs(lucid::diagnostic_text(source_name, source, diag).c_str(), stderr);
+        const auto &file = diag.source_name.empty() ? source_name : diag.source_name;
+        std::string dependency;
+        if (file != source_name) (void)read_file(file, dependency);
+        std::fputs(lucid::diagnostic_text(file, file == source_name ? source : dependency, diag).c_str(), stderr);
     }
 
     void report_warning(const std::string &source_name, const lucid::Diagnostic &diag)
     {
-        std::fprintf(stderr, "%s:%u:%u: warning: %s\n", source_name.c_str(), diag.line,
-                     diag.column, diag.message.c_str());
+        const auto &file = diag.source_name.empty() ? source_name : diag.source_name;
+        std::fprintf(stderr, "%s:%u:%u: warning[%s]: %s\n", file.c_str(), diag.line,
+                     diag.column, diag.code.c_str(), diag.message.c_str());
     }
 
     bool compile_to_module(const std::string &path, lucid::Module &module,
-                           const lucid::CompileOptions &extra = {})
+                           const lucid::CompileOptions &extra = {},
+                           lucid::IncrementalCompiler *session = nullptr)
     {
         std::string source;
         if (!read_file(path, source))
@@ -81,8 +86,9 @@ namespace
         {
             options.base_directory = file.parent_path().string();
         }
-        lucid::CompileResult result =
-            lucid::compile_source(source, module_name_from_path(path), path, options);
+        lucid::CompileResult result = session
+            ? session->compile(source, module_name_from_path(path), path, options)
+            : lucid::compile_source(source, module_name_from_path(path), path, options);
         if (!result.ok)
         {
             report_diagnostic(path, source, result.diagnostic);
@@ -100,6 +106,9 @@ namespace
         {
             report_warning(path, warning);
         }
+        if (session)
+            std::fprintf(stderr, "lucid: reused %zu compiled module(s)%s\n", result.reused_modules,
+                         result.cache_hit ? " (artifact cache hit)" : "");
         module = std::move(result.module);
         return true;
     }
@@ -217,7 +226,7 @@ namespace
                 {
                     json_items.push_back(',');
                 }
-                json_items += "{\"file\":" + json_quote(path) +
+                json_items += "{\"file\":" + json_quote(diag.source_name.empty() ? path : diag.source_name) +
                               ",\"diagnostic\":" + lucid::diagnostic_json(diag) + "}";
             }
         }
@@ -346,19 +355,54 @@ namespace
         return true;
     }
 
+    int build_once(const std::string &input, const std::string &output,
+                   const std::string &manifest_path, const lucid::CompileOptions &options,
+                   lucid::IncrementalCompiler *session)
+    {
+        lucid::Module module;
+        if (!compile_to_module(input, module, options, session)) return 1;
+        std::vector<std::uint8_t> bytes;
+        try
+        {
+            bytes = lucid::write_module(module);
+        }
+        catch (...)
+        {
+            std::fprintf(stderr, "lucid: failed to serialize module\n");
+            return 1;
+        }
+        if (!write_file(output, bytes.data(), bytes.size()))
+        {
+            std::fprintf(stderr, "lucid: cannot write '%s'\n", output.c_str());
+            return 1;
+        }
+        if (!manifest_path.empty())
+        {
+            std::string json;
+            if (!manifest_text(bytes, json)) return 1;
+            if (!write_file(manifest_path, json.data(), json.size()))
+            {
+                std::fprintf(stderr, "lucid: cannot write '%s'\n", manifest_path.c_str());
+                return 1;
+            }
+        }
+        return 0;
+    }
+
     int command_build(int argc, char **argv)
     {
         if (argc < 3)
         {
             std::fprintf(stderr,
                          "usage: lucid build <file.luc> [-o <out.lux>] [--manifest <out.json>] "
-                         "[--source-root <dir>] [--cache <dir>] [--strip-locals]\n");
+                         "[--source-root <dir>] [--cache <dir>] [--strip-locals] [--incremental]\n");
             return 2;
         }
         std::string input = argv[2];
         std::string output;
         std::string manifest_path;
         lucid::CompileOptions options;
+        bool incremental = false;
         for (int i = 3; i < argc; ++i)
         {
             std::string arg = argv[i];
@@ -383,6 +427,10 @@ namespace
             {
                 options.strip_locals = true;
             }
+            else if (arg == "--incremental")
+            {
+                incremental = true;
+            }
             else
             {
                 std::fprintf(stderr, "lucid: unknown or incomplete option '%s'\n", arg.c_str());
@@ -395,40 +443,13 @@ namespace
             p.replace_extension(".lux");
             output = p.string();
         }
-        lucid::Module module;
-        if (!compile_to_module(input, module, options))
-        {
-            return 1;
-        }
-        std::vector<std::uint8_t> bytes;
-        try
-        {
-            bytes = lucid::write_module(module);
-        }
-        catch (...)
-        {
-            std::fprintf(stderr, "lucid: failed to serialize module\n");
-            return 1;
-        }
-        if (!write_file(output, bytes.data(), bytes.size()))
-        {
-            std::fprintf(stderr, "lucid: cannot write '%s'\n", output.c_str());
-            return 1;
-        }
-        if (!manifest_path.empty())
-        {
-            std::string json;
-            if (!manifest_text(bytes, json))
-            {
-                return 1;
-            }
-            if (!write_file(manifest_path, json.data(), json.size()))
-            {
-                std::fprintf(stderr, "lucid: cannot write '%s'\n", manifest_path.c_str());
-                return 1;
-            }
-        }
-        return 0;
+        if (!incremental) return build_once(input, output, manifest_path, options, nullptr);
+        lucid::IncrementalCompiler session;
+        int status = build_once(input, output, manifest_path, options, &session);
+        std::string trigger;
+        while (std::getline(std::cin, trigger))
+            status = build_once(input, output, manifest_path, options, &session);
+        return status;
     }
 
     int command_emit_manifest(int argc, char **argv)

@@ -151,6 +151,23 @@ int main(int argc, char **argv)
         CHECK(last_line(r.output) == "42");
     }
     {
+        const auto root = temp / "incremental.luc";
+        const auto leaf = temp / "dependency.luc";
+        const auto artifact = temp / "incremental.lux";
+        const auto triggers = temp / "triggers.txt";
+        write_text(leaf, "export Int Answer()\n    return 42\nend\n");
+        write_text(root, "import dependency as dep\nexport Int Run()\n    return dep.Answer()\nend\n");
+        write_text(triggers, "\n");
+        auto r = run_process(quote(lucid) + " build " + quote(root.string()) + " --incremental -o " +
+                             quote(artifact.string()) + " < " + quote(triggers.string()), log);
+        CHECK(r.exit_code == 0);
+        CHECK(contains(r.output, "reused 0 compiled module(s)"));
+        CHECK(contains(r.output, "reused 2 compiled module(s)"));
+        r = run_process(quote(lucid) + " run " + quote(artifact.string()) + " Run", log);
+        CHECK(r.exit_code == 0);
+        CHECK(last_line(r.output) == "42");
+    }
+    {
         ProcessResult r = run_process(quote(lucid) + " run " + quote(compiled.string()) +
                                           " greet world",
                                       log);

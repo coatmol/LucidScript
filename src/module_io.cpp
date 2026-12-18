@@ -1,5 +1,6 @@
 #include "module_io.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <unordered_set>
@@ -143,6 +144,7 @@ namespace lucid
                     }
                     break;
                 case TypeForm::Class:
+                case TypeForm::Variant:
                 case TypeForm::Function:
                     break;
                 case TypeForm::Handle:
@@ -478,6 +480,8 @@ namespace lucid
                     }
                     return true;
                 }
+                case TypeForm::Variant:
+                    return fail("payload enums cannot be serialized as constants");
                 case TypeForm::Class:
                     return fail("class values are not constants");
                 case TypeForm::Function:
@@ -1052,7 +1056,7 @@ namespace lucid
                     return bad(types.error.empty() ? "type section is truncated" : types.error);
                 }
                 if (form < static_cast<std::uint8_t>(TypeForm::Optional) ||
-                    form > static_cast<std::uint8_t>(TypeForm::Handle))
+                    form > static_cast<std::uint8_t>(TypeForm::Variant))
                 {
                     return bad("type section has an unknown type form");
                 }
@@ -1471,7 +1475,8 @@ namespace lucid
                 {
                     return bad(lines.error);
                 }
-                if (line_count != module.functions[i].code_count)
+                // Zero encodes a stripped table; partial tables are invalid.
+                if (line_count != 0 && line_count != module.functions[i].code_count)
                 {
                     return bad("line table entry count mismatch");
                 }
@@ -1848,6 +1853,9 @@ namespace lucid
                     return false;
                 }
                 return true;
+            case TypeForm::Variant:
+                error = "payload enums cannot be serialized as constants";
+                return false;
             case TypeForm::Struct:
                 if (value.words.size() != desc.word_count)
                 {
@@ -2073,10 +2081,19 @@ namespace lucid
                         return false;
                     }
                 }
-                else if (desc.form == TypeForm::Enum)
+                else if (desc.form == TypeForm::Enum || desc.form == TypeForm::Variant)
                 {
-                    if (desc.name.empty() || desc.members.empty() || !desc.children.empty() ||
-                        !desc.fields.empty() || desc.word_count != 1)
+                    const bool payload = desc.form == TypeForm::Variant;
+                    if (desc.name.empty() || desc.members.empty() || !desc.fields.empty() ||
+                        (payload ? desc.word_count != 0 || desc.children.size() != desc.members.size() ||
+                                       !std::all_of(desc.children.begin(), desc.children.end(), [&](TypeId t) {
+                                           const auto form = type_form(module, t);
+                                           return is_primitive(t) || form == TypeForm::Enum ||
+                                                  form == TypeForm::Struct;
+                                       }) ||
+                                       std::none_of(desc.children.begin(), desc.children.end(),
+                                                    [](TypeId t) { return t != kTypeNone; })
+                                 : desc.word_count != 1 || !desc.children.empty()))
                     {
                         error = "enum type is malformed";
                         return false;
@@ -2508,7 +2525,7 @@ namespace lucid
             {
                 return fail("function code range is out of bounds");
             }
-            if (fn.lines.size() != fn.code_count)
+            if (!fn.lines.empty() && fn.lines.size() != fn.code_count)
             {
                 return fail("function line table length mismatch");
             }
@@ -2867,6 +2884,9 @@ namespace lucid
                 case Op::NewStruct:
                 case Op::GetField:
                 case Op::MakeEnum:
+                case Op::MakeVariant:
+                case Op::TestVariant:
+                case Op::UnpackVariant:
                 case Op::EqValue:
                 case Op::NeValue:
                 case Op::MakeSome:
@@ -2935,6 +2955,25 @@ namespace lucid
                         {
                             return false;
                         }
+                    }
+                    else if (ins.op == Op::MakeVariant || ins.op == Op::TestVariant ||
+                             ins.op == Op::UnpackVariant)
+                    {
+                        if (desc.form != TypeForm::Variant || ins.flags != 0 ||
+                            ins.a >= desc.children.size())
+                            return fail("invalid payload enum instruction");
+                        const TypeId payload = desc.children[ins.a];
+                        if (ins.op == Op::MakeVariant)
+                        {
+                            if ((payload != kTypeNone && !pop(payload)) || !push(type))
+                                return fail("invalid payload enum constructor stack");
+                        }
+                        else if (ins.op == Op::TestVariant)
+                        {
+                            if (!pop(type) || !push(kTypeBool)) return false;
+                        }
+                        else if (payload == kTypeNone || !pop(type) || !push(payload))
+                            return fail("invalid payload enum extraction");
                     }
                     else if (ins.op == Op::EqValue || ins.op == Op::NeValue)
                     {

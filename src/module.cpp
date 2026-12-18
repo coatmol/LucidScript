@@ -267,6 +267,12 @@ namespace lucid
             return "RenewCell";
         case Op::Wait:
             return "Wait";
+        case Op::MakeVariant:
+            return "MakeVariant";
+        case Op::TestVariant:
+            return "TestVariant";
+        case Op::UnpackVariant:
+            return "UnpackVariant";
         }
         return "<invalid>";
     }
@@ -321,6 +327,9 @@ namespace lucid
         case Op::NewClosure:
         case Op::CallValue:
         case Op::RenewCell:
+        case Op::MakeVariant:
+        case Op::TestVariant:
+        case Op::UnpackVariant:
             return true;
         case Op::Wait:
             return false;
@@ -570,6 +579,7 @@ namespace lucid
             }
             case TypeForm::Struct:
             case TypeForm::Enum:
+            case TypeForm::Variant:
             case TypeForm::Class:
                 return desc.name.empty() ? std::string("<unnamed>") : desc.name;
             case TypeForm::Array:
@@ -624,6 +634,7 @@ namespace lucid
             case TypeForm::Enum:
                 return true;
             case TypeForm::Class:
+            case TypeForm::Variant:
             case TypeForm::Function:
             case TypeForm::Handle:
                 return false;
@@ -658,15 +669,29 @@ namespace lucid
         return display_type(module, id, 0);
     }
 
-    bool is_abi_type(const Module &module, TypeId id)
+    namespace
     {
-        if (!type_index_valid(module, id))
+        bool contains_specialized_struct(const Module &module, TypeId id, bool (&seen)[kMaxModuleTypes])
         {
+            if (id.value >= kMaxModuleTypes || !type_index_valid(module, id)) return true;
+            if (seen[id.value]) return false;
+            seen[id.value] = true;
+            const auto &desc = module.types[id.value];
+            if (desc.form != TypeForm::Struct) return false;
+            if (desc.name.find('<') != std::string::npos) return true;
+            for (const auto &field : desc.fields)
+                if (contains_specialized_struct(module, field.type, seen)) return true;
             return false;
         }
+    }
+
+    bool is_abi_type(const Module &module, TypeId id)
+    {
+        if (!type_index_valid(module, id)) return false;
         TypeForm form = module.types[id.value].form;
-        return form == TypeForm::Primitive || form == TypeForm::Struct ||
-               form == TypeForm::Handle;
+        bool seen[kMaxModuleTypes]{};
+        return form == TypeForm::Primitive || form == TypeForm::Handle ||
+               (form == TypeForm::Struct && !contains_specialized_struct(module, id, seen));
     }
 
     bool is_abi_return(const Module &module, TypeId id)

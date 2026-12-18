@@ -649,6 +649,9 @@ namespace lucid
             {
             case TypeForm::Enum:
                 return left.tag == right.tag;
+            case TypeForm::Variant:
+                return left.tag == right.tag && left.items.size() == right.items.size() &&
+                       (left.items.empty() || values_equal(module, left.items[0], right.items[0], visits));
             case TypeForm::Struct:
             {
                 std::size_t cursor = 0;
@@ -901,6 +904,10 @@ namespace lucid
             value.word_count = 1;
             value.words[0] = 0;
             break;
+        case TypeForm::Variant:
+            if (!desc.children.empty() && desc.children[0] != kTypeNone)
+                value.items.push_back(default_for(module, desc.children[0]));
+            break;
         case TypeForm::Struct:
             value.word_count = static_cast<std::uint8_t>(desc.word_count);
             break;
@@ -973,6 +980,7 @@ namespace lucid
             break;
         case TypeForm::Optional:
         case TypeForm::Result:
+        case TypeForm::Variant:
         case TypeForm::Tuple:
             for (const ConstantValue &item : constant.items)
             {
@@ -1869,6 +1877,43 @@ namespace lucid
                 {
                     return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
                                 "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::MakeVariant:
+            case Op::TestVariant:
+            case Op::UnpackVariant:
+            {
+                if (ins.op == Op::MakeVariant)
+                {
+                    Value value;
+                    value.type = TypeId{static_cast<std::uint16_t>(ins.b)};
+                    value.tag = ins.a;
+                    if (module.types[ins.b].children[ins.a] != kTypeNone)
+                        value.items.push_back(pop_value(frame));
+                    if (!push_copied(execution, frame, value))
+                        return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                    "instance memory limit exceeded", error);
+                }
+                else
+                {
+                    Value value = pop_value(frame);
+                    if (ins.op == Op::TestVariant)
+                    {
+                        if (!push_value(execution, frame, Value::boolean_value(value.tag == ins.a)))
+                            return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                        "instance memory limit exceeded", error);
+                    }
+                    else
+                    {
+                        if (value.tag != ins.a || value.items.size() != 1)
+                            return trap(context, execution, LUCID_ERR_INTERNAL,
+                                        "payload enum variant does not match", error);
+                        if (!push_copied(execution, frame, value.items[0]))
+                            return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                        "instance memory limit exceeded", error);
+                    }
                 }
                 ++frame.ip;
                 break;

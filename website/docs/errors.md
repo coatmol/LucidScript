@@ -8,11 +8,15 @@ Start with `lucid check ./file.luc`. It checks source without running it. Text d
 
 ## Source does not compile
 
-- **`state-syntax`:** replace `state count: Int = 0` with `Int count = 0` at file scope. Keep `state.count` if you use it to qualify a reference.
 - **Cannot find a module:** check the spelling and filename (`import util` expects `util.luc`). Run `lucid check ./file.luc` with the directory component, or set `--source-root DIR` when building. An import cycle needs to be broken in the source files.
 - **Type mismatch:** conditions need `Bool`; `if count then` should test something such as `if count > 0 then`. Use a float literal like `2.0` in float arithmetic. For a `T?`, use a narrowing check or fallback to get a `T`.
 - **Type not allowed on an export or extern:** keep the value inside the script, and change the signature to use a [host-compatible type](./runtime.md#what-crosses-the-host-boundary).
 - **Missing return:** ensure all paths in a non-`Void` function return a value of its declared type.
+- **`non-exhaustive-match` / `duplicate-pattern`:** add cases for the listed enum members or a final wildcard, and remove cases that repeat a member or follow a wildcard.
+
+## Compiler warnings
+
+Warnings do not prevent a build. `unused-import` flags an imported binding that is never referenced; `unused-local` flags a local that is written but never read. Start an intentionally unused local or import alias with `_` to suppress the corresponding warning. `shadowing` flags parameters, loop bindings, pattern bindings, and locals that hide an existing name. `unreachable-code` marks the first statement after control has already left a block, for example after `return`, `break`, or `continue`.
 
 ## The CLI cannot call an export
 

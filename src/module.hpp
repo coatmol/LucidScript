@@ -99,7 +99,8 @@ namespace lucid
         Map = 7,
         Class = 8,
         Function = 9,
-        Handle = 10
+        Handle = 10,
+        Variant = 11 // named enum with optional payload type per member (None = no payload)
     };
 
     struct ConstantValue
@@ -290,7 +291,10 @@ namespace lucid
         NewClosure = 85,
         CallValue = 86,
         RenewCell = 87,
-        Wait = 88
+        Wait = 88,
+        MakeVariant = 89,
+        TestVariant = 90,
+        UnpackVariant = 91
     };
 
     constexpr std::uint32_t kFunctionFlagCells = 1;

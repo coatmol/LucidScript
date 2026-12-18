@@ -24,6 +24,8 @@ end
 
 `lucid run ./double.luc DoubleIt` prints `42`. You can also write `from numbers import Twice` and call `Twice(21)` directly.
 
+Use `import numbers as n` to call `n.Twice(21)`, or `from numbers import Twice as Double` to call `Double(21)`. Each name in a comma-separated `from` import can have its own alias. An alias replaces the local name, not the source file or export name, and must not collide with another top-level binding.
+
 An import names a `.luc` file without its extension. Use an entry file path with a directory component (`./double.luc` instead of `double.luc`); the compiler uses that directory to find imports and bundles them into a single `.lux`. `lucid build --source-root DIR` changes where it looks. Imports must be acyclic; they don't load `.lux` files at runtime.
 
 Use `export` to make functions and types available to other source files. Only exported functions in the root file become host-callable entry points: `Twice` is available to `double.luc` but is not a host entry point when you build `double.luc`. Host functions declared with `extern` must still be bound when they come from a bundled file.
@@ -43,7 +45,7 @@ Top-level `Type name = value` declares mutable state. The initializer is a compi
 
 A second `Visit` call on the same instance returns `2`. Two separate `lucid run visits.luc Visit` processes each return `1`, because each run creates a fresh instance. Keeping state across invocations is the responsibility of the [embedding host](./runtime.md).
 
-Use `const Type NAME = value` when you need an immutable value. The old `state name: Type = value` declaration is rejected; `state.name` still works when referring to a field.
+Use `const Type NAME = value` when you need an immutable value. The legacy `state name: Type = value` declaration is also supported; `state.name` works with either form.
 
 ## Attributes and renames
 

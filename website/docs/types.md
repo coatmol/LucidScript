@@ -30,7 +30,50 @@ end
 
 A struct groups a fixed set of fields. Create a `Point` with `Point(1, 2)` and read a field with `point.x`. Fields can be `Int`, `Float`, `Bool`, an enum, or another struct, but not `String`. The layout can contain at most eight 64-bit words, with nested structs flattened. Recursive struct definitions are not allowed.
 
-An enum is a closed set of named values: `Mode.Idle` and `Mode.Running` above. An enum needs at least one member. Members have no fields; their ordinals start at zero in declaration order.
+An enum is a closed set of named values: `Mode.Idle` and `Mode.Running` above. An enum needs at least one member; its members are numbered from zero in declaration order.
+
+An enum member can carry one payload: a scalar (`Int`, `Float`, `Bool`, or `String`), a tag-only enum, or a fixed-layout struct. Construct a payload member with an argument. An exhaustive `match` handles every member by name, or uses a final `case _:` to handle the remaining members:
+
+```text
+enum Reading
+    Missing
+    Value(Int)
+end
+
+Int readingOrZero(Reading reading)
+    match reading:
+        case Reading.Missing:
+            return 0
+        case Reading.Value(value):
+            return value
+    end
+end
+```
+
+`Reading.Value(42)` constructs a value. `case Reading.Value(_):` matches that member without binding its payload. Bindings and new locals in an arm are scoped to that arm. The compiler rejects duplicate cases, cases for a different enum, and incomplete matches. Tag-only enums also support `match`. Payload enums cannot be C ABI values, module state, fixed-layout struct fields, or map keys.
+
+## User-defined generics
+
+Functions and structs can declare type parameters. The compiler creates and type-checks a concrete specialization at each distinct set of type arguments:
+
+```text
+T identity<T>(T value)
+    return value
+end
+
+struct Box<T>
+    T value
+end
+
+export Int ReadBox()
+    Box<Int> box = Box::<Int>(identity(42))
+    return box.value
+end
+```
+
+Call a generic function with explicit type arguments (`identity::<Int>(42)`) or let the compiler infer them from parameters typed directly as a type parameter. Use explicit arguments if a type parameter only appears in a nested type such as `Box<T>`, or in the return type. Struct constructors use explicit arguments; their fields must still fit the normal eight-word struct layout, so `Box<String>` is invalid.
+
+Generic declarations are private to a source module and cannot be `export` or `extern`. Their specialized structs, including structs that contain them, cannot appear in host signatures. Expose a non-generic wrapper using host-compatible types when needed. Generic declarations do not support defaults or attributes.
 
 ## Tuples, optionals, and results
 
@@ -42,7 +85,7 @@ See [Values and collections](./values.md) for narrowing, fallbacks, and error pr
 
 ## Collections
 
-`Array<T>` (also written `T[]`) is a growable sequence of values of one type. `[1, 2]` can infer `Array<Int>`. `Map<K, V>` maps keys to values; keys must be `Int`, `Bool`, `String`, or an enum. Empty `[]`, `Array()`, and `Map()` need an expected type, such as `Map<String, Int> scores = Map()`.
+`Array<T>` (also written `T[]`) is a growable sequence of values of one type. `[1, 2]` can infer `Array<Int>`. `Map<K, V>` maps keys to values; keys must be `Int`, `Bool`, `String`, or a tag-only enum. Empty `[]`, `Array()`, and `Map()` need an expected type, such as `Map<String, Int> scores = Map()`.
 
 ## Classes
 
