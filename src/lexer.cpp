@@ -115,6 +115,7 @@ namespace lucid
                     {"continue", TokenKind::KwContinue},
                     {"return", TokenKind::KwReturn},
                     {"pass", TokenKind::KwPass},
+                    {"assert", TokenKind::KwAssert},
                     {"True", TokenKind::KwTrue},
                     {"False", TokenKind::KwFalse},
                     {"None", TokenKind::KwNone},

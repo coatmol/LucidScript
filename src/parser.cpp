@@ -1309,6 +1309,35 @@ namespace lucid
                     advance();
                     return parse_for(token);
                 }
+                if (token.kind == TokenKind::KwAssert)
+                {
+                    advance();
+                    auto stmt = std::make_unique<Stmt>();
+                    stmt->kind = StmtKind::Assert;
+                    stmt->line = token.line;
+                    stmt->column = token.column;
+                    stmt->start = static_cast<std::uint32_t>(token.start);
+                    stmt->expr = parse_expr();
+                    if (!stmt->expr)
+                    {
+                        return nullptr;
+                    }
+                    if (match(TokenKind::Comma))
+                    {
+                        if (!check(TokenKind::StringLiteral))
+                        {
+                            fail("assert message must be a string");
+                            return nullptr;
+                        }
+                        stmt->name = advance().text;
+                    }
+                    if (!expect_newline())
+                    {
+                        return nullptr;
+                    }
+                    stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                    return stmt;
+                }
                 if (token.kind == TokenKind::KwBreak || token.kind == TokenKind::KwContinue ||
                     token.kind == TokenKind::KwPass)
                 {

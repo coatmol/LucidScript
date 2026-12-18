@@ -8,7 +8,7 @@ Expected absence and expected failure are values. Faults are traps. A trap poiso
 
 | Situation | Status |
 | --- | --- |
-| Array index out of range, or a negative index | `LUCID_ERR_TRAP_INDEX` |
+| Array or string index out of range, or a negative index | `LUCID_ERR_TRAP_INDEX` |
 | `map[key]` when the key is absent | `LUCID_ERR_TRAP_MISSING_KEY` |
 | `!` on `None` or on `Err` | `LUCID_ERR_TRAP_OPTIONAL` |
 | Integer overflow, or `INT64_MIN // -1` | `LUCID_ERR_TRAP_OVERFLOW` |
@@ -16,9 +16,10 @@ Expected absence and expected failure are values. Faults are traps. A trap poiso
 | Instruction fuel exhausted | `LUCID_ERR_LIMIT_FUEL` |
 | Instance memory limit exceeded | `LUCID_ERR_LIMIT_MEMORY` |
 | Call stack deeper than the limit | `LUCID_ERR_LIMIT_STACK` |
+| `assert` condition is false | `LUCID_ERR_TRAP_ASSERT` |
 
 Float division by zero is not a trap. It follows IEEE-754.
 
 Compile-time diagnostics name the construct that is wrong: an unknown type, a struct over 8 words, a struct cycle, a non-boundary export or extern, a reserved constructor name, a map key type that is not `Int`, `Bool`, `String`, or an enum, and a `?` whose enclosing function does not return a result with the same error type.
 
-`assert` is not implemented. There is no `try`. Traps are reported to the host with the source line of the faulting instruction when debug info is present.
+`assert False` is an ordinary trap and poisons the instance. There is no `try`. Traps are reported to the host with the source line of the faulting instruction when debug info is present.

@@ -52,7 +52,9 @@ return value
 
 Conditions are `Bool`. `and`, `or`, and `not` operate only on `Bool`, and `and` / `or` short-circuit. `break` and `continue` apply to the innermost `while` or `for`.
 
-`for name in collection` walks an array's elements or a map's keys. `for index, value in array` also binds the index. `for key, value in map` binds both sides of each entry. The loop variables exist only in the loop body.
+`for name in collection` walks an array's elements, a map's keys, or the code points of a string. `for index, value in array` also binds the index. `for key, value in map` binds both sides of each entry. `for i in range(n)` counts from 0 up to but not including `n`. `for i in range(start, end)` uses the same exclusive end. `for i, value in enumerate(array)` binds the index and the element. The loop variables exist only in the loop body.
+
+`assert condition` traps when the condition is false. An optional message is a string: `assert ready, "not ready"`. The condition must be `Bool`.
 
 ## Expressions
 
@@ -60,7 +62,7 @@ Integer, float, string, and `true` / `false` / `None` literals. `//` and `%` are
 
 `==` and `!=` compare values. Ordering (`<`, `<=`, `>`, `>=`) is only for `Int` and `Float`. Composite values support `==` and `!=` only.
 
-`#collection` is the length of an array or map. `items[index]` reads an array or map. `items[index] = value` writes one. `items.push(value)` appends to an array and yields `None`. `table.get(key)` yields `V?` and does not trap when the key is absent.
+`#collection` is the length of an array, map, or string. String length and `text[index]` count Unicode code points, not bytes. `text[index]` returns a one-code-point string and traps when the index is out of range. `items[index]` reads an array or map. `items[index] = value` writes one. `items.push(value)` appends to an array and yields `None`. `table.get(key)` yields `V?` and does not trap when the key is absent. `value.len()` is the same count as `#value` for arrays, maps, and strings.
 
 Tuple literals keep a trailing comma: `(1, "two",)`. `(1)` is a grouped expression, not a tuple. `a, b = pair` writes an existing pair of locals.
 

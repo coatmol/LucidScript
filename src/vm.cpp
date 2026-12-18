@@ -1930,6 +1930,94 @@ namespace lucid
                 ++frame.ip;
                 break;
             }
+            case Op::Assert:
+            {
+                Value condition = pop_value(frame);
+                if (condition.type != TypeKind::Bool || !condition.boolean)
+                {
+                    std::string message = "assertion failed";
+                    if (ins.b != 0 && context.module && ins.b < context.module->constants.size() &&
+                        context.module->constants[ins.b].type == TypeKind::String)
+                    {
+                        message = context.module->constants[ins.b].string;
+                    }
+                    return trap(context, execution, LUCID_ERR_TRAP_ASSERT, message, error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::StringLen:
+            {
+                Value text = pop_value(frame);
+                std::int64_t count = 0;
+                std::size_t i = 0;
+                while (i < text.string.size())
+                {
+                    unsigned char lead = static_cast<unsigned char>(text.string[i]);
+                    std::size_t width = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+                    if (i + width > text.string.size())
+                    {
+                        break;
+                    }
+                    i += width;
+                    ++count;
+                }
+                if (!push_value(execution, frame, Value::int_value(count)))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::StringGet:
+            {
+                Value index = pop_value(frame);
+                Value text = pop_value(frame);
+                if (index.type != TypeKind::Int || index.integer < 0)
+                {
+                    return trap(context, execution, LUCID_ERR_TRAP_INDEX, "index out of range",
+                                error);
+                }
+                std::int64_t seen = 0;
+                std::size_t i = 0;
+                bool found = false;
+                std::string piece;
+                while (i < text.string.size())
+                {
+                    unsigned char lead = static_cast<unsigned char>(text.string[i]);
+                    std::size_t width = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+                    if (i + width > text.string.size())
+                    {
+                        break;
+                    }
+                    if (seen == index.integer)
+                    {
+                        piece = text.string.substr(i, width);
+                        found = true;
+                        break;
+                    }
+                    i += width;
+                    ++seen;
+                }
+                if (!found)
+                {
+                    return trap(context, execution, LUCID_ERR_TRAP_INDEX, "index out of range",
+                                error);
+                }
+                if (!execution.charge_string(piece.size()))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                if (!push_value(execution, frame, Value::string_value(std::move(piece))))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
             default:
                 return trap(context, execution, LUCID_ERR_INTERNAL, "unknown bytecode opcode",
                             error);

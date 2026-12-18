@@ -64,6 +64,9 @@ export Int Total()
         sum = sum + value
     end
     numbers.push(4)
+    for i in range(#numbers)
+        sum = sum + i
+    end
     return sum + #numbers
 end
 

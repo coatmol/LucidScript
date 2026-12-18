@@ -67,6 +67,7 @@ namespace lucid
         Continue,
         Return,
         Pass,
+        Assert,
         Assign,
         ExprStmt
     };

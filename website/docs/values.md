@@ -44,6 +44,10 @@ Postfix `?` on a `Result<T, E>` returns the error from the enclosing function wh
 
 Array indexes are non-negative `Int`s. An index outside `0 .. #array - 1` traps. `map[key]` traps when the key is absent. `map.get(key)` returns `None` in that case and `Some(value)` otherwise.
 
+A string is a sequence of Unicode code points. `#text`, `text.len()`, and `for ch in text` use that count. `text[i]` is the code point at that index. The host ABI length of a string stays the byte length.
+
+Serializable state may hold arrays and maps of serializable values. A snapshot records those elements and restores them onto a new instance. `Result` state is still not serializable.
+
 `[1, 2] == [1, 2]` compares elements, not identity. The same is true of maps, structs, enums, tuples, optionals, and results. Float fields use IEEE equality, so NaN is not equal to NaN and `-0.0` equals `0.0`.
 
 ## Struct layout

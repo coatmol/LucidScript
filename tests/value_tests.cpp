@@ -210,6 +210,7 @@ namespace
     void test_compiled_results();
     void test_abi_manifest_snapshot();
     void test_collections();
+    void test_iteration_assert_snapshots();
 
 } // namespace
 
@@ -292,6 +293,7 @@ int main()
     test_compiled_results();
     test_abi_manifest_snapshot();
     test_collections();
+    test_iteration_assert_snapshots();
     std::printf("value_tests passed\n");
     return 0;
 }
@@ -1022,5 +1024,150 @@ namespace
         {
             CHECK(started == LUCID_ERR_LIMIT_MEMORY);
         }
+    }
+
+    void test_iteration_assert_snapshots()
+    {
+        lucid::Diagnostic bad_assert = test::compile_fail(
+            "Int bad()\n    assert 1\n    return 0\nend\n");
+        CHECK(bad_assert.message.find("Bool") != std::string::npos);
+
+        lucid::Module module = test::compile_ok(
+            "Int ranged()\n"
+            "    Int sum = 0\n"
+            "    for i in range(4)\n"
+            "        sum = sum + i\n"
+            "    end\n"
+            "    return sum\n"
+            "end\n"
+            "Int window()\n"
+            "    Int sum = 0\n"
+            "    for i in range(2, 5)\n"
+            "        sum = sum + i\n"
+            "    end\n"
+            "    return sum\n"
+            "end\n"
+            "Int letters()\n"
+            "    String text = \"ab\"\n"
+            "    Int count = 0\n"
+            "    for ch in text\n"
+            "        count = count + #ch\n"
+            "    end\n"
+            "    return count + #text\n"
+            "end\n"
+            "String first()\n"
+            "    return \"hi\"[0]\n"
+            "end\n"
+            "Int counted()\n"
+            "    Array<Int> xs = [3, 4]\n"
+            "    Int sum = 0\n"
+            "    for i, value in enumerate(xs)\n"
+            "        sum = sum + i + value\n"
+            "    end\n"
+            "    return sum\n"
+            "end\n"
+            "Int checked()\n"
+            "    assert True\n"
+            "    assert 1 == 1, \"nope\"\n"
+            "    return 1\n"
+            "end\n"
+            "Int failed()\n"
+            "    assert False, \"boom\"\n"
+            "    return 0\n"
+            "end\n"
+            "String bad_index()\n"
+            "    return \"hi\"[4]\n"
+            "end\n"
+            "state nums: Array<Int> = [1, 2]\n"
+            "state scores: Map<String, Int> = Map()\n"
+            "export None Fill()\n"
+            "    scores[\"a\"] = 7\n"
+            "    nums.push(3)\n"
+            "    return None\n"
+            "end\n"
+            "export Int NumAt(Int i)\n"
+            "    return nums[i]\n"
+            "end\n"
+            "export Int Score()\n"
+            "    return scores[\"a\"]\n"
+            "end\n");
+        std::string verify_error;
+        CHECK(lucid::verify_module(module, lucid::ModuleLimits{}, verify_error));
+        auto integer = [&](const char *name) {
+            lucid::VmContext context;
+            context.module = &module;
+            context.max_stack_depth = 8;
+            context.memory_limit = 1u << 20;
+            lucid::VmExecution execution;
+            lucid::VmError error;
+            CHECK(lucid::vm_start(context, test::find_function(module, name), {}, execution,
+                                  error) == LUCID_OK);
+            CHECK(lucid::vm_run(context, execution, 100000, error) == LUCID_OK);
+            return execution.result;
+        };
+        CHECK_EQ(integer("ranged").integer, 6);
+        CHECK_EQ(integer("window").integer, 9);
+        CHECK_EQ(integer("letters").integer, 4);
+        CHECK(integer("first").string == "h");
+        CHECK_EQ(integer("counted").integer, 8);
+        CHECK_EQ(integer("checked").integer, 1);
+
+        lucid::VmContext context;
+        context.module = &module;
+        context.max_stack_depth = 8;
+        context.memory_limit = 1u << 20;
+        lucid::VmExecution execution;
+        lucid::VmError error;
+        CHECK(lucid::vm_start(context, test::find_function(module, "failed"), {}, execution,
+                              error) == LUCID_OK);
+        CHECK(lucid::vm_run(context, execution, 10000, error) == LUCID_ERR_TRAP_ASSERT);
+        CHECK(error.message.find("boom") != std::string::npos);
+        execution = lucid::VmExecution{};
+        error = lucid::VmError{};
+        CHECK(lucid::vm_start(context, test::find_function(module, "bad_index"), {}, execution,
+                              error) == LUCID_OK);
+        CHECK(lucid::vm_run(context, execution, 10000, error) == LUCID_ERR_TRAP_INDEX);
+
+        std::vector<std::uint8_t> bytes = lucid::write_module(module);
+        lucid_runtime *runtime = nullptr;
+        lucid_error c_error;
+        std::memset(&c_error, 0, sizeof(c_error));
+        CHECK(lucid_runtime_create(&runtime, &c_error) == LUCID_OK);
+        lucid_module loaded{0};
+        CHECK(lucid_module_load(runtime, bytes.data(), bytes.size(), &loaded, &c_error) == LUCID_OK);
+        lucid_instance instance{0};
+        CHECK(lucid_instance_create(runtime, loaded, nullptr, nullptr, 0, &instance, &c_error) ==
+              LUCID_OK);
+        lucid_run_outcome outcome = LUCID_RUN_DONE;
+        lucid_task task{0};
+        lucid_value result = lucid_value_none();
+        CHECK(lucid_call(runtime, instance, lucid_str_from_cstr("Fill"), nullptr, 0, 10000,
+                         &outcome, &task, &result, &c_error) == LUCID_OK);
+        lucid_snapshot snap{0};
+        CHECK(lucid_snapshot_take(runtime, instance, &snap, nullptr, &c_error) == LUCID_OK);
+        lucid_bytes encoded{nullptr, 0};
+        CHECK(lucid_snapshot_encode(runtime, snap, &encoded, &c_error) == LUCID_OK);
+        lucid_snapshot decoded{0};
+        CHECK(lucid_snapshot_decode(runtime, encoded.data, encoded.length, &decoded, &c_error) ==
+              LUCID_OK);
+        lucid_instance fresh{0};
+        CHECK(lucid_instance_create(runtime, loaded, nullptr, nullptr, 0, &fresh, &c_error) ==
+              LUCID_OK);
+        lucid_restore_report report{0};
+        CHECK(lucid_instance_restore(runtime, fresh, decoded, 0, &report, &c_error) == LUCID_OK);
+        CHECK(lucid_call(runtime, fresh, lucid_str_from_cstr("NumAt"), nullptr, 0, 10000, &outcome,
+                         &task, &result, &c_error) != LUCID_OK);
+        lucid_value index = lucid_value_int(2);
+        CHECK(lucid_call(runtime, fresh, lucid_str_from_cstr("NumAt"), &index, 1, 10000, &outcome,
+                         &task, &result, &c_error) == LUCID_OK);
+        CHECK_EQ(result.as.integer, 3);
+        CHECK(lucid_call(runtime, fresh, lucid_str_from_cstr("Score"), nullptr, 0, 10000, &outcome,
+                         &task, &result, &c_error) == LUCID_OK);
+        CHECK_EQ(result.as.integer, 7);
+        lucid_bytes_release(runtime, &encoded);
+        CHECK(lucid_instance_destroy(runtime, fresh, nullptr) == LUCID_OK);
+        CHECK(lucid_instance_destroy(runtime, instance, nullptr) == LUCID_OK);
+        CHECK(lucid_module_release(runtime, loaded, nullptr) == LUCID_OK);
+        lucid_runtime_destroy(runtime);
     }
 }

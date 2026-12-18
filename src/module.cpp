@@ -245,6 +245,12 @@ namespace lucid
             return "MapKeyAt";
         case Op::MapValueAt:
             return "MapValueAt";
+        case Op::Assert:
+            return "Assert";
+        case Op::StringLen:
+            return "StringLen";
+        case Op::StringGet:
+            return "StringGet";
         }
         return "<invalid>";
     }
@@ -291,6 +297,7 @@ namespace lucid
         case Op::MapLen:
         case Op::MapKeyAt:
         case Op::MapValueAt:
+        case Op::Assert:
             return true;
         default:
             return false;

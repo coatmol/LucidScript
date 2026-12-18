@@ -1203,7 +1203,16 @@ namespace lucid
                         }
                         return map_value(base);
                     }
-                    error_expr(expr, "indexing requires an array or map");
+                    if (base == TypeKind::String)
+                    {
+                        TypeId index = infer_expr(*expr.children[1], true, TypeKind::Int);
+                        if (failed || !check_assignable(index, TypeKind::Int, *expr.children[1]))
+                        {
+                            return TypeKind::None;
+                        }
+                        return TypeKind::String;
+                    }
+                    error_expr(expr, "indexing requires an array, map, or string");
                     return TypeKind::None;
                 }
                 case ExprKind::PostfixUnary:
@@ -1300,9 +1309,10 @@ namespace lucid
                     }
                     if (expr.text == "#")
                     {
-                        if (!is_array_type(operand) && !is_map_type(operand))
+                        if (!is_array_type(operand) && !is_map_type(operand) &&
+                            operand != TypeKind::String)
                         {
-                            error_expr(expr, "'#' requires an array or map");
+                            error_expr(expr, "'#' requires an array, map, or string");
                             return TypeKind::None;
                         }
                         return TypeKind::Int;
@@ -1516,7 +1526,8 @@ namespace lucid
                             return TypeKind::None;
                         }
                         if (member.text == "len" && expr.children.size() == 1 &&
-                            (is_array_type(receiver) || is_map_type(receiver)))
+                            (is_array_type(receiver) || is_map_type(receiver) ||
+                             receiver == TypeKind::String))
                         {
                             return TypeKind::Int;
                         }
@@ -1764,6 +1775,11 @@ namespace lucid
                         compile_expr(*expr.children[1], true, map_key(base));
                         emit(Op::MapGet, 0, 0, base.value, expr.line, expr.column);
                     }
+                    else if (base == TypeKind::String)
+                    {
+                        compile_expr(*expr.children[1], true, TypeKind::Int);
+                        emit(Op::StringGet, 0, 0, 0, expr.line, expr.column);
+                    }
                     return;
                 }
                 case ExprKind::PostfixUnary:
@@ -1850,8 +1866,15 @@ namespace lucid
                     {
                         TypeId operand = infer_expr(*expr.children[0]);
                         compile_expr(*expr.children[0], true, operand);
-                        emit(is_array_type(operand) ? Op::ArrayLen : Op::MapLen, 0, 0, operand.value,
-                             expr.line, expr.column);
+                        if (operand == TypeKind::String)
+                        {
+                            emit(Op::StringLen, 0, 0, 0, expr.line, expr.column);
+                        }
+                        else
+                        {
+                            emit(is_array_type(operand) ? Op::ArrayLen : Op::MapLen, 0, 0,
+                                 operand.value, expr.line, expr.column);
+                        }
                         return;
                     }
                     return;
@@ -2042,8 +2065,15 @@ namespace lucid
                         compile_expr(*member.children[0], true, receiver);
                         if (member.text == "len")
                         {
-                            emit(is_array_type(receiver) ? Op::ArrayLen : Op::MapLen, 0, 0,
-                                 receiver.value, expr.line, expr.column);
+                            if (receiver == TypeKind::String)
+                            {
+                                emit(Op::StringLen, 0, 0, 0, expr.line, expr.column);
+                            }
+                            else
+                            {
+                                emit(is_array_type(receiver) ? Op::ArrayLen : Op::MapLen, 0, 0,
+                                     receiver.value, expr.line, expr.column);
+                            }
                             return;
                         }
                         if (member.text == "push")
@@ -2157,6 +2187,30 @@ namespace lucid
                 {
                 case StmtKind::Pass:
                     return true;
+                case StmtKind::Assert:
+                {
+                    if (!stmt.expr)
+                    {
+                        return error_stmt(stmt, "assert requires a condition");
+                    }
+                    TypeId condition = infer_expr(*stmt.expr, true, TypeKind::Bool);
+                    if (failed)
+                    {
+                        return false;
+                    }
+                    if (condition != TypeKind::Bool)
+                    {
+                        return error_stmt(stmt, "assert condition must be Bool");
+                    }
+                    compile_expr(*stmt.expr, true, TypeKind::Bool);
+                    std::uint32_t message = 0;
+                    if (!stmt.name.empty())
+                    {
+                        message = add_constant(ConstantValue::string_value(stmt.name));
+                    }
+                    emit(Op::Assert, 0, 0, message, stmt.line, stmt.column);
+                    return true;
+                }
                 case StmtKind::Break:
                 {
                     if (loops.empty())
@@ -2487,14 +2541,188 @@ namespace lucid
                     {
                         return error_stmt(stmt, "for loop requires one or two names");
                     }
-                    TypeId collection = infer_expr(*stmt.expr);
+                    Expr *iterated = stmt.expr.get();
+                    if (iterated->kind == ExprKind::Call && iterated->text == "enumerate")
+                    {
+                        if (stmt.names.size() != 2 || iterated->children.size() != 1)
+                        {
+                            return error_stmt(stmt, "enumerate requires an array and two loop names");
+                        }
+                        iterated = iterated->children[0].get();
+                    }
+                    if (iterated->kind == ExprKind::Call && iterated->text == "range")
+                    {
+                        if (stmt.names.size() != 1 || iterated->children.empty() ||
+                            iterated->children.size() > 2)
+                        {
+                            return error_stmt(stmt, "range expects 1 or 2 Int arguments and one loop name");
+                        }
+                        for (const ExprPtr &arg : iterated->children)
+                        {
+                            TypeId arg_type = infer_expr(*arg, true, TypeKind::Int);
+                            if (failed || arg_type != TypeKind::Int)
+                            {
+                                return error_stmt(stmt, "range arguments must be Int");
+                            }
+                        }
+                        if (current->locals.size() + 4 > 0xFFFF)
+                        {
+                            return error_stmt(stmt, "too many locals in function");
+                        }
+                        std::uint32_t start_slot = static_cast<std::uint32_t>(current->locals.size());
+                        current->locals.push_back(TypeKind::Int);
+                        std::uint32_t end_slot = static_cast<std::uint32_t>(current->locals.size());
+                        current->locals.push_back(TypeKind::Int);
+                        std::uint32_t index_slot = static_cast<std::uint32_t>(current->locals.size());
+                        current->locals.push_back(TypeKind::Int);
+                        std::uint32_t name_slot = static_cast<std::uint32_t>(current->locals.size());
+                        current->locals.push_back(TypeKind::Int);
+                        std::uint32_t zero = add_constant(ConstantValue::int_value(0));
+                        std::uint32_t one = add_constant(ConstantValue::int_value(1));
+                        if (iterated->children.size() == 1)
+                        {
+                            emit(Op::PushConst, 0, 0, zero, stmt.line, stmt.column);
+                            emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(start_slot), 0,
+                                 stmt.line, stmt.column);
+                            compile_expr(*iterated->children[0], true, TypeKind::Int);
+                            emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(end_slot), 0, stmt.line,
+                                 stmt.column);
+                        }
+                        else
+                        {
+                            compile_expr(*iterated->children[0], true, TypeKind::Int);
+                            emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(start_slot), 0,
+                                 stmt.line, stmt.column);
+                            compile_expr(*iterated->children[1], true, TypeKind::Int);
+                            emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(end_slot), 0, stmt.line,
+                                 stmt.column);
+                        }
+                        emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(start_slot), 0, stmt.line,
+                             stmt.column);
+                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                             stmt.column);
+                        std::uint32_t loop_start = static_cast<std::uint32_t>(module.code.size());
+                        emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                             stmt.column);
+                        emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(end_slot), 0, stmt.line,
+                             stmt.column);
+                        emit(Op::LtInt, 0, 0, 0, stmt.line, stmt.column);
+                        std::uint32_t jump_end = emit(Op::JumpIfFalse, 0, 0, 0, stmt.line, stmt.column);
+                        auto saved_locals = locals;
+                        locals[stmt.names[0]] = LocalSlot{name_slot, TypeKind::Int};
+                        emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                             stmt.column);
+                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(name_slot), 0, stmt.line,
+                             stmt.column);
+                        LoopContext ctx;
+                        loops.push_back(std::move(ctx));
+                        compile_block(stmt.body);
+                        locals = saved_locals;
+                        std::uint32_t step = static_cast<std::uint32_t>(module.code.size());
+                        for (std::uint32_t patch_at : loops.back().continue_patches)
+                        {
+                            patch(patch_at, step);
+                        }
+                        emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                             stmt.column);
+                        emit(Op::PushConst, 0, 0, one, stmt.line, stmt.column);
+                        emit(Op::AddInt, 0, 0, 0, stmt.line, stmt.column);
+                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                             stmt.column);
+                        emit(Op::Jump, 0, 0, loop_start, stmt.line, stmt.column);
+                        std::uint32_t loop_end = static_cast<std::uint32_t>(module.code.size());
+                        patch(jump_end, loop_end);
+                        for (std::uint32_t patch_at : loops.back().break_patches)
+                        {
+                            patch(patch_at, loop_end);
+                        }
+                        loops.pop_back();
+                        return true;
+                    }
+                    TypeId collection = infer_expr(*iterated);
                     if (failed)
                     {
                         return false;
                     }
+                    if (collection == TypeKind::String)
+                    {
+                        if (current->locals.size() + 3 > 0xFFFF)
+                        {
+                            return error_stmt(stmt, "too many locals in function");
+                        }
+                        std::uint32_t collection_slot =
+                            static_cast<std::uint32_t>(current->locals.size());
+                        current->locals.push_back(TypeKind::String);
+                        std::uint32_t index_slot = static_cast<std::uint32_t>(current->locals.size());
+                        current->locals.push_back(TypeKind::Int);
+                        compile_expr(*iterated, true, TypeKind::String);
+                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(collection_slot), 0,
+                             stmt.line, stmt.column);
+                        std::uint32_t zero = add_constant(ConstantValue::int_value(0));
+                        std::uint32_t one = add_constant(ConstantValue::int_value(1));
+                        emit(Op::PushConst, 0, 0, zero, stmt.line, stmt.column);
+                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                             stmt.column);
+                        std::uint32_t loop_start = static_cast<std::uint32_t>(module.code.size());
+                        emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                             stmt.column);
+                        emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(collection_slot), 0,
+                             stmt.line, stmt.column);
+                        emit(Op::StringLen, 0, 0, 0, stmt.line, stmt.column);
+                        emit(Op::LtInt, 0, 0, 0, stmt.line, stmt.column);
+                        std::uint32_t jump_end =
+                            emit(Op::JumpIfFalse, 0, 0, 0, stmt.line, stmt.column);
+                        auto saved_locals = locals;
+                        std::uint32_t name_slot = static_cast<std::uint32_t>(current->locals.size());
+                        current->locals.push_back(TypeKind::String);
+                        locals[stmt.names[0]] = LocalSlot{name_slot, TypeKind::String};
+                        if (stmt.names.size() == 2)
+                        {
+                            std::uint32_t index_name =
+                                static_cast<std::uint32_t>(current->locals.size());
+                            current->locals.push_back(TypeKind::Int);
+                            locals[stmt.names[0]] = LocalSlot{index_name, TypeKind::Int};
+                            locals[stmt.names[1]] = LocalSlot{name_slot, TypeKind::String};
+                            emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0,
+                                 stmt.line, stmt.column);
+                            emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(index_name), 0,
+                                 stmt.line, stmt.column);
+                        }
+                        emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(collection_slot), 0,
+                             stmt.line, stmt.column);
+                        emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                             stmt.column);
+                        emit(Op::StringGet, 0, 0, 0, stmt.line, stmt.column);
+                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(name_slot), 0, stmt.line,
+                             stmt.column);
+                        LoopContext ctx;
+                        loops.push_back(std::move(ctx));
+                        compile_block(stmt.body);
+                        locals = saved_locals;
+                        std::uint32_t step = static_cast<std::uint32_t>(module.code.size());
+                        for (std::uint32_t patch_at : loops.back().continue_patches)
+                        {
+                            patch(patch_at, step);
+                        }
+                        emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                             stmt.column);
+                        emit(Op::PushConst, 0, 0, one, stmt.line, stmt.column);
+                        emit(Op::AddInt, 0, 0, 0, stmt.line, stmt.column);
+                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                             stmt.column);
+                        emit(Op::Jump, 0, 0, loop_start, stmt.line, stmt.column);
+                        std::uint32_t loop_end = static_cast<std::uint32_t>(module.code.size());
+                        patch(jump_end, loop_end);
+                        for (std::uint32_t patch_at : loops.back().break_patches)
+                        {
+                            patch(patch_at, loop_end);
+                        }
+                        loops.pop_back();
+                        return true;
+                    }
                     if (!is_array_type(collection) && !is_map_type(collection))
                     {
-                        return error_stmt(stmt, "for loops iterate arrays and maps");
+                        return error_stmt(stmt, "for loops iterate arrays, maps, strings, and ranges");
                     }
                     if (current->locals.size() + 2 > 0xFFFF)
                     {
@@ -2505,7 +2733,7 @@ namespace lucid
                     current->locals.push_back(collection);
                     std::uint32_t index_slot = static_cast<std::uint32_t>(current->locals.size());
                     current->locals.push_back(TypeKind::Int);
-                    compile_expr(*stmt.expr, true, collection);
+                    compile_expr(*iterated, true, collection);
                     emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(collection_slot), 0, stmt.line,
                          stmt.column);
                     std::uint32_t zero = add_constant(ConstantValue::int_value(0));

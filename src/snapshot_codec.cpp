@@ -216,6 +216,15 @@ namespace lucid
                 {
                     enc.str(node.type_name);
                     enc.str(node.member_name);
+                    return;
+                }
+                if (node.tag == 9 || node.tag == 10)
+                {
+                    enc.u32(static_cast<std::uint32_t>(node.children.size()));
+                    for (const SnapNode &child : node.children)
+                    {
+                        encode_tagged(enc, child);
+                    }
                 }
             }
 
@@ -245,7 +254,7 @@ namespace lucid
                 }
                 node = SnapNode{};
                 node.tag = tag;
-                if (tag > 8)
+                if (tag > 10)
                 {
                     return dec.fail("snapshot field has an unknown type");
                 }
@@ -389,10 +398,36 @@ namespace lucid
                     }
                     return true;
                 }
-                if (!dec.str(node.type_name, kMaxSnapshotString, false) ||
-                    !dec.str(node.member_name, kMaxSnapshotString, false))
+                if (tag == 8)
+                {
+                    if (!dec.str(node.type_name, kMaxSnapshotString, false) ||
+                        !dec.str(node.member_name, kMaxSnapshotString, false))
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+                std::uint32_t count = 0;
+                if (!dec.u32(count))
                 {
                     return false;
+                }
+                if (count > 1u << 20)
+                {
+                    return dec.fail("snapshot collection is too large");
+                }
+                if (tag == 10 && (count % 2) != 0)
+                {
+                    return dec.fail("snapshot map entry count is invalid");
+                }
+                for (std::uint32_t i = 0; i < count; ++i)
+                {
+                    SnapNode child;
+                    if (!decode_tagged(dec, child, depth + 1))
+                    {
+                        return false;
+                    }
+                    node.children.push_back(std::move(child));
                 }
                 return true;
             }
@@ -414,7 +449,7 @@ namespace lucid
             {
                 enc.str(field.name);
                 std::uint8_t type_byte = 0;
-                if (field.serialized && field.node.tag >= 5 && field.node.tag <= 8)
+                if (field.serialized && field.node.tag >= 5 && field.node.tag <= 10)
                 {
                     type_byte = field.node.tag;
                 }
@@ -522,7 +557,7 @@ namespace lucid
                     message = "snapshot contains duplicate field names";
                     return false;
                 }
-                if (type_raw > 8)
+                if (type_raw > 10)
                 {
                     message = "snapshot field has an unknown type";
                     return false;

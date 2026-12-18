@@ -1016,6 +1016,49 @@ namespace lucid
                 }
                 return true;
             }
+            if (desc.form == TypeForm::Array)
+            {
+                node.tag = 9;
+                if (!value.heap)
+                {
+                    return false;
+                }
+                if (desc.children.empty())
+                {
+                    return false;
+                }
+                for (const Value &element : value.heap->elements)
+                {
+                    SnapNode child;
+                    if (!build_snap_node(module, desc.children[0], element, child))
+                    {
+                        return false;
+                    }
+                    node.children.push_back(std::move(child));
+                }
+                return true;
+            }
+            if (desc.form == TypeForm::Map)
+            {
+                node.tag = 10;
+                if (!value.heap || desc.children.size() != 2)
+                {
+                    return false;
+                }
+                for (const auto &entry : value.heap->entries)
+                {
+                    SnapNode key;
+                    SnapNode mapped;
+                    if (!build_snap_node(module, desc.children[0], entry.first, key) ||
+                        !build_snap_node(module, desc.children[1], entry.second, mapped))
+                    {
+                        return false;
+                    }
+                    node.children.push_back(std::move(key));
+                    node.children.push_back(std::move(mapped));
+                }
+                return true;
+            }
             return false;
         }
 
@@ -1140,6 +1183,51 @@ namespace lucid
                     {
                         out.words[offset++] = part.words[w];
                     }
+                }
+                return true;
+            }
+            if (desc.form == TypeForm::Array)
+            {
+                if (node.tag != 9 || desc.children.empty())
+                {
+                    message = "snapshot field type does not match the module field type";
+                    return false;
+                }
+                out = Value::none();
+                out.type = expected;
+                out.heap = std::make_shared<HeapObject>();
+                for (const SnapNode &child : node.children)
+                {
+                    Value element;
+                    if (!value_from_snap(module, desc.children[0], child, element, message))
+                    {
+                        return false;
+                    }
+                    out.heap->elements.push_back(std::move(element));
+                }
+                return true;
+            }
+            if (desc.form == TypeForm::Map)
+            {
+                if (node.tag != 10 || desc.children.size() != 2 || (node.children.size() % 2) != 0)
+                {
+                    message = "snapshot field type does not match the module field type";
+                    return false;
+                }
+                out = Value::none();
+                out.type = expected;
+                out.heap = std::make_shared<HeapObject>();
+                for (std::size_t i = 0; i < node.children.size(); i += 2)
+                {
+                    Value key;
+                    Value mapped;
+                    if (!value_from_snap(module, desc.children[0], node.children[i], key, message) ||
+                        !value_from_snap(module, desc.children[1], node.children[i + 1], mapped,
+                                         message))
+                    {
+                        return false;
+                    }
+                    out.heap->entries.emplace_back(std::move(key), std::move(mapped));
                 }
                 return true;
             }

@@ -221,7 +221,10 @@ namespace lucid
         MapGetOpt = 74,
         MapLen = 75,
         MapKeyAt = 76,
-        MapValueAt = 77
+        MapValueAt = 77,
+        Assert = 78,
+        StringLen = 79,
+        StringGet = 80
     };
 
     const char *op_name(Op op);

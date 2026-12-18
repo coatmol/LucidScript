@@ -2569,6 +2569,43 @@ namespace lucid
                     }
                     break;
                 }
+                case Op::Assert:
+                {
+                    if (ins.a != 0)
+                    {
+                        return fail("Assert has a reserved operand");
+                    }
+                    if (ins.b != 0)
+                    {
+                        if (ins.b >= module.constants.size() ||
+                            module.constants[ins.b].type != TypeKind::String)
+                        {
+                            return fail("Assert message is not a string constant");
+                        }
+                    }
+                    if (!pop(TypeKind::Bool))
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                case Op::StringLen:
+                {
+                    if (ins.a != 0 || ins.b != 0 || !pop(TypeKind::String) || !push(TypeKind::Int))
+                    {
+                        return fail("StringLen is invalid");
+                    }
+                    break;
+                }
+                case Op::StringGet:
+                {
+                    if (ins.a != 0 || ins.b != 0 || !pop(TypeKind::Int) || !pop(TypeKind::String) ||
+                        !push(TypeKind::String))
+                    {
+                        return fail("StringGet is invalid");
+                    }
+                    break;
+                }
                 default:
                     return fail("unknown bytecode opcode");
                 }
