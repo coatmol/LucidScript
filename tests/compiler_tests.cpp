@@ -426,6 +426,36 @@ export def calc() -> Float:
         CHECK(disk.find("util.luc") != std::string::npos);
         CHECK(disk.find("\"line\":0") != std::string::npos);
         std::filesystem::remove_all(disk_dir, ec);
+
+        std::stringstream hover_in;
+        std::stringstream hover_out;
+        auto send_hover = [&](const std::string &body) {
+            hover_in << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+        };
+        send_hover("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+        send_hover("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+                   "\"uri\":\"file:///main.luc\",\"text\":\"attribute range(Int min, Int max)\\n"
+                   "@range(0, 1)\\nstate attempts: Int = 0\\n"
+                   "export Int f(Int count)\\n    Int total = count\\n    return total\\nend\\n\"}}}");
+        send_hover("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"textDocument/hover\",\"params\":{"
+                   "\"textDocument\":{\"uri\":\"file:///main.luc\"},\"position\":{\"line\":2,\"character\":6}}}");
+        send_hover("{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"textDocument/hover\",\"params\":{"
+                   "\"textDocument\":{\"uri\":\"file:///main.luc\"},\"position\":{\"line\":3,\"character\":17}}}");
+        send_hover("{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"textDocument/hover\",\"params\":{"
+                   "\"textDocument\":{\"uri\":\"file:///main.luc\"},\"position\":{\"line\":4,\"character\":8}}}");
+        send_hover("{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"textDocument/hover\",\"params\":{"
+                   "\"textDocument\":{\"uri\":\"file:///main.luc\"},\"position\":{\"line\":3,\"character\":11}}}");
+        send_hover("{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"textDocument/hover\",\"params\":{"
+                   "\"textDocument\":{\"uri\":\"file:///main.luc\"},\"position\":{\"line\":2,\"character\":22}}}");
+        send_hover("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+        CHECK(lucid::run_language_server(hover_in, hover_out) == 0);
+        const std::string hovers = hover_out.str();
+        CHECK(hovers.find("main.attempts: Int") != std::string::npos);
+        CHECK(hovers.find("@range(0, 1)") != std::string::npos);
+        CHECK(hovers.find("main.f.count: Int") != std::string::npos);
+        CHECK(hovers.find("main.f.total: Int") != std::string::npos);
+        CHECK(hovers.find("Int f(") != std::string::npos);
+        CHECK(hovers.find("0: Int") != std::string::npos);
     }
 } // namespace
 

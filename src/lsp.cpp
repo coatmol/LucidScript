@@ -902,6 +902,419 @@ namespace lucid
             return nullptr;
         }
 
+        std::string qualify_name(const std::string &module_name, const std::string &name)
+        {
+            if (module_name.empty())
+            {
+                return name;
+            }
+            if (name.empty())
+            {
+                return module_name;
+            }
+            return module_name + "." + name;
+        }
+
+        std::string expr_text(const Expr *expr)
+        {
+            if (!expr)
+            {
+                return {};
+            }
+            if (!expr->text.empty())
+            {
+                return expr->text;
+            }
+            if (expr->kind == ExprKind::IntLiteral)
+            {
+                return std::to_string(expr->int_value);
+            }
+            if (expr->kind == ExprKind::BoolLiteral)
+            {
+                return expr->bool_value ? "True" : "False";
+            }
+            if (expr->kind == ExprKind::NoneLiteral)
+            {
+                return "None";
+            }
+            return {};
+        }
+
+        std::string attribute_text(const AttrUse &attr)
+        {
+            std::string out = "@" + attr.name + "(";
+            for (std::size_t i = 0; i < attr.args.size(); ++i)
+            {
+                if (i > 0)
+                {
+                    out += ", ";
+                }
+                if (!attr.args[i].name.empty())
+                {
+                    out += attr.args[i].name + ": ";
+                }
+                out += expr_text(attr.args[i].expr.get());
+            }
+            out.push_back(')');
+            return out;
+        }
+
+        std::string literal_type(ExprKind kind)
+        {
+            switch (kind)
+            {
+            case ExprKind::IntLiteral:
+                return "Int";
+            case ExprKind::FloatLiteral:
+                return "Float";
+            case ExprKind::BoolLiteral:
+                return "Bool";
+            case ExprKind::StringLiteral:
+                return "String";
+            case ExprKind::NoneLiteral:
+                return "None";
+            default:
+                return {};
+            }
+        }
+
+        struct HoverInfo
+        {
+            std::string qualified;
+            std::string type_name;
+            std::string signature;
+            std::vector<const AttrUse *> attributes;
+        };
+
+        std::string render_hover(const HoverInfo &info)
+        {
+            std::string out = info.signature;
+            if (out.empty())
+            {
+                out = info.qualified;
+                if (!info.type_name.empty())
+                {
+                    if (!out.empty())
+                    {
+                        out += ": ";
+                    }
+                    out += info.type_name;
+                }
+            }
+            else if (!info.qualified.empty())
+            {
+                out.push_back('\n');
+                out += info.qualified;
+            }
+            for (const AttrUse *attr : info.attributes)
+            {
+                if (!attr)
+                {
+                    continue;
+                }
+                out.push_back('\n');
+                out += attribute_text(*attr);
+            }
+            return out;
+        }
+
+        void add_attributes(HoverInfo &info, const std::vector<AttrUse> &attributes)
+        {
+            for (const AttrUse &attr : attributes)
+            {
+                info.attributes.push_back(&attr);
+            }
+        }
+
+        std::string function_signature(const Stmt &fn)
+        {
+            std::string out = fn.type_name.empty() ? "Void" : fn.type_name;
+            out.push_back(' ');
+            out += fn.name;
+            out.push_back('(');
+            for (std::size_t i = 0; i < fn.params.size(); ++i)
+            {
+                if (i > 0)
+                {
+                    out += ", ";
+                }
+                if (!fn.params[i].type_name.empty())
+                {
+                    out += fn.params[i].type_name;
+                    out.push_back(' ');
+                }
+                out += fn.params[i].name;
+            }
+            out.push_back(')');
+            return out;
+        }
+
+        const Expr *smallest_expr(const Expr *expr, std::size_t offset, const Expr *best)
+        {
+            if (!expr)
+            {
+                return best;
+            }
+            if (offset >= expr->start && offset < expr->end)
+            {
+                if (!best || expr->end - expr->start <= best->end - best->start)
+                {
+                    best = expr;
+                }
+            }
+            for (const ExprPtr &child : expr->children)
+            {
+                best = smallest_expr(child.get(), offset, best);
+            }
+            return best;
+        }
+
+        const Expr *expr_at(const std::vector<StmtPtr> &body, std::size_t offset)
+        {
+            const Expr *best = nullptr;
+            for (const StmtPtr &stmt : body)
+            {
+                if (!stmt)
+                {
+                    continue;
+                }
+                best = smallest_expr(stmt->expr.get(), offset, best);
+                best = smallest_expr(stmt->target.get(), offset, best);
+                for (const Param &param : stmt->params)
+                {
+                    best = smallest_expr(param.default_value.get(), offset, best);
+                }
+                const Expr *inner = expr_at(stmt->body, offset);
+                if (inner &&
+                    (!best || inner->end - inner->start <= best->end - best->start))
+                {
+                    best = inner;
+                }
+                const Expr *otherwise = expr_at(stmt->else_body, offset);
+                if (otherwise &&
+                    (!best || otherwise->end - otherwise->start <= best->end - best->start))
+                {
+                    best = otherwise;
+                }
+            }
+            return best;
+        }
+
+        std::string hover_text(const std::string &module_name, const AstModule &ast,
+                               const Module *compiled, const std::string &name,
+                               const std::string &qualifier, std::size_t offset)
+        {
+            const Stmt *enclosing_fn = nullptr;
+            const Stmt *enclosing_class = nullptr;
+            std::function<void(const std::vector<StmtPtr> &)> visit;
+            visit = [&](const std::vector<StmtPtr> &body) {
+                for (const StmtPtr &stmt : body)
+                {
+                    if (!stmt)
+                    {
+                        continue;
+                    }
+                    if (offset >= stmt->start && offset <= stmt->end)
+                    {
+                        if (stmt->kind == StmtKind::FunctionDef ||
+                            stmt->kind == StmtKind::ExternDef)
+                        {
+                            enclosing_fn = stmt.get();
+                        }
+                        else if (stmt->kind == StmtKind::ClassDef)
+                        {
+                            enclosing_class = stmt.get();
+                        }
+                    }
+                    visit(stmt->body);
+                    visit(stmt->else_body);
+                }
+            };
+            visit(ast.items);
+
+            HoverInfo info;
+            auto finish = [&]() { return render_hover(info); };
+            if (qualifier == "self" && enclosing_class)
+            {
+                for (const StmtPtr &member : enclosing_class->body)
+                {
+                    if (!member || member->name != name)
+                    {
+                        continue;
+                    }
+                    info.qualified =
+                        qualify_name(module_name, enclosing_class->name + "." + member->name);
+                    info.type_name = member->type_name;
+                    if (member->kind == StmtKind::FunctionDef)
+                    {
+                        info.signature = function_signature(*member);
+                    }
+                    add_attributes(info, member->attributes);
+                    return finish();
+                }
+            }
+            if (!qualifier.empty() && qualifier != "self")
+            {
+                for (const StmtPtr &item : ast.items)
+                {
+                    if (!item || item->name != qualifier)
+                    {
+                        continue;
+                    }
+                    if (item->kind == StmtKind::EnumDef)
+                    {
+                        for (const std::string &member : item->names)
+                        {
+                            if (member == name)
+                            {
+                                info.qualified =
+                                    qualify_name(module_name, item->name + "." + name);
+                                info.type_name = item->name;
+                                return finish();
+                            }
+                        }
+                    }
+                    if (item->kind == StmtKind::ClassDef)
+                    {
+                        for (const StmtPtr &member : item->body)
+                        {
+                            if (member && member->name == name)
+                            {
+                                info.qualified =
+                                    qualify_name(module_name, item->name + "." + name);
+                                info.type_name = member->type_name;
+                                if (member->kind == StmtKind::FunctionDef)
+                                {
+                                    info.signature = function_signature(*member);
+                                }
+                                add_attributes(info, member->attributes);
+                                return finish();
+                            }
+                        }
+                    }
+                    if (item->kind == StmtKind::StructDef)
+                    {
+                        for (const Param &field : item->params)
+                        {
+                            if (field.name == name)
+                            {
+                                info.qualified =
+                                    qualify_name(module_name, item->name + "." + name);
+                                info.type_name = field.type_name;
+                                add_attributes(info, field.attributes);
+                                return finish();
+                            }
+                        }
+                    }
+                }
+            }
+            if (qualifier.empty() && enclosing_fn)
+            {
+                for (const Param &param : enclosing_fn->params)
+                {
+                    if (param.name == name)
+                    {
+                        info.qualified = qualify_name(
+                            module_name, enclosing_fn->name + "." + param.name);
+                        info.type_name = param.type_name;
+                        add_attributes(info, param.attributes);
+                        return finish();
+                    }
+                }
+                const Stmt *local = nullptr;
+                std::function<void(const std::vector<StmtPtr> &)> find_local;
+                find_local = [&](const std::vector<StmtPtr> &body) {
+                    for (const StmtPtr &stmt : body)
+                    {
+                        if (!stmt || stmt->start > offset)
+                        {
+                            continue;
+                        }
+                        if (stmt->kind == StmtKind::Assign && stmt->name == name)
+                        {
+                            local = stmt.get();
+                        }
+                        find_local(stmt->body);
+                        find_local(stmt->else_body);
+                    }
+                };
+                find_local(enclosing_fn->body);
+                if (local)
+                {
+                    info.qualified =
+                        qualify_name(module_name, enclosing_fn->name + "." + local->name);
+                    info.type_name = local->type_name;
+                    add_attributes(info, local->attributes);
+                    return finish();
+                }
+                if (enclosing_fn->name == name)
+                {
+                    info.qualified = qualify_name(module_name, enclosing_fn->name);
+                    info.type_name = enclosing_fn->type_name;
+                    info.signature = function_signature(*enclosing_fn);
+                    if (compiled)
+                    {
+                        if (const Function *fn = find_function(*compiled, name))
+                        {
+                            info.signature = signature_of(*compiled, *fn);
+                        }
+                    }
+                    add_attributes(info, enclosing_fn->attributes);
+                    return finish();
+                }
+            }
+            if (qualifier.empty())
+            {
+                for (const StmtPtr &item : ast.items)
+                {
+                    if (!item || item->name != name)
+                    {
+                        continue;
+                    }
+                    info.qualified = qualify_name(module_name, item->name);
+                    info.type_name = item->type_name;
+                    if (item->kind == StmtKind::FunctionDef || item->kind == StmtKind::ExternDef)
+                    {
+                        info.signature = function_signature(*item);
+                        if (compiled)
+                        {
+                            if (const Function *fn = find_function(*compiled, name))
+                            {
+                                info.signature = signature_of(*compiled, *fn);
+                            }
+                        }
+                    }
+                    else if (item->kind == StmtKind::ClassDef || item->kind == StmtKind::StructDef ||
+                             item->kind == StmtKind::EnumDef || item->kind == StmtKind::HandleDef)
+                    {
+                        info.type_name = item->name;
+                    }
+                    add_attributes(info, item->attributes);
+                    return finish();
+                }
+            }
+            if (const Expr *expr = expr_at(ast.items, offset))
+            {
+                const std::string kind = literal_type(expr->kind);
+                if (!kind.empty())
+                {
+                    info.type_name = kind;
+                    info.qualified = expr_text(expr);
+                    return finish();
+                }
+            }
+            if (compiled)
+            {
+                if (const Function *fn = find_function(*compiled, name))
+                {
+                    info.signature = signature_of(*compiled, *fn);
+                    info.qualified = fn->name;
+                    return finish();
+                }
+            }
+            return {};
+        }
+
         int token_type_for(TokenKind kind, const std::string &text, const Module *module)
         {
             if (kind == TokenKind::StringLiteral)
@@ -1060,18 +1473,46 @@ namespace lucid
                 if (uri && position && position->field("line") && position->field("character"))
                 {
                     auto found = documents.find(uri->text);
-                    if (found != documents.end() && found->second.compiled)
+                    if (found != documents.end())
                     {
-                        const std::string name = word_at(
+                        const std::size_t offset = byte_at(
                             found->second.text,
-                            byte_at(found->second.text,
-                                    static_cast<std::uint32_t>(position->field("line")->number) + 1,
-                                    static_cast<std::uint32_t>(
-                                        position->field("character")->number)));
-                        if (const Function *fn = find_function(found->second.module, name))
+                            static_cast<std::uint32_t>(position->field("line")->number) + 1,
+                            static_cast<std::uint32_t>(position->field("character")->number));
+                        const std::string name = word_at(found->second.text, offset);
+                        const std::string qualifier = qualifier_before(found->second.text, offset);
+                        LexResult lexed = lex(found->second.text);
+                        ParseResult parsed = lexed.ok ? parse(lexed.tokens) : ParseResult{};
+                        std::string module_name = "main";
+                        const std::size_t slash = uri->text.find_last_of('/');
+                        if (slash != std::string::npos)
+                        {
+                            module_name = uri->text.substr(slash + 1);
+                            const std::size_t dot = module_name.find('.');
+                            if (dot != std::string::npos)
+                            {
+                                module_name = module_name.substr(0, dot);
+                            }
+                        }
+                        std::string value;
+                        if (parsed.ok)
+                        {
+                            value = hover_text(module_name, parsed.module,
+                                               found->second.compiled ? &found->second.module
+                                                                      : nullptr,
+                                               name, qualifier, offset);
+                        }
+                        else if (found->second.compiled)
+                        {
+                            if (const Function *fn = find_function(found->second.module, name))
+                            {
+                                value = signature_of(found->second.module, *fn);
+                            }
+                        }
+                        if (!value.empty())
                         {
                             contents = std::string("{\"contents\":{\"kind\":\"plaintext\",\"value\":") +
-                                       json_escape(signature_of(found->second.module, *fn)) + "}}";
+                                       json_escape(value) + "}}";
                         }
                     }
                 }
