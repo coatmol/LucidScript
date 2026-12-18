@@ -1,0 +1,9 @@
+Int score = 0
+
+extern def pointsForFrame(frame: Int) -> Int
+
+export def Update(frame: Int) -> Int:
+    # Give the engine a scheduling point before reading its frame input.
+    wait
+    score = score + pointsForFrame(frame)
+    return score

@@ -8,7 +8,9 @@ The host is the application that loads a compiled `.lux`, supplies capabilities,
 
 ## Load and call a module
 
-Link the CMake target `lucid_runtime` and use the [public C header](https://github.com/coatmol/LucidScript/blob/master/include/lucid/lucid.h). You do not need to link the compiler to run compiled modules. The repository's [C smoke test](https://github.com/coatmol/LucidScript/blob/master/tests/c_api_smoke.c) demonstrates the API from a C11 application.
+Install the runtime with `cmake --install`, point `CMAKE_PREFIX_PATH` at the install prefix, then use `find_package(LucidScript CONFIG REQUIRED)` and link `LucidScript::runtime`. Include `<lucid/lucid.h>` from C or C++. A C-only host should still enable the CXX language in CMake and link with its C++ driver because the runtime is implemented in C++. You do not need to link the compiler to run compiled modules.
+
+The [standalone C11 game host](https://github.com/coatmol/LucidScript/tree/master/examples/game_host) has step-by-step build and install commands. It binds a game capability, keeps state across frames, and resumes a suspended task. For the full API contracts, see the [public header](https://github.com/coatmol/LucidScript/blob/master/include/lucid/lucid.h).
 
 1. Create a runtime with `lucid_runtime_create` and load module bytes with `lucid_module_load`. Loading validates the compiled format before the host can use the module.
 2. Call `lucid_instance_create` with the module and its host bindings. Each instance has its own state initialized from the module defaults. Instance limits govern memory and call-stack depth.
@@ -26,11 +28,10 @@ The C ABI represents a struct as a type token and up to eight 64-bit words. Use 
 ## Host functions and handles
 
 ```text title="announce.luc"
-extern Void print(String message)
+extern def print(message: String) -> None
 
-export Void Announce()
+export def Announce() -> None:
     print("ready")
-end
 ```
 
 `lucid run announce.luc Announce` prints `ready` from the host callback, followed by `None` as the export's return value. The generic CLI host recognizes `print` and `echo`; neither is built into the language. A custom application can bind its own implementation. If any declared host import is unbound, instance creation fails.
@@ -41,7 +42,7 @@ Declare `extern handle Resource` when a host needs to pass an opaque resource to
 
 `wait` cooperatively suspends the whole call, even if it runs inside a helper. `lucid_call` returns `LUCID_RUN_SUSPENDED` with a task token. Call `lucid_task_run` with a new fuel budget to continue after `wait`; the task can suspend again or return `LUCID_RUN_DONE`. Call `lucid_task_release` when you no longer need the task. Releasing a suspended task abandons it; destroying the instance invalidates its tasks.
 
-Fuel is a budget per call or resume. Zero fuel allows no instructions; `LUCID_FUEL_UNLIMITED` explicitly disables the fuel limit for that slice. A [runtime trap](./errors.md#runtime-failures) can poison the instance. `lucid run` does not resume a suspended call; use a host that drives tasks, or step through one with the [reference host debugger](./cli.md#inspect-and-debug-with-the-reference-host).
+Fuel is a VM work budget per call or resume, not a wall-clock budget or a limit on native callback work. Zero fuel allows no instructions; `LUCID_FUEL_UNLIMITED` explicitly disables the fuel limit for that slice. Fuel exhaustion is a [runtime trap](./errors.md#runtime-failures) that poisons the instance, not a suspension. `lucid run` does not resume a suspended call; use a host that drives tasks, or step through one with the [reference host debugger](./cli.md#inspect-and-debug-with-the-reference-host).
 
 ## Save state and reload
 

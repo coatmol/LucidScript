@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.20)
 
 project(LucidScript VERSION 1.0.0 LANGUAGES C CXX)
 
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -23,9 +26,6 @@ add_library(lucid_format STATIC
     src/module_io.cpp
     src/hash.cpp
 )
-target_include_directories(lucid_format PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
 target_include_directories(lucid_format PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
@@ -44,17 +44,42 @@ add_library(lucid_runtime STATIC
     src/c_api_view_debug.cpp
 )
 target_include_directories(lucid_runtime PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 target_include_directories(lucid_runtime PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(lucid_runtime PRIVATE lucid_format)
-if(BUILD_SHARED_LIBS)
-    target_compile_definitions(lucid_runtime PUBLIC LUCID_SHARED)
-    target_compile_definitions(lucid_runtime PRIVATE LUCID_BUILDING)
-endif()
+add_library(LucidScript::runtime ALIAS lucid_runtime)
+set_target_properties(lucid_runtime PROPERTIES EXPORT_NAME runtime)
+set_target_properties(lucid_format PROPERTIES EXPORT_NAME format)
 lucid_set_warnings(lucid_runtime)
+
+# Static runtime package: format is a transitive link dependency, not a public API.
+set(lucid_cmake_install_dir "${CMAKE_INSTALL_LIBDIR}/cmake/LucidScript")
+configure_package_config_file(
+    cmake/LucidScriptConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/LucidScriptConfig.cmake"
+    INSTALL_DESTINATION "${lucid_cmake_install_dir}"
+)
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/LucidScriptConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY ExactVersion
+)
+install(TARGETS lucid_runtime lucid_format EXPORT LucidScriptTargets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+)
+install(FILES include/lucid/lucid.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/lucid")
+install(EXPORT LucidScriptTargets NAMESPACE LucidScript::
+    DESTINATION "${lucid_cmake_install_dir}"
+)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/LucidScriptConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/LucidScriptConfigVersion.cmake"
+    DESTINATION "${lucid_cmake_install_dir}"
+)
 
 # LucidScript compiler front end and bytecode compiler.
 add_library(lucid_compiler STATIC
@@ -143,3 +168,25 @@ add_test(NAME c_api_smoke
     COMMAND c_api_smoke ${CMAKE_CURRENT_BINARY_DIR}/smoke.lux
 )
 set_tests_properties(c_api_smoke PROPERTIES FIXTURES_REQUIRED smoke_lux)
+
+if(NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME installed_runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dlucid_build=${CMAKE_CURRENT_BINARY_DIR}"
+            "-Dlucid=$<TARGET_FILE:lucid>"
+            "-Dexample=${CMAKE_CURRENT_SOURCE_DIR}/examples/game_host"
+            "-Dctest=${CMAKE_CTEST_COMMAND}"
+            "-Dconfig=$<CONFIG>"
+            "-Dbuild_type=${CMAKE_BUILD_TYPE}"
+            "-Dgenerator=${CMAKE_GENERATOR}"
+            "-Dgenerator_platform=${CMAKE_GENERATOR_PLATFORM}"
+            "-Dgenerator_toolset=${CMAKE_GENERATOR_TOOLSET}"
+            "-Dgenerator_instance=${CMAKE_GENERATOR_INSTANCE}"
+            "-Dtoolchain=${CMAKE_TOOLCHAIN_FILE}"
+            "-Dc_compiler=${CMAKE_C_COMPILER}"
+            "-Dcxx_compiler=${CMAKE_CXX_COMPILER}"
+            "-Dmake_program=${CMAKE_MAKE_PROGRAM}"
+            "-Dmsvc_runtime=${CMAKE_MSVC_RUNTIME_LIBRARY}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/installed_runtime.cmake"
+    )
+endif()

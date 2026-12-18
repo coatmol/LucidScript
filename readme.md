@@ -29,14 +29,22 @@ Targets:
 - `lucid_refhost` — generic reference host that uses only the public C API.
 - `lucid_format`, `lucid_runtime`, `lucid_compiler` — static libraries.
 
+## Embed the runtime
+
+The [standalone C11 game host](examples/game_host/README.md) shows how to
+build and stage the runtime, compile a script asset with the CLI, and run it
+from a separate CMake project. Set `CMAKE_PREFIX_PATH` to the install prefix,
+then use `find_package(LucidScript CONFIG REQUIRED)` and link
+`LucidScript::runtime`. The installed package does not include the compiler;
+enable C++ in the consuming project for linking even if the host source is C.
+
 ## Try it
 
 Save as `hello.luc`:
 
 ```text
-export String Greet(String name)
+export def Greet(name: String) -> String:
     return "Hello, " + name + "!"
-end
 ```
 
 ```powershell
