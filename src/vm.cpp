@@ -1135,6 +1135,17 @@ namespace lucid
                             }
                         }
                     }
+                    if (!breakpoint && context.debug_instruction_breakpoints)
+                    {
+                        for (const auto &stop : *context.debug_instruction_breakpoints)
+                        {
+                            if (stop.second == relative && stop.first == fn.name)
+                            {
+                                breakpoint = true;
+                                break;
+                            }
+                        }
+                    }
                     bool step_stop = false;
                     if (context.debug_stepping)
                     {

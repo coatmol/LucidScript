@@ -1119,7 +1119,9 @@ LUCID_API lucid_status lucid_view_get_map_entry(lucid_runtime *runtime,
  * breakpoint binds to the first instruction generated for that line. Setting
  * the same source and line again returns the existing id. The id is valid
  * until cleared or the instance is destroyed. Unknown ids return
- * LUCID_ERR_BAD_HANDLE. All breakpoint operations require an idle instance.
+ * LUCID_ERR_BAD_HANDLE. Breakpoints may be set before a call or while a task
+ * is paused between resumes. They are rejected with LUCID_ERR_BUSY only while
+ * a call or resume is inside the interpreter.
  */
 LUCID_API lucid_status lucid_debug_set_breakpoint(lucid_runtime *runtime,
                                                   lucid_instance instance,
@@ -1127,6 +1129,21 @@ LUCID_API lucid_status lucid_debug_set_breakpoint(lucid_runtime *runtime,
                                                   uint32_t line,
                                                   uint32_t *out_breakpoint_id,
                                                   lucid_error *error);
+
+/*
+ * Exact placement by function name and instruction offset within that
+ * function. instruction is the same relative index lucid_debug_frame_info
+ * reports. The function name is the module's function name, such as "add"
+ * or "Box.get". Setting the same function and instruction again returns the
+ * existing id. The same idle-or-paused rule as lucid_debug_set_breakpoint
+ * applies.
+ */
+LUCID_API lucid_status lucid_debug_set_instruction_breakpoint(lucid_runtime *runtime,
+                                                             lucid_instance instance,
+                                                             lucid_str function,
+                                                             uint32_t instruction,
+                                                             uint32_t *out_breakpoint_id,
+                                                             lucid_error *error);
 
 LUCID_API lucid_status lucid_debug_clear_breakpoint(lucid_runtime *runtime,
                                                     lucid_instance instance,

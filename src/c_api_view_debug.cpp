@@ -541,6 +541,66 @@ extern "C" lucid_status lucid_debug_set_breakpoint(lucid_runtime *runtime,
     return LUCID_OK;
 }
 
+extern "C" lucid_status lucid_debug_set_instruction_breakpoint(lucid_runtime *runtime,
+                                                              lucid_instance instance,
+                                                              lucid_str function,
+                                                              uint32_t instruction,
+                                                              uint32_t *out_breakpoint_id,
+                                                              lucid_error *error)
+{
+    clear_error_obj(error);
+    if (!runtime || !out_breakpoint_id || !function.data)
+    {
+        return fail(error, LUCID_ERR_INVALID_ARGUMENT, "invalid set_breakpoint arguments");
+    }
+    *out_breakpoint_id = 0;
+    Runtime *self = reinterpret_cast<Runtime *>(runtime);
+    auto data = self->get_instance(instance.token);
+    if (!data)
+    {
+        return fail(error, LUCID_ERR_BAD_HANDLE, "instance token is not valid");
+    }
+    if (data->busy.load())
+    {
+        return fail(error, LUCID_ERR_BUSY, "instance is already executing");
+    }
+    const std::string name(function.data, function.data + function.length);
+    const Module &module = data->module->module;
+    const Function *found = nullptr;
+    for (const Function &fn : module.functions)
+    {
+        if (fn.name == name)
+        {
+            found = &fn;
+            break;
+        }
+    }
+    if (!found)
+    {
+        return fail(error, LUCID_ERR_INVALID_ARGUMENT, "unknown function");
+    }
+    if (instruction >= found->code_count)
+    {
+        return fail(error, LUCID_ERR_INVALID_ARGUMENT, "instruction is out of range");
+    }
+    for (const Breakpoint &point : data->breakpoints)
+    {
+        if (point.at_instruction && point.function == name && point.instruction == instruction)
+        {
+            *out_breakpoint_id = point.id;
+            return LUCID_OK;
+        }
+    }
+    Breakpoint point;
+    point.id = data->next_breakpoint++;
+    point.function = name;
+    point.instruction = instruction;
+    point.at_instruction = true;
+    data->breakpoints.push_back(point);
+    *out_breakpoint_id = point.id;
+    return LUCID_OK;
+}
+
 extern "C" lucid_status lucid_debug_clear_breakpoint(lucid_runtime *runtime,
                                                      lucid_instance instance,
                                                      uint32_t breakpoint_id,

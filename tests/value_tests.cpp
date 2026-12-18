@@ -2476,6 +2476,44 @@ namespace
         }
         CHECK(saw_box);
         CHECK(lucid_task_release(runtime, task, &error) == LUCID_OK);
+
+        CHECK(lucid_debug_clear_breakpoints(runtime, instance, &error) == LUCID_OK);
+        std::uint32_t exact = 0;
+        CHECK(lucid_debug_set_instruction_breakpoint(runtime, instance, lucid_str_from_cstr("add"),
+                                                     0, &exact, &error) == LUCID_OK);
+        CHECK(exact != 0);
+        std::uint32_t again = 0;
+        CHECK(lucid_debug_set_instruction_breakpoint(runtime, instance, lucid_str_from_cstr("add"),
+                                                     0, &again, &error) == LUCID_OK);
+        CHECK(again == exact);
+        task.token = 0;
+        CHECK(lucid_call(runtime, instance, lucid_str_from_cstr("add"), args, 2, 1000, &outcome,
+                         &task, &result, &error) == LUCID_OK);
+        CHECK(outcome == LUCID_RUN_PAUSED);
+        std::memset(&frame, 0, sizeof(frame));
+        CHECK(lucid_debug_frame_info(runtime, task, 0, &frame, &error) == LUCID_OK);
+        CHECK(frame.instruction == 0);
+        std::uint32_t during = 0;
+        CHECK(lucid_debug_set_breakpoint(runtime, instance, lucid_str_from_cstr("main.luc"), 3,
+                                         &during, &error) == LUCID_OK);
+        CHECK(lucid_task_run(runtime, task, 1000, LUCID_STEP_CONTINUE, &outcome, &result, &error) ==
+              LUCID_OK);
+        CHECK(outcome == LUCID_RUN_PAUSED);
+        std::memset(&frame, 0, sizeof(frame));
+        CHECK(lucid_debug_frame_info(runtime, task, 0, &frame, &error) == LUCID_OK);
+        CHECK(frame.line == 3);
+        CHECK(lucid_task_run(runtime, task, 1000, LUCID_STEP_CONTINUE, &outcome, &result, &error) ==
+              LUCID_OK);
+        CHECK(outcome == LUCID_RUN_DONE);
+        CHECK_EQ(result.as.integer, 3);
+        CHECK(lucid_task_release(runtime, task, &error) == LUCID_OK);
+        std::uint32_t missing = 0;
+        CHECK(lucid_debug_set_instruction_breakpoint(runtime, instance, lucid_str_from_cstr("missing"),
+                                                     0, &missing, &error) ==
+              LUCID_ERR_INVALID_ARGUMENT);
+        CHECK(lucid_debug_set_instruction_breakpoint(runtime, instance, lucid_str_from_cstr("add"),
+                                                     100000, &missing, &error) ==
+              LUCID_ERR_INVALID_ARGUMENT);
         lucid_runtime_destroy(runtime);
     }
 }

@@ -170,6 +170,8 @@ namespace lucid
         std::uint32_t debug_origin_line = 0;
         bool debug_stepping = false;
         const std::vector<std::pair<std::string, std::uint32_t>> *debug_breakpoints = nullptr;
+        const std::vector<std::pair<std::string, std::uint32_t>> *debug_instruction_breakpoints =
+            nullptr;
     };
 
     lucid_status vm_start(const VmContext &context, std::uint32_t function_index,

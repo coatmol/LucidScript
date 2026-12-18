@@ -235,6 +235,9 @@ namespace lucid
             std::uint32_t id = 0;
             std::string source;
             std::uint32_t line = 0;
+            std::string function;
+            std::uint32_t instruction = 0;
+            bool at_instruction = false;
         };
 
         struct InstanceData

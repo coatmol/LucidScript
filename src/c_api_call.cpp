@@ -188,9 +188,17 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
     std::vector<const std::vector<Frame> *> suspended;
     suspended_frame_list(*data, suspended);
     std::vector<std::pair<std::string, std::uint32_t>> stops;
+    std::vector<std::pair<std::string, std::uint32_t>> instruction_stops;
     for (const Breakpoint &point : data->breakpoints)
     {
-        stops.emplace_back(point.source, point.line);
+        if (point.at_instruction)
+        {
+            instruction_stops.emplace_back(point.function, point.instruction);
+        }
+        else
+        {
+            stops.emplace_back(point.source, point.line);
+        }
     }
     VmContext context;
     context.module = &mod;
@@ -206,7 +214,9 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
     context.heap = &data->heap;
     context.suspended_frames = &suspended;
     context.debug_breakpoints = stops.empty() ? nullptr : &stops;
-    context.debug_enabled = !stops.empty();
+    context.debug_instruction_breakpoints =
+        instruction_stops.empty() ? nullptr : &instruction_stops;
+    context.debug_enabled = !stops.empty() || !instruction_stops.empty();
 
     VmExecution execution;
     VmError vm_error;
@@ -363,9 +373,17 @@ extern "C" lucid_status lucid_task_run(lucid_runtime *runtime,
     suspended_frame_list(*data, suspended);
     account_suspended(data, task_data->execution);
     std::vector<std::pair<std::string, std::uint32_t>> stops;
+    std::vector<std::pair<std::string, std::uint32_t>> instruction_stops;
     for (const Breakpoint &point : data->breakpoints)
     {
-        stops.emplace_back(point.source, point.line);
+        if (point.at_instruction)
+        {
+            instruction_stops.emplace_back(point.function, point.instruction);
+        }
+        else
+        {
+            stops.emplace_back(point.source, point.line);
+        }
     }
     VmContext context;
     context.module = &data->module->module;
@@ -381,9 +399,12 @@ extern "C" lucid_status lucid_task_run(lucid_runtime *runtime,
     context.heap = &data->heap;
     context.suspended_frames = &suspended;
     context.debug_breakpoints = stops.empty() ? nullptr : &stops;
+    context.debug_instruction_breakpoints =
+        instruction_stops.empty() ? nullptr : &instruction_stops;
     context.debug_stepping = step != LUCID_STEP_CONTINUE;
     context.debug_mode = static_cast<std::uint32_t>(step);
-    context.debug_enabled = context.debug_stepping || !stops.empty();
+    context.debug_enabled =
+        context.debug_stepping || !stops.empty() || !instruction_stops.empty();
     if (!task_data->execution.frames.empty())
     {
         const Frame &frame = task_data->execution.frames.back();
