@@ -292,6 +292,18 @@ export def calc() -> Float:
         CHECK(!batch.ok);
         CHECK(batch.diagnostics.size() >= 2);
 
+        lucid::CompileResult statements = lucid::compile_source(
+            "export Int f()\n    return )\n    Int x =\nend\n", "main", "main.luc");
+        CHECK(!statements.ok);
+        CHECK(statements.diagnostics.size() >= 2);
+
+        lucid::CompileResult blocks = lucid::compile_source(
+            "export Int g()\n    if )\n    end\n    return )\nend\n"
+            "class Box\n    Int\n    Int value\nend\n",
+            "main", "main.luc");
+        CHECK(!blocks.ok);
+        CHECK(blocks.diagnostics.size() >= 3);
+
         const std::filesystem::path cache =
             std::filesystem::temp_directory_path() / "lucid-cache-milestone6";
         std::filesystem::remove_all(cache);
