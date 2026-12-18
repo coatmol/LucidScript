@@ -4,6 +4,8 @@
 #include "parser.hpp"
 
 #include <cctype>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -429,38 +431,134 @@ namespace lucid
             Module module;
             bool compiled = false;
             Diagnostic diagnostic;
+            std::vector<Diagnostic> diagnostics;
         };
 
-        void analyze(Document &document, const std::string &name)
+        std::string file_path_from_uri(const std::string &uri)
         {
-            CompileResult result = compile_source(document.text, name, name + ".luc");
+            std::string path = uri;
+            if (path.compare(0, 8, "file:///") == 0)
+            {
+                path = path.substr(8);
+            }
+            else if (path.compare(0, 7, "file://") == 0)
+            {
+                path = path.substr(7);
+            }
+            else
+            {
+                return {};
+            }
+            std::string decoded;
+            decoded.reserve(path.size());
+            for (std::size_t i = 0; i < path.size(); ++i)
+            {
+                if (path[i] == '%' && i + 2 < path.size())
+                {
+                    auto hex = [](char c) -> int {
+                        if (c >= '0' && c <= '9')
+                        {
+                            return c - '0';
+                        }
+                        if (c >= 'a' && c <= 'f')
+                        {
+                            return c - 'a' + 10;
+                        }
+                        if (c >= 'A' && c <= 'F')
+                        {
+                            return c - 'A' + 10;
+                        }
+                        return -1;
+                    };
+                    const int hi = hex(path[i + 1]);
+                    const int lo = hex(path[i + 2]);
+                    if (hi >= 0 && lo >= 0)
+                    {
+                        decoded.push_back(static_cast<char>((hi << 4) | lo));
+                        i += 2;
+                        continue;
+                    }
+                }
+                decoded.push_back(path[i]);
+            }
+            return decoded;
+        }
+
+        std::string uri_for_path(const std::filesystem::path &path)
+        {
+            return "file:///" + path.generic_string();
+        }
+
+        bool read_text_file(const std::filesystem::path &path, std::string &text)
+        {
+            std::ifstream stream(path, std::ios::binary);
+            if (!stream)
+            {
+                return false;
+            }
+            std::ostringstream buffer;
+            buffer << stream.rdbuf();
+            text = buffer.str();
+            return true;
+        }
+
+        void analyze(Document &document, const std::string &name, const std::string &uri)
+        {
+            CompileOptions options;
+            const std::string path = file_path_from_uri(uri);
+            std::string source_name = name + ".luc";
+            if (!path.empty())
+            {
+                const std::filesystem::path file(path);
+                source_name = path;
+                if (file.has_parent_path())
+                {
+                    options.base_directory = file.parent_path().string();
+                }
+            }
+            CompileResult result = compile_source(document.text, name, source_name, options);
             document.compiled = result.ok;
             document.module = std::move(result.module);
             document.diagnostic = result.diagnostic;
+            document.diagnostics = std::move(result.diagnostics);
+            if (document.diagnostics.empty() && result.diagnostic.valid)
+            {
+                document.diagnostics.push_back(result.diagnostic);
+            }
+            document.diagnostics.insert(document.diagnostics.end(), result.warnings.begin(),
+                                        result.warnings.end());
         }
 
         std::string diagnostics_json(const Document &document)
         {
             std::string out = "[";
-            if (document.diagnostic.valid)
+            bool first = true;
+            for (const Diagnostic &diagnostic : document.diagnostics)
             {
+                if (!diagnostic.valid && diagnostic.message.empty())
+                {
+                    continue;
+                }
+                if (!first)
+                {
+                    out.push_back(',');
+                }
+                first = false;
+                const bool warning = diagnostic.severity == "warning";
                 out += "{\"range\":{\"start\":{\"line\":";
-                out += std::to_string(document.diagnostic.line > 0 ? document.diagnostic.line - 1
-                                                                   : 0);
+                out += std::to_string(diagnostic.line > 0 ? diagnostic.line - 1 : 0);
                 out += ",\"character\":";
-                out += std::to_string(document.diagnostic.column > 0
-                                          ? document.diagnostic.column - 1
-                                          : 0);
+                out += std::to_string(diagnostic.column > 0 ? diagnostic.column - 1 : 0);
                 out += "},\"end\":{\"line\":";
-                out += std::to_string(document.diagnostic.line > 0 ? document.diagnostic.line - 1
-                                                                   : 0);
+                out += std::to_string(diagnostic.line > 0 ? diagnostic.line - 1 : 0);
                 out += ",\"character\":";
-                out += std::to_string(document.diagnostic.column > 0 ? document.diagnostic.column
-                                                                     : 1);
-                out += "}},\"severity\":1,\"source\":\"lucid\",\"message\":";
-                out += json_escape(document.diagnostic.message);
+                out += std::to_string(diagnostic.column > 0 ? diagnostic.column : 1);
+                out += "}},\"severity\":";
+                out += warning ? "2" : "1";
+                out += ",\"source\":\"lucid\",\"message\":";
+                out += json_escape(diagnostic.message);
                 out += ",\"code\":";
-                out += json_escape(document.diagnostic.code);
+                out += json_escape(diagnostic.code);
                 out += "}";
             }
             out.push_back(']');
@@ -943,7 +1041,7 @@ namespace lucid
                             name = name.substr(0, dot);
                         }
                     }
-                    analyze(document, name.empty() ? "main" : name);
+                    analyze(document, name.empty() ? "main" : name, uri->text);
                     std::string note = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
                                        "\"params\":{\"uri\":";
                     note += json_escape(uri->text);
@@ -1012,24 +1110,39 @@ namespace lucid
                             }
                             if (imported)
                             {
+                                std::string other_text;
+                                std::string other_uri;
                                 if (const Document *other = document_named(documents, qualifier))
                                 {
-                                    LexResult other_lex = lex(other->text);
+                                    other_text = other->text;
+                                    for (const auto &entry : documents)
+                                    {
+                                        if (&entry.second == other)
+                                        {
+                                            other_uri = entry.first;
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    const std::filesystem::path current(file_path_from_uri(uri->text));
+                                    const std::filesystem::path sibling =
+                                        current.parent_path() / (qualifier + ".luc");
+                                    if (read_text_file(sibling, other_text))
+                                    {
+                                        other_uri = uri_for_path(sibling);
+                                    }
+                                }
+                                if (!other_text.empty())
+                                {
+                                    LexResult other_lex = lex(other_text);
                                     ParseResult other_parsed =
                                         other_lex.ok ? parse(other_lex.tokens) : ParseResult{};
                                     if (other_parsed.ok)
                                     {
-                                        std::string other_uri;
-                                        for (const auto &entry : documents)
-                                        {
-                                            if (&entry.second == other)
-                                            {
-                                                other_uri = entry.first;
-                                            }
-                                        }
-                                        resolved = lookup_in_module(other->text, other_uri,
+                                        resolved = lookup_in_module(other_text, other_uri,
                                                                     other_parsed.module, name, {},
-                                                                    other->text.size(), location);
+                                                                    other_text.size(), location);
                                     }
                                 }
                             }

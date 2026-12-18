@@ -383,6 +383,37 @@ export def calc() -> Float:
         CHECK(defs.find("\"line\":4") != std::string::npos);
         CHECK(defs.find("\"line\":0") != std::string::npos);
         CHECK(defs.find("util.luc") != std::string::npos);
+
+        std::filesystem::path disk_dir =
+            std::filesystem::temp_directory_path() / "lucid_lsp_bundle";
+        std::error_code ec;
+        std::filesystem::create_directories(disk_dir, ec);
+        std::filesystem::path disk_main = disk_dir / "main.luc";
+        std::filesystem::path disk_util = disk_dir / "util.luc";
+        {
+            std::ofstream stream(disk_util, std::ios::binary | std::ios::trunc);
+            stream << "export Int answer()\n    return 1\nend\n";
+        }
+        const std::string disk_uri = "file:///" + disk_main.generic_string();
+        std::stringstream disk_in;
+        std::stringstream disk_out;
+        auto send_disk = [&](const std::string &body) {
+            disk_in << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+        };
+        send_disk("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+        send_disk("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+                  "\"uri\":\"" +
+                  disk_uri +
+                  "\",\"text\":\"import util\\nexport Int go()\\n    return util.answer()\\nend\\n\"}}}");
+        send_disk("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"textDocument/definition\",\"params\":{"
+                  "\"textDocument\":{\"uri\":\"" +
+                  disk_uri + "\"},\"position\":{\"line\":2,\"character\":16}}}");
+        send_disk("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+        CHECK(lucid::run_language_server(disk_in, disk_out) == 0);
+        const std::string disk = disk_out.str();
+        CHECK(disk.find("util.luc") != std::string::npos);
+        CHECK(disk.find("\"line\":0") != std::string::npos);
+        std::filesystem::remove_all(disk_dir, ec);
     }
 } // namespace
 
