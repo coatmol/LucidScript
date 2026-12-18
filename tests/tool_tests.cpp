@@ -258,6 +258,89 @@ int main(int argc, char **argv)
         CHECK(r.exit_code != 0);
         CHECK(contains(r.output, "error["));
     }
+    {
+        const std::string debug_text =
+            "export Int leaf(Int n)\n"
+            "    Int doubled = n + n\n"
+            "    return doubled\n"
+            "end\n"
+            "export Int grow(Int n)\n"
+            "    Int v = leaf(n)\n"
+            "    return v\n"
+            "end\n"
+            "export Int add(Int a, Int b)\n"
+            "    Int sum = a + b\n"
+            "    return sum\n"
+            "end\n"
+            "class Box\n"
+            "    Int value = 0\n"
+            "    Void init(Int v)\n"
+            "        self.value = v\n"
+            "    end\n"
+            "end\n"
+            "export Int hold()\n"
+            "    Box box = Box(7)\n"
+            "    return 0\n"
+            "end\n";
+        std::filesystem::path debug_source = temp / "debug_demo.luc";
+        std::filesystem::path debug_module = temp / "debug_demo.lux";
+        std::filesystem::path stripped_module = temp / "debug_demo_stripped.lux";
+        write_text(debug_source, debug_text);
+        ProcessResult built = run_process(quote(lucid) + " build " + quote(debug_source.string()) +
+                                              " -o " + quote(debug_module.string()),
+                                          log);
+        CHECK(built.exit_code == 0);
+        const std::string source_arg = quote(debug_source.string());
+        {
+            ProcessResult r = run_process(quote(refhost) + " " + quote(debug_module.string()) +
+                                              " debug --break " + source_arg +
+                                              " 11 --step over add 1 2",
+                                          log);
+            CHECK(r.exit_code == 0);
+            CHECK(contains(r.output, "paused"));
+            CHECK(contains(r.output, "sum = 3"));
+            CHECK(contains(r.output, "step over"));
+            CHECK(contains(r.output, "done"));
+            CHECK(last_line(r.output) == "3");
+        }
+        {
+            ProcessResult r = run_process(quote(refhost) + " " + quote(debug_module.string()) +
+                                              " debug --break " + source_arg + " 21 hold",
+                                          log);
+            CHECK(r.exit_code == 0);
+            CHECK(contains(r.output, "paused"));
+            CHECK(contains(r.output, "box = object"));
+            CHECK(contains(r.output, "value = 7"));
+        }
+        {
+            ProcessResult r = run_process(quote(refhost) + " " + quote(debug_module.string()) +
+                                              " debug --break " + source_arg +
+                                              " 6 --step into --step out grow 4",
+                                          log);
+            CHECK(r.exit_code == 0);
+            const std::size_t into = r.output.find("step into");
+            CHECK(into != std::string::npos);
+            const std::size_t leaf = r.output.find("leaf", into);
+            CHECK(leaf != std::string::npos);
+            const std::size_t out_step = r.output.find("step out", leaf);
+            CHECK(out_step != std::string::npos);
+            CHECK(r.output.find("grow", out_step) != std::string::npos);
+        }
+        ProcessResult stripped =
+            run_process(quote(lucid) + " build " + quote(debug_source.string()) + " -o " +
+                            quote(stripped_module.string()) + " --strip-locals",
+                        log);
+        CHECK(stripped.exit_code == 0);
+        {
+            ProcessResult r = run_process(quote(refhost) + " " + quote(stripped_module.string()) +
+                                              " debug --break " + source_arg + " 11 add 1 2",
+                                          log);
+            CHECK(r.exit_code == 0);
+            CHECK(contains(r.output, "paused"));
+            CHECK(contains(r.output, "#0"));
+            CHECK(contains(r.output, "locals unavailable"));
+        }
+    }
 
     std::filesystem::remove_all(temp, ec);
     std::printf("tool_tests passed\n");

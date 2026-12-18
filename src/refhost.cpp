@@ -643,6 +643,501 @@ namespace
         lucid_snapshot_release(session.runtime, snapshot, nullptr);
         return 0;
     }
+
+    const char *run_name(lucid_run_outcome outcome)
+    {
+        switch (outcome)
+        {
+        case LUCID_RUN_DONE:
+            return "done";
+        case LUCID_RUN_SUSPENDED:
+            return "suspended";
+        case LUCID_RUN_PAUSED:
+            return "paused";
+        default:
+            return "unknown";
+        }
+    }
+
+    const char *step_name(lucid_step_mode step)
+    {
+        switch (step)
+        {
+        case LUCID_STEP_CONTINUE:
+            return "continue";
+        case LUCID_STEP_INTO:
+            return "into";
+        case LUCID_STEP_OVER:
+            return "over";
+        case LUCID_STEP_OUT:
+            return "out";
+        default:
+            return "unknown";
+        }
+    }
+
+    bool parse_step(const char *text, lucid_step_mode &step)
+    {
+        if (std::strcmp(text, "continue") == 0)
+        {
+            step = LUCID_STEP_CONTINUE;
+            return true;
+        }
+        if (std::strcmp(text, "into") == 0)
+        {
+            step = LUCID_STEP_INTO;
+            return true;
+        }
+        if (std::strcmp(text, "over") == 0)
+        {
+            step = LUCID_STEP_OVER;
+            return true;
+        }
+        if (std::strcmp(text, "out") == 0)
+        {
+            step = LUCID_STEP_OUT;
+            return true;
+        }
+        return false;
+    }
+
+    void print_indent(int depth)
+    {
+        for (int i = 0; i < depth; ++i)
+        {
+            std::fputs("  ", stdout);
+        }
+    }
+
+    void print_data_value(lucid_runtime *runtime, const lucid_data_value &value, int depth);
+
+    void print_struct_fields(lucid_runtime *runtime, const lucid_data_value &value, int depth)
+    {
+        lucid_struct_layout layout;
+        if (lucid_type_get_struct_layout(runtime, value.type, &layout, nullptr) != LUCID_OK)
+        {
+            return;
+        }
+        for (uint32_t i = 0; i < layout.field_count; ++i)
+        {
+            lucid_struct_field_info field;
+            if (lucid_type_get_struct_field(runtime, value.type, i, &field, nullptr) != LUCID_OK)
+            {
+                continue;
+            }
+            print_indent(depth);
+            std::printf("%s = ", str_std(field.name).c_str());
+            lucid_type_info type_info;
+            if (field.word_count == 1 && field.word_offset < value.as.structure.word_count &&
+                lucid_type_get_info(runtime, field.type, &type_info, nullptr) == LUCID_OK)
+            {
+                const uint64_t word = value.as.structure.words[field.word_offset];
+                if (type_info.kind == LUCID_TYPE_BOOL)
+                {
+                    std::fputs(word != 0 ? "true\n" : "false\n", stdout);
+                }
+                else if (type_info.kind == LUCID_TYPE_INT)
+                {
+                    int64_t integer = 0;
+                    std::memcpy(&integer, &word, sizeof(integer));
+                    std::printf("%lld\n", static_cast<long long>(integer));
+                }
+                else if (type_info.kind == LUCID_TYPE_FLOAT)
+                {
+                    double floating = 0;
+                    std::memcpy(&floating, &word, sizeof(floating));
+                    std::printf("%.17g\n", floating);
+                }
+                else
+                {
+                    std::printf("%s\n", kind_name(type_info.kind));
+                }
+            }
+            else
+            {
+                std::fputs("struct\n", stdout);
+            }
+        }
+    }
+
+    void print_data_value(lucid_runtime *runtime, const lucid_data_value &value, int depth)
+    {
+        switch (value.kind)
+        {
+        case LUCID_DATA_NONE:
+            std::fputs("None\n", stdout);
+            break;
+        case LUCID_DATA_BOOL:
+            std::fputs(value.as.boolean ? "true\n" : "false\n", stdout);
+            break;
+        case LUCID_DATA_INT:
+            std::printf("%lld\n", static_cast<long long>(value.as.integer));
+            break;
+        case LUCID_DATA_FLOAT:
+            std::printf("%.17g\n", value.as.floating);
+            break;
+        case LUCID_DATA_STRING:
+            std::fputc('"', stdout);
+            if (value.as.string.data && value.as.string.length > 0)
+            {
+                std::fwrite(value.as.string.data, 1, value.as.string.length, stdout);
+            }
+            std::fputs("\"\n", stdout);
+            break;
+        case LUCID_DATA_ENUM:
+            std::printf("%s\n", str_std(value.as.enumeration.member).c_str());
+            break;
+        case LUCID_DATA_HANDLE:
+            std::printf("handle %llu\n", static_cast<unsigned long long>(value.as.handle.bits));
+            break;
+        case LUCID_DATA_STRUCT:
+            std::fputs("struct\n", stdout);
+            if (depth < 4)
+            {
+                print_struct_fields(runtime, value, depth + 1);
+            }
+            break;
+        case LUCID_DATA_OBJECT:
+        {
+            std::fputs("object\n", stdout);
+            if (depth >= 4 || value.as.view.token == 0)
+            {
+                break;
+            }
+            uint32_t count = 0;
+            if (lucid_view_field_count(runtime, value.as.view, &count, nullptr) != LUCID_OK)
+            {
+                break;
+            }
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                lucid_field_info info;
+                lucid_data_value field;
+                std::memset(&field, 0, sizeof(field));
+                if (lucid_view_field_info(runtime, value.as.view, i, &info, nullptr) != LUCID_OK ||
+                    lucid_view_get_field(runtime, value.as.view, i, &field, nullptr) != LUCID_OK)
+                {
+                    continue;
+                }
+                print_indent(depth + 1);
+                std::printf("%s = ", str_std(info.name).c_str());
+                print_data_value(runtime, field, depth + 1);
+            }
+            break;
+        }
+        case LUCID_DATA_ARRAY:
+        case LUCID_DATA_TUPLE:
+        {
+            uint32_t count = 0;
+            if (value.as.view.token == 0 ||
+                lucid_view_sequence_count(runtime, value.as.view, &count, nullptr) != LUCID_OK)
+            {
+                std::fputs(value.kind == LUCID_DATA_ARRAY ? "array\n" : "tuple\n", stdout);
+                break;
+            }
+            std::printf("%s %u\n", value.kind == LUCID_DATA_ARRAY ? "array" : "tuple", count);
+            const uint32_t shown = count < 8 ? count : 8;
+            for (uint32_t i = 0; i < shown && depth < 4; ++i)
+            {
+                lucid_data_value element;
+                std::memset(&element, 0, sizeof(element));
+                if (lucid_view_get_element(runtime, value.as.view, i, &element, nullptr) != LUCID_OK)
+                {
+                    continue;
+                }
+                print_indent(depth + 1);
+                std::printf("[%u] = ", i);
+                print_data_value(runtime, element, depth + 1);
+            }
+            break;
+        }
+        case LUCID_DATA_MAP:
+        {
+            uint32_t count = 0;
+            if (value.as.view.token == 0 ||
+                lucid_view_map_count(runtime, value.as.view, &count, nullptr) != LUCID_OK)
+            {
+                std::fputs("map\n", stdout);
+                break;
+            }
+            std::printf("map %u\n", count);
+            const uint32_t shown = count < 8 ? count : 8;
+            for (uint32_t i = 0; i < shown && depth < 4; ++i)
+            {
+                lucid_data_value key;
+                lucid_data_value entry;
+                std::memset(&key, 0, sizeof(key));
+                std::memset(&entry, 0, sizeof(entry));
+                if (lucid_view_get_map_entry(runtime, value.as.view, i, &key, &entry, nullptr) !=
+                    LUCID_OK)
+                {
+                    continue;
+                }
+                print_indent(depth + 1);
+                std::fputs("key = ", stdout);
+                print_data_value(runtime, key, depth + 1);
+                print_indent(depth + 1);
+                std::fputs("value = ", stdout);
+                print_data_value(runtime, entry, depth + 1);
+            }
+            break;
+        }
+        case LUCID_DATA_FUNCTION:
+            std::fputs("function\n", stdout);
+            break;
+        case LUCID_DATA_CLOSURE:
+            std::fputs("closure\n", stdout);
+            break;
+        default:
+            std::fputs("unknown\n", stdout);
+            break;
+        }
+    }
+
+    bool print_frames(lucid_runtime *runtime, lucid_task task, lucid_error &error)
+    {
+        uint32_t frames = 0;
+        if (lucid_debug_frame_count(runtime, task, &frames, &error) != LUCID_OK)
+        {
+            print_error(error);
+            return false;
+        }
+        for (uint32_t frame_index = 0; frame_index < frames; ++frame_index)
+        {
+            lucid_frame_info frame;
+            std::memset(&frame, 0, sizeof(frame));
+            if (lucid_debug_frame_info(runtime, task, frame_index, &frame, &error) != LUCID_OK)
+            {
+                print_error(error);
+                return false;
+            }
+            std::printf("#%u %s (%s:%u:%u)\n", frame_index, str_std(frame.function).c_str(),
+                        str_std(frame.source).c_str(), frame.line, frame.column);
+            uint32_t locals = 0;
+            lucid_status local_status =
+                lucid_debug_local_count(runtime, task, frame_index, &locals, &error);
+            if (local_status == LUCID_ERR_DEBUG_UNAVAILABLE)
+            {
+                std::fputs("  locals unavailable\n", stdout);
+                continue;
+            }
+            if (local_status != LUCID_OK)
+            {
+                print_error(error);
+                return false;
+            }
+            for (uint32_t local_index = 0; local_index < locals; ++local_index)
+            {
+                lucid_local_info info;
+                std::memset(&info, 0, sizeof(info));
+                lucid_data_value value;
+                std::memset(&value, 0, sizeof(value));
+                if (lucid_debug_local_info(runtime, task, frame_index, local_index, &info,
+                                           &error) != LUCID_OK ||
+                    lucid_debug_local_get(runtime, task, frame_index, local_index, &value,
+                                          &error) != LUCID_OK)
+                {
+                    print_error(error);
+                    return false;
+                }
+                std::printf("  %s = ", str_std(info.name).c_str());
+                print_data_value(runtime, value, 1);
+            }
+        }
+        return true;
+    }
+
+    void print_stop(lucid_runtime *runtime, lucid_task task, lucid_run_outcome outcome,
+                    const lucid_value &result, lucid_error &error, bool &failed)
+    {
+        std::printf("%s\n", run_name(outcome));
+        if (outcome == LUCID_RUN_PAUSED)
+        {
+            if (!print_frames(runtime, task, error))
+            {
+                failed = true;
+            }
+        }
+        else if (outcome == LUCID_RUN_DONE)
+        {
+            lucid_host::print_value(stdout, result);
+            std::fputc('\n', stdout);
+        }
+    }
+
+    int command_debug(const std::string &path, int argc, char **argv)
+    {
+        lucid_limits limits = lucid_limits_default();
+        uint64_t fuel = LUCID_DEFAULT_FUEL;
+        std::vector<std::pair<std::string, uint32_t>> breaks;
+        std::vector<lucid_step_mode> steps;
+        int index = 0;
+        while (index < argc)
+        {
+            std::string arg = argv[index];
+            if (arg == "--fuel" && index + 1 < argc)
+            {
+                fuel = std::strtoull(argv[index + 1], nullptr, 10);
+                index += 2;
+            }
+            else if (arg == "--memory" && index + 1 < argc)
+            {
+                limits.memory_bytes = std::strtoull(argv[index + 1], nullptr, 10);
+                index += 2;
+            }
+            else if (arg == "--stack" && index + 1 < argc)
+            {
+                limits.max_stack_depth =
+                    static_cast<uint32_t>(std::strtoul(argv[index + 1], nullptr, 10));
+                index += 2;
+            }
+            else if (arg == "--break" && index + 2 < argc)
+            {
+                const char *line_text = argv[index + 2];
+                char *end = nullptr;
+                unsigned long line = std::strtoul(line_text, &end, 10);
+                if (!end || *end != '\0' || line == 0)
+                {
+                    std::fprintf(stderr, "lucid_refhost: breakpoint line must be a positive integer\n");
+                    return 2;
+                }
+                breaks.emplace_back(argv[index + 1], static_cast<uint32_t>(line));
+                index += 3;
+            }
+            else if (arg == "--step" && index + 1 < argc)
+            {
+                lucid_step_mode step = LUCID_STEP_CONTINUE;
+                if (!parse_step(argv[index + 1], step))
+                {
+                    std::fprintf(stderr,
+                                 "lucid_refhost: step must be into, over, out, or continue\n");
+                    return 2;
+                }
+                steps.push_back(step);
+                index += 2;
+            }
+            else
+            {
+                break;
+            }
+        }
+        if (index >= argc)
+        {
+            std::fprintf(stderr,
+                         "usage: lucid_refhost <module.lux> debug [--fuel N] [--memory N] "
+                         "[--stack N] [--break <source> <line>]... [--step "
+                         "into|over|out|continue]... <export> [args...]\n");
+            return 2;
+        }
+        std::string export_name = argv[index++];
+        int arg_start = index;
+
+        Session session;
+        if (!session.open(path, false, &limits))
+        {
+            return 1;
+        }
+        lucid_export_info export_info;
+        if (!find_export(session.runtime, session.module, export_name, export_info))
+        {
+            std::fprintf(stderr, "lucid_refhost: unknown export '%s'\n", export_name.c_str());
+            return 1;
+        }
+        lucid_type_info function_info;
+        if (lucid_type_get_info(session.runtime, export_info.type, &function_info,
+                                &session.error) != LUCID_OK)
+        {
+            print_error(session.error);
+            return 1;
+        }
+        uint32_t provided = static_cast<uint32_t>(argc - arg_start);
+        if (provided != function_info.param_count)
+        {
+            std::fprintf(stderr,
+                         "lucid_refhost: export expects %u argument(s), got %u\n",
+                         function_info.param_count, provided);
+            return 1;
+        }
+        std::vector<lucid_value> args(provided);
+        for (uint32_t i = 0; i < provided; ++i)
+        {
+            lucid_type child{0};
+            if (lucid_type_get_child(session.runtime, export_info.type, i, &child,
+                                     &session.error) != LUCID_OK)
+            {
+                print_error(session.error);
+                return 1;
+            }
+            lucid_type_info child_info;
+            if (lucid_type_get_info(session.runtime, child, &child_info, &session.error) !=
+                LUCID_OK)
+            {
+                print_error(session.error);
+                return 1;
+            }
+            std::string parse_error;
+            if (!lucid_host::parse_typed_value(child_info.kind, argv[arg_start + i], args[i],
+                                               parse_error))
+            {
+                std::fprintf(stderr, "lucid_refhost: argument %u: %s\n", i, parse_error.c_str());
+                return 1;
+            }
+        }
+        for (const std::pair<std::string, uint32_t> &stop : breaks)
+        {
+            uint32_t id = 0;
+            if (lucid_debug_set_breakpoint(
+                    session.runtime, session.instance,
+                    lucid_str{stop.first.data(), stop.first.size()}, stop.second, &id,
+                    &session.error) != LUCID_OK)
+            {
+                print_error(session.error);
+                return 1;
+            }
+            std::printf("breakpoint %u %s:%u\n", id, stop.first.c_str(), stop.second);
+        }
+
+        lucid_run_outcome outcome = LUCID_RUN_DONE;
+        lucid_task task{0};
+        lucid_value result = lucid_value_none();
+        std::string qualified = str_std(export_info.name);
+        if (lucid_call(session.runtime, session.instance,
+                       lucid_str{qualified.data(), qualified.size()},
+                       args.empty() ? nullptr : args.data(), provided, fuel, &outcome, &task,
+                       &result, &session.error) != LUCID_OK)
+        {
+            print_error(session.error);
+            return 1;
+        }
+        bool failed = false;
+        print_stop(session.runtime, task, outcome, result, session.error, failed);
+        for (lucid_step_mode step : steps)
+        {
+            if (failed)
+            {
+                break;
+            }
+            if (task.token == 0)
+            {
+                std::fprintf(stderr, "lucid_refhost: no task to step\n");
+                return 1;
+            }
+            std::printf("step %s\n", step_name(step));
+            if (lucid_task_run(session.runtime, task, fuel, step, &outcome, &result,
+                               &session.error) != LUCID_OK)
+            {
+                print_error(session.error);
+                failed = true;
+                break;
+            }
+            print_stop(session.runtime, task, outcome, result, session.error, failed);
+        }
+        if (task.token != 0)
+        {
+            lucid_task_release(session.runtime, task, nullptr);
+        }
+        return failed ? 1 : 0;
+    }
 } // namespace
 
 int main(int argc, char **argv)
@@ -652,7 +1147,7 @@ int main(int argc, char **argv)
         std::fprintf(stderr,
                      "usage: lucid_refhost <module.lux> <command> [args]\n"
                      "commands: inspect, manifest, call, get-state, set-state, snapshot, "
-                     "restore\n");
+                     "restore, debug\n");
         return 2;
     }
     std::string path = argv[1];
@@ -707,6 +1202,10 @@ int main(int argc, char **argv)
             return 2;
         }
         return command_restore(path, argv[3]);
+    }
+    if (command == "debug")
+    {
+        return command_debug(path, argc - 3, argv + 3);
     }
     std::fprintf(stderr, "lucid_refhost: unknown command '%s'\n", command.c_str());
     return 2;

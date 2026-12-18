@@ -18,6 +18,12 @@ A call that executes `wait` returns `LUCID_RUN_SUSPENDED`, a task token, and a `
 
 A breakpoint is a source path and a 1-based line. It binds to the first instruction generated for that line. Hitting one returns `LUCID_RUN_PAUSED` and a task that can be inspected. Frame 0 is the innermost frame. Locals are the named parameters and variables live at that instruction. A module built with `--strip-locals` still reports the frame and source location, and local queries return `LUCID_ERR_DEBUG_UNAVAILABLE`. Step into, step over, and step out are accepted only while the task is paused. Continue from `wait` or from a pause runs until the next breakpoint, the next `wait`, or the return. Fuel and memory limits still apply while stepping. A class value, array, or map read from a paused local is a borrowed view; it cannot be passed back into a call, and it dies when the task resumes.
 
+`lucid_refhost` exposes the same operations with `debug`. The source string is the exact source path stored in the module (`inspect` lists those paths). Each `--break <source> <line>` is set before the call. Each `--step into|over|out|continue` resumes the paused or suspended task once. While paused, the command prints every frame from the inside out, each live local, and the fields of a class value, struct, array, tuple, or map.
+
+```
+lucid_refhost module.lux debug --break main.luc 3 --step over add 1 2
+```
+
 Fuel is per call or resume. Zero fuel runs no instruction, so a resume with zero fuel faults before the statement after `wait`. `LUCID_FUEL_UNLIMITED` disables the fuel check for that slice.
 
 `lucid_instance_get_state` and `lucid_instance_set_state` accept a bare or qualified field name. The field must be boundary-compatible, so an enum, optional, tuple, result, array, or map state returns `LUCID_ERR_UNSUPPORTED_TYPE`. Struct state can be read and written. A struct with the wrong word count is rejected.
