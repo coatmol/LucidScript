@@ -1,0 +1,26 @@
+---
+title: LucidScript
+slug: /
+---
+
+# LucidScript
+
+LucidScript is the language compiled by the `lucid` tool in this repository. A source file is a sequence of declarations. There is no executable module body: the host calls an exported function, and each instance has its own state.
+
+Build the compiler and runtime from the repository root:
+
+```
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config Debug
+```
+
+Then:
+
+```
+build\Debug\lucid.exe run program.luc Main
+build\Debug\lucid.exe emit-manifest program.luc
+```
+
+`lucid run` compiles `.luc` source or loads a `.lux` module, calls the named export (the first export when the name is omitted), and prints the result. `emit-manifest` prints manifest JSON and does not run the module.
+
+The pages here match the language that currently compiles and runs. Later design notes for classes, closures, module imports, handles, attributes, and `wait` are not part of this language yet.

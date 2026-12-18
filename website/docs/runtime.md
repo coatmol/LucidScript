@@ -1,0 +1,27 @@
+---
+title: Modules and runtime
+---
+
+# Modules and runtime
+
+A compiled module is a `.lux` file, format 1.0. The header names the module, a source hash, and either 9 or 10 sections. Sections cover strings, constants, code, lines, functions, state, imports, and exports. Section 10 is the type table. It is written only when the module has types beyond the five primitives, so a primitive module is unchanged from the original encoding.
+
+Constants of enums, structs, optionals, results, tuples, arrays, and maps are tagged payloads in the constant section. Primitive constants keep their original encoding.
+
+## Instances
+
+`lucid_runtime_create` owns modules, instances, snapshots, and type tokens. `lucid_module_load` verifies a module before it becomes a handle. `lucid_instance_create` copies state defaults and binds every extern. A missing import is an error. Limits are a memory cap and a maximum number of live call frames. Fuel is supplied per call. Zero means zero, not unlimited.
+
+`lucid_call` runs an export to completion. Arguments and results use the C value ABI: none, bool, int, float, string, and struct. Strings returned to the host stay valid until the next mutating call on that instance. A struct result carries the module's struct type token and its words.
+
+`lucid_instance_get_state` and `lucid_instance_set_state` accept a bare or qualified field name. The field must be boundary-compatible, so an enum, optional, tuple, result, array, or map state returns `LUCID_ERR_UNSUPPORTED_TYPE`. Struct state can be read and written. A struct with the wrong word count is rejected.
+
+`lucid_module_find_type` resolves a qualified name such as `main.Point`. `lucid_module_get_info` reports struct and enum counts.
+
+## Manifest
+
+`lucid emit-manifest` and `lucid_module_manifest_json` project the module to JSON with schema `lucid.manifest/1`. Primitive constants stay JSON null, booleans, numbers, and strings. Struct and enum constants, and the `structs` and `enums` arrays, use tagged records: a struct has `name`, `word_count`, and `fields` with `name`, `type`, and `word`; an enum has `name` and `members` with `name` and `ordinal`. Type descriptors include `optional`, `tuple`, `result`, `array`, `map`, `struct`, and `enum`.
+
+## Snapshots
+
+`lucid_snapshot_take` records every state field. Non-serializable fields, including every `Result`, are skipped and reported. The encoded form is `LUXS` 1.0. Primitive fields use the original type tags 0 through 4, so an older primitive snapshot still decodes. Composite fields are self-describing: optional, tuple, struct (qualified name and named fields), and enum (type name and member name). Restore matches qualified field names, checks the shape, and retags values to the destination module's type ids. A possibly inconsistent snapshot restores only when the host passes `LUCID_RESTORE_ALLOW_INCONSISTENT`.
