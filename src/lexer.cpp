@@ -116,6 +116,7 @@ namespace lucid
                     {"return", TokenKind::KwReturn},
                     {"pass", TokenKind::KwPass},
                     {"assert", TokenKind::KwAssert},
+                    {"wait", TokenKind::KwWait},
                     {"True", TokenKind::KwTrue},
                     {"False", TokenKind::KwFalse},
                     {"None", TokenKind::KwNone},
@@ -899,6 +900,8 @@ namespace lucid
             return "'lambda'";
         case TokenKind::KwAssert:
             return "'assert'";
+        case TokenKind::KwWait:
+            return "'wait'";
         case TokenKind::KwConst:
             return "'const'";
         case TokenKind::KwHandle:

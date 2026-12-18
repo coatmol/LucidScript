@@ -71,6 +71,7 @@ namespace lucid
         Return,
         Pass,
         Assert,
+        Wait,
         Assign,
         ExprStmt,
         ClassDef,

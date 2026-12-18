@@ -136,6 +136,7 @@ namespace lucid
         std::vector<Frame> frames;
         Value result;
         bool done = false;
+        bool suspended = false;
         MemoryBudget budget;
         std::uint64_t string_charges = 0;
         GcHeap heap;
@@ -160,6 +161,7 @@ namespace lucid
         std::uint64_t memory_limit = 0;
         std::uint64_t base_memory = 0;
         GcHeap *heap = nullptr;
+        const std::vector<const std::vector<Frame> *> *suspended_frames = nullptr;
     };
 
     lucid_status vm_start(const VmContext &context, std::uint32_t function_index,

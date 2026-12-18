@@ -237,7 +237,8 @@ namespace lucid
         CallMethod = 84,
         NewClosure = 85,
         CallValue = 86,
-        RenewCell = 87
+        RenewCell = 87,
+        Wait = 88
     };
 
     constexpr std::uint32_t kFunctionFlagCells = 1;

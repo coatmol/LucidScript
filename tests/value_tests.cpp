@@ -216,6 +216,7 @@ namespace
     void test_classes();
     void test_closures();
     void test_imports_and_handles();
+    void test_wait_and_tasks();
 
 } // namespace
 
@@ -302,6 +303,7 @@ int main()
     test_classes();
     test_closures();
     test_imports_and_handles();
+    test_wait_and_tasks();
     std::printf("value_tests passed\n");
     return 0;
 }
@@ -1907,6 +1909,268 @@ namespace
                        LUCID_OK, error);
         CHECK((field_info.flags & LUCID_SNAPSHOT_FIELD_SKIPPED) != 0);
         require_status(lucid_snapshot_release(runtime, snapshot, &error), LUCID_OK, error);
+        lucid_runtime_destroy(runtime);
+    }
+
+    void test_wait_and_tasks()
+    {
+        test::compile_fail("export Int bad()\n    return wait\nend\n");
+        lucid::Module module = test::compile_ok(
+            "state phase: Int = 0\n"
+            "class Box\n"
+            "    Int value = 0\n"
+            "    Void init(Int v)\n"
+            "        self.value = v\n"
+            "    end\n"
+            "    Int get()\n"
+            "        return self.value\n"
+            "    end\n"
+            "end\n"
+            "Int inner()\n"
+            "    wait\n"
+            "    return 1\n"
+            "end\n"
+            "export Int outer()\n"
+            "    return inner() + 1\n"
+            "end\n"
+            "export Int work()\n"
+            "    phase = 1\n"
+            "    wait\n"
+            "    phase = 2\n"
+            "    return phase\n"
+            "end\n"
+            "export Int read()\n"
+            "    return phase\n"
+            "end\n"
+            "export Int first()\n"
+            "    phase = 1\n"
+            "    wait\n"
+            "    return phase\n"
+            "end\n"
+            "export Int second()\n"
+            "    phase = phase + 10\n"
+            "    wait\n"
+            "    return phase\n"
+            "end\n"
+            "export Int hold()\n"
+            "    Box box = Box(7)\n"
+            "    wait\n"
+            "    return box.get()\n"
+            "end\n"
+            "export Int poke()\n"
+            "    return 1\n"
+            "end\n"
+            "export Int tick()\n"
+            "    wait\n"
+            "    return 1\n"
+            "end\n"
+            "export Int twice()\n"
+            "    wait\n"
+            "    wait\n"
+            "    return 3\n"
+            "end\n");
+        bool saw_wait = false;
+        for (const lucid::Instruction &ins : module.code)
+        {
+            if (ins.op == lucid::Op::Wait)
+            {
+                saw_wait = true;
+            }
+        }
+        CHECK(saw_wait);
+        std::string verify_error;
+        CHECK(lucid::verify_module(module, lucid::ModuleLimits{}, verify_error));
+
+        std::vector<std::uint8_t> bytes = lucid::write_module(module);
+        lucid::Module loaded = test::load_ok(bytes);
+        CHECK(lucid::verify_module(loaded, lucid::ModuleLimits{}, verify_error));
+
+        lucid_error error;
+        std::memset(&error, 0, sizeof(error));
+        lucid_runtime *runtime = nullptr;
+        require_status(lucid_runtime_create(&runtime, &error), LUCID_OK, error);
+        lucid_module loaded_mod;
+        loaded_mod.token = 0;
+        require_status(lucid_module_load(runtime, bytes.data(), bytes.size(), &loaded_mod, &error),
+                       LUCID_OK, error);
+
+        auto make_instance = [&]() {
+            lucid_instance instance;
+            instance.token = 0;
+            require_status(
+                lucid_instance_create(runtime, loaded_mod, nullptr, nullptr, 0, &instance, &error),
+                LUCID_OK, error);
+            return instance;
+        };
+        auto call_export = [&](lucid_instance instance, const char *name, std::uint64_t fuel,
+                               lucid_run_outcome *outcome, lucid_task *task, lucid_value *result) {
+            return lucid_call(runtime, instance, lucid_str_from_cstr(name), nullptr, 0, fuel,
+                              outcome, task, result, &error);
+        };
+
+        lucid_instance nested = make_instance();
+        lucid_run_outcome outcome = LUCID_RUN_DONE;
+        lucid_task task;
+        task.token = 0;
+        lucid_value result = lucid_value_none();
+        require_status(call_export(nested, "outer", LUCID_FUEL_UNLIMITED, &outcome, &task, &result),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_SUSPENDED);
+        CHECK(result.kind == LUCID_VALUE_NONE);
+        CHECK(task.token != 0);
+        require_status(lucid_task_run(runtime, task, LUCID_FUEL_UNLIMITED, LUCID_STEP_CONTINUE,
+                                      &outcome, &result, &error),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_DONE);
+        CHECK(result.kind == LUCID_VALUE_INT);
+        CHECK_EQ(result.as.integer, 2);
+        require_status(lucid_task_release(runtime, task, &error), LUCID_OK, error);
+        require_status(lucid_task_run(runtime, task, LUCID_FUEL_UNLIMITED, LUCID_STEP_CONTINUE,
+                                      &outcome, &result, &error),
+                       LUCID_ERR_BAD_HANDLE, error);
+
+        lucid_instance worker = make_instance();
+        task.token = 0;
+        require_status(call_export(worker, "work", LUCID_FUEL_UNLIMITED, &outcome, &task, &result),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_SUSPENDED);
+        lucid_instance_info info;
+        std::memset(&info, 0, sizeof(info));
+        require_status(lucid_instance_get_info(runtime, worker, &info, &error), LUCID_OK, error);
+        CHECK_EQ(info.task_count, 1u);
+        outcome = LUCID_RUN_DONE;
+        result = lucid_value_none();
+        lucid_task ignored;
+        ignored.token = 0;
+        require_status(call_export(worker, "read", LUCID_FUEL_UNLIMITED, &outcome, &ignored, &result),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_DONE);
+        CHECK_EQ(result.as.integer, 1);
+        lucid_snapshot snapshot;
+        snapshot.token = 0;
+        require_status(lucid_snapshot_take(runtime, worker, &snapshot, nullptr, &error), LUCID_OK,
+                       error);
+        lucid_data_value field;
+        std::memset(&field, 0, sizeof(field));
+        require_status(lucid_snapshot_read_field_by_name(runtime, snapshot,
+                                                         lucid_str_from_cstr("main.phase"), &field,
+                                                         &error),
+                       LUCID_OK, error);
+        CHECK(field.kind == LUCID_DATA_INT);
+        CHECK_EQ(field.as.integer, 1);
+        std::uint32_t field_count = 0;
+        require_status(lucid_snapshot_field_count(runtime, snapshot, &field_count, &error),
+                       LUCID_OK, error);
+        CHECK_EQ(field_count, 1u);
+        require_status(lucid_snapshot_release(runtime, snapshot, &error), LUCID_OK, error);
+        require_status(lucid_task_run(runtime, task, LUCID_FUEL_UNLIMITED, LUCID_STEP_INTO,
+                                      &outcome, &result, &error),
+                       LUCID_ERR_INVALID_ARGUMENT, error);
+        require_status(lucid_task_run(runtime, task, LUCID_FUEL_UNLIMITED, LUCID_STEP_CONTINUE,
+                                      &outcome, &result, &error),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_DONE);
+        CHECK_EQ(result.as.integer, 2);
+        require_status(lucid_instance_get_info(runtime, worker, &info, &error), LUCID_OK, error);
+        CHECK_EQ(info.task_count, 1u);
+        require_status(lucid_task_release(runtime, task, &error), LUCID_OK, error);
+        require_status(lucid_instance_get_info(runtime, worker, &info, &error), LUCID_OK, error);
+        CHECK_EQ(info.task_count, 0u);
+
+        lucid_instance pair = make_instance();
+        lucid_task first_task;
+        first_task.token = 0;
+        lucid_task second_task;
+        second_task.token = 0;
+        require_status(
+            call_export(pair, "first", LUCID_FUEL_UNLIMITED, &outcome, &first_task, &result),
+            LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_SUSPENDED);
+        require_status(
+            call_export(pair, "second", LUCID_FUEL_UNLIMITED, &outcome, &second_task, &result),
+            LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_SUSPENDED);
+        CHECK(first_task.token != second_task.token);
+        require_status(lucid_instance_get_info(runtime, pair, &info, &error), LUCID_OK, error);
+        CHECK_EQ(info.task_count, 2u);
+        require_status(lucid_task_run(runtime, first_task, LUCID_FUEL_UNLIMITED, LUCID_STEP_CONTINUE,
+                                      &outcome, &result, &error),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_DONE);
+        CHECK_EQ(result.as.integer, 11);
+        require_status(lucid_task_run(runtime, second_task, LUCID_FUEL_UNLIMITED,
+                                      LUCID_STEP_CONTINUE, &outcome, &result, &error),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_DONE);
+        CHECK_EQ(result.as.integer, 11);
+        require_status(lucid_task_release(runtime, first_task, &error), LUCID_OK, error);
+        require_status(lucid_task_release(runtime, second_task, &error), LUCID_OK, error);
+
+        lucid_instance holder = make_instance();
+        task.token = 0;
+        require_status(call_export(holder, "hold", LUCID_FUEL_UNLIMITED, &outcome, &task, &result),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_SUSPENDED);
+        require_status(call_export(holder, "poke", LUCID_FUEL_UNLIMITED, &outcome, &ignored, &result),
+                       LUCID_OK, error);
+        CHECK_EQ(result.as.integer, 1);
+        require_status(lucid_task_run(runtime, task, LUCID_FUEL_UNLIMITED, LUCID_STEP_CONTINUE,
+                                      &outcome, &result, &error),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_DONE);
+        CHECK_EQ(result.as.integer, 7);
+        require_status(lucid_task_release(runtime, task, &error), LUCID_OK, error);
+
+        lucid_instance fuel_instance = make_instance();
+        task.token = 0;
+        require_status(call_export(fuel_instance, "tick", 1, &outcome, &task, &result), LUCID_OK,
+                       error);
+        CHECK(outcome == LUCID_RUN_SUSPENDED);
+        require_status(lucid_task_run(runtime, task, 0, LUCID_STEP_CONTINUE, &outcome, &result,
+                                      &error),
+                       LUCID_ERR_LIMIT_FUEL, error);
+        require_status(lucid_instance_get_info(runtime, fuel_instance, &info, &error), LUCID_OK,
+                       error);
+        CHECK((info.flags & LUCID_INSTANCE_POISONED) != 0);
+        CHECK_EQ(info.task_count, 0u);
+        require_status(call_export(fuel_instance, "read", LUCID_FUEL_UNLIMITED, &outcome, &ignored,
+                                   &result),
+                       LUCID_ERR_POISONED, error);
+
+        lucid_instance again = make_instance();
+        task.token = 0;
+        std::uint64_t token = 0;
+        require_status(call_export(again, "twice", LUCID_FUEL_UNLIMITED, &outcome, &task, &result),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_SUSPENDED);
+        token = task.token;
+        require_status(lucid_task_run(runtime, task, LUCID_FUEL_UNLIMITED, LUCID_STEP_CONTINUE,
+                                      &outcome, &result, &error),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_SUSPENDED);
+        CHECK_EQ(task.token, token);
+        require_status(lucid_task_run(runtime, task, LUCID_FUEL_UNLIMITED, LUCID_STEP_CONTINUE,
+                                      &outcome, &result, &error),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_DONE);
+        CHECK_EQ(result.as.integer, 3);
+        require_status(lucid_task_run(runtime, task, LUCID_FUEL_UNLIMITED, LUCID_STEP_CONTINUE,
+                                      &outcome, &result, &error),
+                       LUCID_ERR_INVALID_ARGUMENT, error);
+        require_status(lucid_task_release(runtime, task, &error), LUCID_OK, error);
+
+        lucid_instance abandoned = make_instance();
+        task.token = 0;
+        require_status(
+            call_export(abandoned, "tick", LUCID_FUEL_UNLIMITED, &outcome, &task, &result),
+            LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_SUSPENDED);
+        require_status(lucid_instance_destroy(runtime, abandoned, &error), LUCID_OK, error);
+        require_status(lucid_task_run(runtime, task, LUCID_FUEL_UNLIMITED, LUCID_STEP_CONTINUE,
+                                      &outcome, &result, &error),
+                       LUCID_ERR_BAD_HANDLE, error);
+        require_status(lucid_task_release(runtime, task, &error), LUCID_ERR_BAD_HANDLE, error);
+
         lucid_runtime_destroy(runtime);
     }
 }

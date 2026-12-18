@@ -83,6 +83,7 @@ namespace lucid
             tag = allocate_runtime_tag();
             modules.init(tag);
             instances.init(tag);
+            tasks.init(tag);
             snapshots.init(tag);
             reports.init(tag);
             types.init(tag);
@@ -232,6 +233,12 @@ namespace lucid
         {
             std::lock_guard<std::mutex> lock(mutex);
             return instances.get(token);
+        }
+
+        std::shared_ptr<TaskData> Runtime::get_task(std::uint64_t token)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return tasks.get(token);
         }
 
         std::shared_ptr<SnapshotData> Runtime::get_snapshot(std::uint64_t token)
@@ -665,6 +672,26 @@ namespace lucid
                     }
                     total += size;
                 }
+            }
+            for (const std::shared_ptr<TaskData> &task : instance.tasks)
+            {
+                if (!task)
+                {
+                    continue;
+                }
+                for (const Frame &frame : task->execution.frames)
+                {
+                    if (total > std::numeric_limits<std::uint64_t>::max() - frame.charged)
+                    {
+                        return std::numeric_limits<std::uint64_t>::max();
+                    }
+                    total += frame.charged;
+                }
+                if (total > std::numeric_limits<std::uint64_t>::max() - task->execution.string_charges)
+                {
+                    return std::numeric_limits<std::uint64_t>::max();
+                }
+                total += task->execution.string_charges;
             }
             return total;
         }

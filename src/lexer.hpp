@@ -38,6 +38,7 @@ namespace lucid
         KwReturn,
         KwPass,
         KwAssert,
+        KwWait,
         KwTrue,
         KwFalse,
         KwNone,

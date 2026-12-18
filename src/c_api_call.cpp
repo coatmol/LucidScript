@@ -1,7 +1,10 @@
 #include "runtime.hpp"
 
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <new>
+#include <vector>
 
 using namespace lucid;
 using namespace lucid::rt;
@@ -29,6 +32,78 @@ namespace
         default:
             return false;
         }
+    }
+
+    void suspended_frame_list(const InstanceData &data,
+                              std::vector<const std::vector<Frame> *> &frames)
+    {
+        frames.clear();
+        frames.reserve(data.tasks.size());
+        for (const std::shared_ptr<TaskData> &task : data.tasks)
+        {
+            if (task)
+            {
+                frames.push_back(&task->execution.frames);
+            }
+        }
+    }
+
+    void drop_task(Runtime *runtime, const std::shared_ptr<TaskData> &task)
+    {
+        if (!task)
+        {
+            return;
+        }
+        InstanceData *instance = task->instance;
+        task->instance = nullptr;
+        if (instance)
+        {
+            std::vector<std::shared_ptr<TaskData>> &tasks = instance->tasks;
+            for (auto it = tasks.begin(); it != tasks.end(); ++it)
+            {
+                if (it->get() == task.get())
+                {
+                    tasks.erase(it);
+                    break;
+                }
+            }
+        }
+        std::uint64_t token = task->token;
+        task->token = 0;
+        if (token != 0)
+        {
+            std::lock_guard<std::mutex> lock(runtime->mutex);
+            runtime->tasks.release(token);
+        }
+    }
+
+    void publish_result(InstanceData *data, Value &result, lucid_value *out_result)
+    {
+        if (result.type == TypeKind::String)
+        {
+            data->last_result_string = std::move(result.string);
+            out_result->kind = LUCID_VALUE_STRING;
+            out_result->as.string.data = data->last_result_string.data();
+            out_result->as.string.length = data->last_result_string.size();
+            return;
+        }
+        fill_value(data->module.get(), result, nullptr, out_result);
+    }
+
+    void account_suspended(InstanceData *data, VmExecution &execution)
+    {
+        std::uint64_t used = instance_memory_bytes(*data);
+        std::uint64_t heap = data->heap.used;
+        if (used > std::numeric_limits<std::uint64_t>::max() - heap)
+        {
+            used = std::numeric_limits<std::uint64_t>::max();
+        }
+        else
+        {
+            used += heap;
+        }
+        execution.budget.limit = data->limits.memory_bytes;
+        execution.budget.used = used;
     }
 } // namespace
 
@@ -109,6 +184,8 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
     }
 
     data->last_result_string.clear();
+    std::vector<const std::vector<Frame> *> suspended;
+    suspended_frame_list(*data, suspended);
     VmContext context;
     context.module = &mod;
     context.state = &data->state;
@@ -121,6 +198,7 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
     context.memory_limit = data->limits.memory_bytes;
     context.base_memory = instance_memory_bytes(*data);
     context.heap = &data->heap;
+    context.suspended_frames = &suspended;
 
     VmExecution execution;
     VmError vm_error;
@@ -145,21 +223,39 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
         }
         return status;
     }
+    if (execution.suspended)
+    {
+        try
+        {
+            auto task = std::make_shared<TaskData>();
+            task->instance = data.get();
+            task->execution = std::move(execution);
+            data->tasks.push_back(task);
+            std::uint64_t token = 0;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex);
+                token = self->tasks.create(task);
+            }
+            if (token == 0)
+            {
+                data->tasks.pop_back();
+                return fail(error, LUCID_ERR_OUT_OF_HOST_MEMORY, "task table is full");
+            }
+            task->token = token;
+            *out_outcome = LUCID_RUN_SUSPENDED;
+            out_task->token = token;
+            *out_result = lucid_value_none();
+            return LUCID_OK;
+        }
+        catch (const std::bad_alloc &)
+        {
+            return fail(error, LUCID_ERR_OUT_OF_HOST_MEMORY, "failed to suspend task");
+        }
+    }
 
     *out_outcome = LUCID_RUN_DONE;
     out_task->token = 0;
-    Value &result = execution.result;
-    if (result.type == TypeKind::String)
-    {
-        data->last_result_string = std::move(result.string);
-        out_result->kind = LUCID_VALUE_STRING;
-        out_result->as.string.data = data->last_result_string.data();
-        out_result->as.string.length = data->last_result_string.size();
-    }
-    else
-    {
-        fill_value(data->module.get(), result, nullptr, out_result);
-    }
+    publish_result(data.get(), execution.result, out_result);
     return LUCID_OK;
 }
 
@@ -171,8 +267,6 @@ extern "C" lucid_status lucid_task_run(lucid_runtime *runtime,
                                        lucid_value *out_result,
                                        lucid_error *error)
 {
-    (void)fuel;
-    (void)step;
     clear_error_obj(error);
     if (!runtime || !out_outcome || !out_result)
     {
@@ -180,11 +274,85 @@ extern "C" lucid_status lucid_task_run(lucid_runtime *runtime,
     }
     *out_outcome = LUCID_RUN_DONE;
     *out_result = lucid_value_none();
-    if (task.token == 0)
+    Runtime *self = reinterpret_cast<Runtime *>(runtime);
+    auto task_data = self->get_task(task.token);
+    if (!task_data || !task_data->instance)
     {
         return fail(error, LUCID_ERR_BAD_HANDLE, "task token is not valid");
     }
-    return fail(error, LUCID_ERR_BAD_HANDLE, "task token is not valid");
+    if (step != LUCID_STEP_CONTINUE)
+    {
+        return fail(error, LUCID_ERR_INVALID_ARGUMENT, "step mode requires a paused task");
+    }
+    InstanceData *data = task_data->instance;
+    if (task_data->finished)
+    {
+        return fail(error, LUCID_ERR_INVALID_ARGUMENT, "task has finished");
+    }
+    if (data->poisoned)
+    {
+        return fail(error, LUCID_ERR_POISONED, "instance is poisoned");
+    }
+    BusyGuard guard(data);
+    if (!guard.ok())
+    {
+        return fail(error, LUCID_ERR_BUSY, "instance is already executing");
+    }
+    if (!task_data->instance || data->poisoned)
+    {
+        if (!task_data->instance)
+        {
+            return fail(error, LUCID_ERR_BAD_HANDLE, "task token is not valid");
+        }
+        return fail(error, LUCID_ERR_POISONED, "instance is poisoned");
+    }
+
+    data->last_result_string.clear();
+    std::vector<const std::vector<Frame> *> suspended;
+    suspended_frame_list(*data, suspended);
+    account_suspended(data, task_data->execution);
+    VmContext context;
+    context.module = &data->module->module;
+    context.state = &data->state;
+    HostBridge bridge;
+    bridge.instance = data;
+    bridge.module = &data->module->module;
+    context.callbacks.context = &bridge;
+    context.callbacks.call_host = host_bridge_call;
+    context.max_stack_depth = data->limits.max_stack_depth;
+    context.memory_limit = data->limits.memory_bytes;
+    context.base_memory = instance_memory_bytes(*data);
+    context.heap = &data->heap;
+    context.suspended_frames = &suspended;
+
+    VmError vm_error;
+    lucid_status status = vm_run(context, task_data->execution, fuel, vm_error);
+    if (status != LUCID_OK)
+    {
+        if (status_is_trap(status))
+        {
+            data->poisoned = true;
+        }
+        drop_task(self, task_data);
+        *out_result = lucid_value_none();
+        fill_error_obj(error, status, vm_error.message, vm_error.source, vm_error.line,
+                       vm_error.column, &vm_error);
+        if (error)
+        {
+            error->status = status;
+        }
+        return status;
+    }
+    if (task_data->execution.suspended)
+    {
+        *out_outcome = LUCID_RUN_SUSPENDED;
+        *out_result = lucid_value_none();
+        return LUCID_OK;
+    }
+    task_data->finished = true;
+    *out_outcome = LUCID_RUN_DONE;
+    publish_result(data, task_data->execution.result, out_result);
+    return LUCID_OK;
 }
 
 extern "C" lucid_status lucid_task_release(lucid_runtime *runtime,
@@ -196,9 +364,23 @@ extern "C" lucid_status lucid_task_release(lucid_runtime *runtime,
     {
         return fail(error, LUCID_ERR_INVALID_ARGUMENT, "runtime must not be null");
     }
-    if (task.token == 0)
+    Runtime *self = reinterpret_cast<Runtime *>(runtime);
+    auto task_data = self->get_task(task.token);
+    if (!task_data || task_data->token == 0)
     {
         return fail(error, LUCID_ERR_BAD_HANDLE, "task token is not valid");
     }
-    return fail(error, LUCID_ERR_BAD_HANDLE, "task token is not valid");
+    InstanceData *instance = task_data->instance;
+    if (instance)
+    {
+        BusyGuard guard(instance);
+        if (!guard.ok())
+        {
+            return fail(error, LUCID_ERR_BUSY, "instance is already executing");
+        }
+        drop_task(self, task_data);
+        return LUCID_OK;
+    }
+    drop_task(self, task_data);
+    return LUCID_OK;
 }

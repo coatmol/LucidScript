@@ -2952,41 +2952,49 @@ namespace lucid
                                 return;
                             }
                             receiver = infer_expr(*member.children[0]);
-                            if (!(is_class_type(module, receiver) && member.text != "len" &&
-                                  member.text != "push" && member.text != "get"))
+                            const bool collection_method =
+                                (member.text == "len" && expr.children.size() == 1 &&
+                                 (is_array_type(receiver) || is_map_type(receiver) ||
+                                  receiver == TypeKind::String)) ||
+                                (member.text == "push" && is_array_type(receiver) &&
+                                 expr.children.size() == 2) ||
+                                (member.text == "get" && is_map_type(receiver) &&
+                                 expr.children.size() == 2);
+                            if (collection_method || !is_class_type(module, receiver))
                             {
                                 compile_expr(*member.children[0], true, receiver);
                             }
-                        }
-                        if (member.text == "len")
-                        {
-                            if (receiver == TypeKind::String)
+                            if (member.text == "len" && collection_method)
                             {
-                                emit(Op::StringLen, 0, 0, 0, expr.line, expr.column);
+                                if (receiver == TypeKind::String)
+                                {
+                                    emit(Op::StringLen, 0, 0, 0, expr.line, expr.column);
+                                }
+                                else
+                                {
+                                    emit(is_array_type(receiver) ? Op::ArrayLen : Op::MapLen, 0, 0,
+                                         receiver.value, expr.line, expr.column);
+                                }
+                                return;
                             }
-                            else
+                            if (member.text == "push" && collection_method)
                             {
-                                emit(is_array_type(receiver) ? Op::ArrayLen : Op::MapLen, 0, 0,
+                                compile_expr(*expr.children[1], true, array_element(receiver));
+                                emit(Op::ArrayPush, 0, 0, receiver.value, expr.line, expr.column);
+                                std::uint32_t none_const = add_constant(ConstantValue::none_value());
+                                emit(Op::PushConst, 0, 0, none_const, expr.line, expr.column);
+                                return;
+                            }
+                            if (member.text == "get" && collection_method)
+                            {
+                                TypeId optional = TypeKind::None;
+                                intern_optional(map_value(receiver), optional, expr.line,
+                                                expr.column);
+                                compile_expr(*expr.children[1], true, map_key(receiver));
+                                emit(Op::MapGetOpt, 0, static_cast<std::uint16_t>(optional.value),
                                      receiver.value, expr.line, expr.column);
+                                return;
                             }
-                            return;
-                        }
-                        if (member.text == "push")
-                        {
-                            compile_expr(*expr.children[1], true, array_element(receiver));
-                            emit(Op::ArrayPush, 0, 0, receiver.value, expr.line, expr.column);
-                            std::uint32_t none_const = add_constant(ConstantValue::none_value());
-                            emit(Op::PushConst, 0, 0, none_const, expr.line, expr.column);
-                            return;
-                        }
-                        if (member.text == "get")
-                        {
-                            TypeId optional = TypeKind::None;
-                            intern_optional(map_value(receiver), optional, expr.line, expr.column);
-                            compile_expr(*expr.children[1], true, map_key(receiver));
-                            emit(Op::MapGetOpt, 0, static_cast<std::uint16_t>(optional.value),
-                                 receiver.value, expr.line, expr.column);
-                            return;
                         }
                         if (is_class_type(module, receiver) ||
                             (member.children.size() == 1 &&
@@ -3126,6 +3134,9 @@ namespace lucid
                 switch (stmt.kind)
                 {
                 case StmtKind::Pass:
+                    return true;
+                case StmtKind::Wait:
+                    emit(Op::Wait, 0, 0, 0, stmt.line, stmt.column);
                     return true;
                 case StmtKind::Assert:
                 {

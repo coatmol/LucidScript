@@ -156,6 +156,21 @@ extern "C" lucid_status lucid_instance_destroy(lucid_runtime *runtime,
     bool released = false;
     {
         std::lock_guard<std::mutex> lock(self->mutex);
+        std::vector<std::shared_ptr<TaskData>> pending = std::move(data->tasks);
+        for (std::shared_ptr<TaskData> &task : pending)
+        {
+            if (!task)
+            {
+                continue;
+            }
+            std::uint64_t token = task->token;
+            task->instance = nullptr;
+            task->token = 0;
+            if (token != 0)
+            {
+                self->tasks.release(token);
+            }
+        }
         released = self->instances.release(instance.token);
     }
     data->busy.store(false);
@@ -184,7 +199,9 @@ extern "C" lucid_status lucid_instance_get_info(lucid_runtime *runtime,
     }
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->flags = data->poisoned ? static_cast<uint32_t>(LUCID_INSTANCE_POISONED) : 0u;
-    out_info->task_count = 0;
+    out_info->task_count = data->tasks.size() > 0xffffffffu
+                               ? 0xffffffffu
+                               : static_cast<uint32_t>(data->tasks.size());
     return LUCID_OK;
 }
 

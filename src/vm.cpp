@@ -430,8 +430,7 @@ namespace lucid
                     note(value);
                 }
             }
-            for (const Frame &frame : execution.frames)
-            {
+            auto note_frame = [&](const Frame &frame) {
                 for (const Value &value : frame.locals)
                 {
                     note(value);
@@ -451,6 +450,24 @@ namespace lucid
                     {
                         object.marked = true;
                         work.push_back(cell);
+                    }
+                }
+            };
+            for (const Frame &frame : execution.frames)
+            {
+                note_frame(frame);
+            }
+            if (context.suspended_frames)
+            {
+                for (const std::vector<Frame> *frames : *context.suspended_frames)
+                {
+                    if (!frames)
+                    {
+                        continue;
+                    }
+                    for (const Frame &frame : *frames)
+                    {
+                        note_frame(frame);
                     }
                 }
             }
@@ -1052,6 +1069,7 @@ namespace lucid
     lucid_status vm_run(const VmContext &context, VmExecution &execution, std::uint64_t fuel,
                         VmError &error)
     {
+        execution.suspended = false;
         if (execution.done)
         {
             return LUCID_OK;
@@ -1100,6 +1118,15 @@ namespace lucid
             case Op::Nop:
                 ++frame.ip;
                 break;
+            case Op::Wait:
+                if (ins.a != 0 || ins.b != 0)
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "Wait has a reserved operand",
+                                error);
+                }
+                ++frame.ip;
+                execution.suspended = true;
+                return LUCID_OK;
             case Op::PushConst:
             {
                 if (ins.b >= module.constants.size())

@@ -3021,6 +3021,14 @@ namespace lucid
                     }
                     break;
                 }
+                case Op::Wait:
+                {
+                    if (ins.a != 0 || ins.b != 0)
+                    {
+                        return fail("Wait has a reserved operand");
+                    }
+                    break;
+                }
                 case Op::RenewCell:
                 {
                     if (ins.b != 0 || ins.a >= fn.locals.size())

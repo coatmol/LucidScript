@@ -1385,6 +1385,21 @@ namespace lucid
                     advance();
                     return parse_for(token);
                 }
+                if (token.kind == TokenKind::KwWait)
+                {
+                    advance();
+                    auto stmt = std::make_unique<Stmt>();
+                    stmt->kind = StmtKind::Wait;
+                    stmt->line = token.line;
+                    stmt->column = token.column;
+                    stmt->start = static_cast<std::uint32_t>(token.start);
+                    if (!expect_newline())
+                    {
+                        return nullptr;
+                    }
+                    stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                    return stmt;
+                }
                 if (token.kind == TokenKind::KwAssert)
                 {
                     advance();

@@ -210,6 +210,16 @@ namespace lucid
             void *context = nullptr;
         };
 
+        struct InstanceData;
+
+        struct TaskData
+        {
+            InstanceData *instance = nullptr;
+            VmExecution execution;
+            std::uint64_t token = 0;
+            bool finished = false;
+        };
+
         struct InstanceData
         {
             std::shared_ptr<ModuleData> module;
@@ -221,6 +231,7 @@ namespace lucid
             std::atomic<bool> busy{false};
             std::uint64_t base_bytes = 0;
             std::string last_result_string;
+            std::vector<std::shared_ptr<TaskData>> tasks;
         };
 
         struct SnapshotField
@@ -261,6 +272,7 @@ namespace lucid
             std::uint64_t tag = 0;
             TokenTable<ModuleData> modules;
             TokenTable<InstanceData> instances;
+            TokenTable<TaskData> tasks;
             TokenTable<SnapshotData> snapshots;
             TokenTable<ReportData> reports;
             TokenTable<TypeDesc> types;
@@ -279,6 +291,7 @@ namespace lucid
 
             std::shared_ptr<ModuleData> get_module(std::uint64_t token);
             std::shared_ptr<InstanceData> get_instance(std::uint64_t token);
+            std::shared_ptr<TaskData> get_task(std::uint64_t token);
             std::shared_ptr<SnapshotData> get_snapshot(std::uint64_t token);
             std::shared_ptr<ReportData> get_report(std::uint64_t token);
 

@@ -265,6 +265,8 @@ namespace lucid
             return "CallValue";
         case Op::RenewCell:
             return "RenewCell";
+        case Op::Wait:
+            return "Wait";
         }
         return "<invalid>";
     }
@@ -320,6 +322,8 @@ namespace lucid
         case Op::CallValue:
         case Op::RenewCell:
             return true;
+        case Op::Wait:
+            return false;
         default:
             return false;
         }
