@@ -2526,20 +2526,6 @@ namespace lucid
                     TypeId element = is_array_type(collection) ? array_element(collection)
                                                                : map_key(collection);
                     TypeId second = is_map_type(collection) ? map_value(collection) : TypeKind::Int;
-                    if (stmt.names.size() == 1)
-                    {
-                        locals[stmt.names[0]] = LocalSlot{0, element};
-                    }
-                    else if (is_array_type(collection))
-                    {
-                        locals[stmt.names[0]] = LocalSlot{0, TypeKind::Int};
-                        locals[stmt.names[1]] = LocalSlot{0, element};
-                    }
-                    else
-                    {
-                        locals[stmt.names[0]] = LocalSlot{0, element};
-                        locals[stmt.names[1]] = LocalSlot{0, second};
-                    }
                     auto bind = [&](const std::string &name, TypeId type, std::uint32_t slot) {
                         locals[name] = LocalSlot{slot, type};
                     };
