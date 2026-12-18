@@ -1,27 +1,34 @@
 ---
-title: Errors
+title: Troubleshooting
 ---
 
-# Errors
+# Troubleshooting
 
-Expected absence and expected failure are values. Faults are traps. A trap poisons the instance: later calls return `LUCID_ERR_POISONED` until the instance is destroyed. A snapshot can still be taken from a poisoned instance; it is marked possibly inconsistent.
+Start with `lucid check ./file.luc`. It checks source without running it. Text diagnostics point to a source location and can include a suggested edit. `--json` adds machine-readable spans and diagnostic codes for tools. Syntax recovery may report more than one problem; fix the first syntax error and recheck before working through the rest.
 
-| Situation | Status |
-| --- | --- |
-| Array or string index out of range, or a negative index | `LUCID_ERR_TRAP_INDEX` |
-| `map[key]` when the key is absent | `LUCID_ERR_TRAP_MISSING_KEY` |
-| `!` on `None` or on `Err` | `LUCID_ERR_TRAP_OPTIONAL` |
-| Integer overflow, or `INT64_MIN // -1` | `LUCID_ERR_TRAP_OVERFLOW` |
-| Integer division or remainder by zero | `LUCID_ERR_TRAP_DIV_ZERO` |
-| Instruction fuel exhausted | `LUCID_ERR_LIMIT_FUEL` |
-| Instance memory limit exceeded | `LUCID_ERR_LIMIT_MEMORY` |
-| Call stack deeper than the limit | `LUCID_ERR_LIMIT_STACK` |
-| `assert` condition is false | `LUCID_ERR_TRAP_ASSERT` |
+## Source does not compile
 
-Float division by zero is not a trap. It follows IEEE-754.
+- **`state-syntax`:** replace `state count: Int = 0` with `Int count = 0` at file scope. Keep `state.count` if you use it to qualify a reference.
+- **Cannot find a module:** check the spelling and filename (`import util` expects `util.luc`). Run `lucid check ./file.luc` with the directory component, or set `--source-root DIR` when building. An import cycle needs to be broken in the source files.
+- **Type mismatch:** conditions need `Bool`; `if count then` should test something such as `if count > 0 then`. Use a float literal like `2.0` in float arithmetic. For a `T?`, use a narrowing check or fallback to get a `T`.
+- **Type not allowed on an export or extern:** keep the value inside the script, and change the signature to use a [host-compatible type](./runtime.md#what-crosses-the-host-boundary).
+- **Missing return:** ensure all paths in a non-`Void` function return a value of its declared type.
 
-A compile diagnostic has a stable code, a source span, and, when the fix is mechanical, a suggestion. The parser keeps going after a bad declaration, statement, or block, so one function can report every independent syntax error in that check. Semantic type errors still stop at the first one. The compiler underlines the line and prints the replacement. `lucid check --previous-manifest old.json` reports `missing-formerly` when a state field was renamed and the new field has no `@formerly` for the old name. Close names, an `Int` used where a `Float` is required, an optional used as its inner type, a non-`Bool` condition, a missing return, a missing colon, a missing field default, and `wait` used as a value each carry that kind of suggestion.
+## The CLI cannot call an export
 
-Compile-time diagnostics name the construct that is wrong: an unknown type, a struct over 8 words, a struct cycle, a non-boundary export or extern, a reserved constructor name, a map key type that is not `Int`, `Bool`, `String`, or an enum, a `?` whose enclosing function does not return a result with the same error type, a private field read, an override that changes a signature, a subclass `init` that uses `self` before `super().init`, a lambda with no expected function type, a missing or cyclic import, a use of a name another module did not export, and ordering of handle values.
+- **Unknown export or no exports:** choose an `export` function in the root file; a function exported by an imported file is not itself a host entry point. Inspect the [manifest](./cli.md#inspect-a-manifest) to see the callable exports.
+- **Wrong argument count or type:** use the named export followed by all arguments in order. CLI arguments use shell syntax, not source literals. For example, `true` works on the CLI, while the source examples use `True`.
+- **Unbound import:** the script declares an `extern` the generic CLI host cannot supply. Bind it in your [embedding application](./runtime.md#host-functions-and-handles) or use a script that doesn't depend on it.
 
-`assert False` is an ordinary trap and poisons the instance. There is no `try`. Traps are reported to the host with the source line of the faulting instruction when debug info is present. Running out of fuel while resuming a task is the same fuel trap: the instance is poisoned and the task token becomes invalid.
+## Runtime failures
+
+A trap is a fault, not a recoverable `Err` or `None`. LucidScript has no `try` or catch for traps. Look for a source line and stack frames in the host or CLI error, when debug information is available.
+
+- `LUCID_ERR_TRAP_INDEX`: ensure an array or string index is at least zero and less than the length.
+- `LUCID_ERR_TRAP_MISSING_KEY`: use `map.get(key)` if a key may be absent.
+- `LUCID_ERR_TRAP_OPTIONAL`: `!` encountered `None` or `Err`. Use an optional fallback, propagate the result with `?`, or check before unwrapping.
+- `LUCID_ERR_TRAP_OVERFLOW` or `LUCID_ERR_TRAP_DIV_ZERO`: check integer operands. Integer arithmetic traps on overflow and division or remainder by zero. Floating-point division follows IEEE-754 instead.
+- `LUCID_ERR_TRAP_ASSERT`: a script assertion failed. Its message, if provided, can explain which invariant failed.
+- `LUCID_ERR_LIMIT_FUEL`, `LUCID_ERR_LIMIT_MEMORY`, or `LUCID_ERR_LIMIT_STACK`: review the script's work, allocation, or recursion; an embedding host can also adjust the relevant budget.
+
+Traps poison the instance: later calls return `LUCID_ERR_POISONED`. A host must create a new instance before continuing. Use [optionals and results](./values.md) to represent expected absence or failure instead.

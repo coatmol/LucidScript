@@ -8,6 +8,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -549,6 +550,23 @@ namespace lucid
                    name == "None" || name == "Array" || name == "Map" || name == "Result";
         }
 
+        std::optional<Kind> declaration_kind(StmtKind kind, bool member)
+        {
+            switch (kind)
+            {
+            case StmtKind::Import: return Kind::Import;
+            case StmtKind::ClassDef: return Kind::Class;
+            case StmtKind::StructDef: return Kind::Struct;
+            case StmtKind::EnumDef: return Kind::Enum;
+            case StmtKind::HandleDef: return Kind::Type;
+            case StmtKind::AttributeDef: return Kind::Attribute;
+            case StmtKind::State: return member ? Kind::Field : Kind::State;
+            case StmtKind::FunctionDef: return member ? Kind::Method : Kind::Function;
+            case StmtKind::ExternDef: return Kind::External;
+            default: return {};
+            }
+        }
+
         struct BuiltinMethod
         {
             std::string name, result, parameter;
@@ -743,15 +761,14 @@ namespace lucid
             return {start, std::max(start, end)};
         }
 
-        std::string signature(const Symbol &symbol)
+        std::string signature(Kind kind, const Stmt &stmt)
         {
-            if (!symbol.statement || (!call_kind(symbol.kind) && symbol.kind != Kind::Struct)) return {};
-            const auto &stmt = *symbol.statement;
-            std::string result = symbol.kind == Kind::Attribute ? "@"
-                                 : symbol.kind == Kind::Struct
+            if (!call_kind(kind) && kind != Kind::Struct) return {};
+            std::string result = kind == Kind::Attribute ? "@"
+                                 : kind == Kind::Struct
                                      ? ""
                                      : (stmt.type_name.empty() ? "Void" : stmt.type_name) + " ";
-            result += symbol.name + "(";
+            result += stmt.name + "(";
             for (Bytes i = 0; i < stmt.params.size(); ++i)
             {
                 if (i) result += ", ";
@@ -759,6 +776,193 @@ namespace lucid
             }
             return result + ")";
         }
+
+        std::string signature(const Symbol &symbol)
+        {
+            return symbol.statement ? signature(symbol.kind, *symbol.statement) : std::string{};
+        }
+
+        struct CatalogDeclaration
+        {
+            std::string name, container, detail;
+            Position start, end;
+            Kind kind;
+            bool exported;
+        };
+
+        struct CatalogSource
+        {
+            fs::file_time_type mtime;
+            std::uintmax_t size;
+            std::string uri;
+            std::vector<CatalogDeclaration> declarations;
+            std::vector<std::string> imports;
+        };
+
+        // Keep discovered files out of the binding/analysis graph. Only open
+        // files and actual imports participate in diagnostics and references.
+        class SourceCatalog
+        {
+            using Paths = std::map<std::string, fs::path>;
+            static constexpr Bytes file_limit = 256, entry_limit = 8192, depth_limit = 8;
+            static constexpr Bytes source_limit = 256 * 1024;
+            std::vector<fs::path> roots;
+            std::optional<Paths> workspace_paths;
+            std::map<std::string, CatalogSource> cache;
+
+            static Paths scan(const std::vector<fs::path> &roots, bool recursive)
+            {
+                std::deque<std::pair<fs::path, Bytes>> directories;
+                std::set<std::string> visited;
+                for (const auto &root : roots)
+                    if (visited.insert(path_key(root)).second) directories.emplace_back(root, 0);
+                Paths files;
+                Bytes entries = 0;
+                while (!directories.empty() && entries < entry_limit && files.size() < file_limit)
+                {
+                    auto [directory, depth] = std::move(directories.front());
+                    directories.pop_front();
+                    std::error_code error;
+                    fs::directory_iterator it(directory, fs::directory_options::skip_permission_denied, error);
+                    for (; !error && it != fs::directory_iterator{} &&
+                           entries < entry_limit && files.size() < file_limit; it.increment(error))
+                    {
+                        ++entries;
+                        const auto &path = it->path();
+                        const auto name = path_string(path.filename());
+                        if (name.starts_with('.') || !is_valid_utf8(name)) continue;
+                        std::error_code status_error;
+                        const auto status = it->symlink_status(status_error);
+                        if (status_error) continue;
+                        if (fs::is_regular_file(status) && path.extension() == ".luc")
+                            files.try_emplace(path_key(path), path);
+                        else if (recursive && depth < depth_limit && fs::is_directory(status) &&
+                                 visited.insert(path_key(path)).second)
+                            directories.emplace_back(path, depth + 1);
+                    }
+                }
+                return files;
+            }
+
+          public:
+            void configure(const Json &params)
+            {
+                roots.clear();
+                for (const auto &folder : params["workspaceFolders"].items)
+                {
+                    auto path = path_for_uri(folder["uri"].text);
+                    if (path.is_absolute()) roots.push_back(std::move(path));
+                    if (roots.size() == 64) break;
+                }
+                if (roots.empty())
+                {
+                    auto path = path_for_uri(params["rootUri"].text);
+                    if (path.empty() && params["rootUri"].kind == Json::Kind::Null &&
+                        params["rootPath"].kind == Json::Kind::String &&
+                        is_valid_utf8(params["rootPath"].text))
+                    {
+                        const auto &text = params["rootPath"].text;
+                        path = fs::path(std::u8string(text.begin(), text.end())).lexically_normal();
+                    }
+                    if (path.is_absolute()) roots.push_back(std::move(path));
+                }
+                workspace_paths.reset();
+            }
+
+            const Paths &workspace_files()
+            {
+                if (!workspace_paths) workspace_paths = scan(roots, true);
+                return *workspace_paths;
+            }
+
+            static Paths siblings(const fs::path &directory)
+            {
+                return directory.empty() ? Paths{} : scan({directory}, false);
+            }
+
+            void invalidate(const fs::path &path)
+            {
+                cache.erase(path_key(path));
+                workspace_paths.reset();
+            }
+
+            static std::vector<std::string> imports(const AstModule &module)
+            {
+                std::vector<std::string> names;
+                for (const auto &item : module.items)
+                    if (item->kind == StmtKind::Import) names.push_back(item->name);
+                return names;
+            }
+
+            static std::vector<CatalogDeclaration> declarations(const AstModule &module,
+                                                                const LineIndex &lines, std::string_view text)
+            {
+                std::vector<CatalogDeclaration> found;
+                auto add = [&](Kind kind, const std::string &name, const std::string &container,
+                               std::string detail, Bytes start, bool exported = false) {
+                    if (!name.empty() && found.size() < 2048)
+                        found.push_back({name, container, std::move(detail), lines.position(text, start),
+                                         lines.position(text, start + name.size()), kind, exported});
+                };
+                auto statement = [&](const Stmt &stmt, const std::string &container) {
+                    const auto kind = declaration_kind(stmt.kind, !container.empty());
+                    if (!kind || *kind == Kind::Import) return;
+                    auto detail = signature(*kind, stmt);
+                    if (*kind == Kind::Class)
+                    {
+                        detail = stmt.name + "()";
+                        for (const auto &member : stmt.body)
+                            if (member->kind == StmtKind::FunctionDef && member->name == "init")
+                            {
+                                detail = signature(Kind::Method, *member);
+                                detail.replace(0, detail.find('('), stmt.name);
+                                break;
+                            }
+                    }
+                    if (detail.empty()) detail = type_kind(*kind) ? stmt.name : stmt.type_name;
+                    add(*kind, stmt.name, container, std::move(detail), stmt.name_start, stmt.exported);
+                };
+                for (const auto &item : module.items)
+                {
+                    statement(*item, "");
+                    if (item->kind == StmtKind::ClassDef)
+                        for (const auto &member : item->body) statement(*member, item->name);
+                    else if (item->kind == StmtKind::StructDef)
+                        for (const auto &field : item->params)
+                            add(Kind::Field, field.name, item->name, field.type_name, field.name_start);
+                    else if (item->kind == StmtKind::EnumDef)
+                        for (Bytes i = 0; i < item->names.size() && i < item->name_starts.size(); ++i)
+                            add(Kind::EnumMember, item->names[i], item->name, item->name, item->name_starts[i]);
+                }
+                return found;
+            }
+
+            const CatalogSource *read(const fs::path &path)
+            {
+                std::error_code error;
+                if (!fs::is_regular_file(fs::symlink_status(path, error)) || error) return nullptr;
+                const auto time = fs::last_write_time(path, error);
+                if (error) return nullptr;
+                const auto size = fs::file_size(path, error);
+                if (error || size > source_limit) return nullptr;
+                auto key = path_key(path);
+                auto existing = cache.find(key);
+                if (existing != cache.end() && existing->second.size == size && existing->second.mtime == time)
+                    return &existing->second;
+                std::ifstream input(path, std::ios::binary);
+                if (!input) return nullptr;
+                std::string text(static_cast<Bytes>(size) + 1, '\0');
+                input.read(text.data(), static_cast<std::streamsize>(text.size()));
+                if (input.bad() || static_cast<std::uintmax_t>(input.gcount()) != size) return nullptr;
+                text.resize(static_cast<Bytes>(size));
+                if (!is_valid_utf8(text)) return nullptr;
+                auto parsed = parse(lex(text).tokens, true);
+                if (cache.size() >= file_limit && existing == cache.end()) cache.erase(cache.begin());
+                CatalogSource source{time, size, uri_for_path(path),
+                                     declarations(parsed.module, LineIndex(text), text), imports(parsed.module)};
+                return &cache.insert_or_assign(std::move(key), std::move(source)).first->second;
+            }
+        };
 
         class Workspace
         {
@@ -879,39 +1083,9 @@ namespace lucid
 
             void declare(Document &doc, const Stmt &stmt, Symbol *owner = nullptr)
             {
-                Kind kind;
-                switch (stmt.kind)
-                {
-                case StmtKind::Import:
-                    kind = Kind::Import;
-                    break;
-                case StmtKind::ClassDef:
-                    kind = Kind::Class;
-                    break;
-                case StmtKind::StructDef:
-                    kind = Kind::Struct;
-                    break;
-                case StmtKind::EnumDef:
-                    kind = Kind::Enum;
-                    break;
-                case StmtKind::HandleDef:
-                    kind = Kind::Type;
-                    break;
-                case StmtKind::AttributeDef:
-                    kind = Kind::Attribute;
-                    break;
-                case StmtKind::State:
-                    kind = owner ? Kind::Field : Kind::State;
-                    break;
-                case StmtKind::FunctionDef:
-                    kind = owner ? Kind::Method : Kind::Function;
-                    break;
-                case StmtKind::ExternDef:
-                    kind = Kind::External;
-                    break;
-                default:
-                    return;
-                }
+                const auto classified = declaration_kind(stmt.kind, owner != nullptr);
+                if (!classified) return;
+                const Kind kind = *classified;
                 Bytes start = stmt.attributes.empty() ? stmt.start : stmt.attributes.front().start - 1;
                 if (stmt.type_span.end && stmt.type_span.start < start) start = stmt.type_span.start;
                 auto *symbol = add(doc, owner, stmt.name, kind, name_span(stmt.name_start, stmt.name),
@@ -1359,6 +1533,25 @@ namespace lucid
 
           public:
             std::map<std::string, Document> documents;
+            SourceCatalog catalog;
+
+            bool watched(const Json &changes)
+            {
+                bool changed = false;
+                for (const auto &event : changes.items)
+                {
+                    const auto type = event["type"].integer();
+                    if (!type || *type < 1 || *type > 3) continue;
+                    const auto path = path_for_uri(event["uri"].text);
+                    if (path.empty() || path.extension() != ".luc") continue;
+                    catalog.invalidate(path);
+                    const auto found = documents.find(path_key(path));
+                    if (found != documents.end() && !found->second.open)
+                        found->second.disk_present = false;
+                    changed = true;
+                }
+                return changed;
+            }
 
             Document *get(const std::string &uri)
             {
@@ -1770,7 +1963,140 @@ namespace lucid
                                [&](const Token &token) { return token.start <= at && at <= token.end; });
         }
 
-        std::string completion(const Document &doc, Bytes at)
+        std::string auto_import_edit(const Document &doc, Span replacement, const std::string &module,
+                                     const std::string &name)
+        {
+            auto separate = [&](Bytes anchor) { return anchor < replacement.start || anchor > replacement.end; };
+            for (const auto &stmt : doc.parsed.module.items)
+            {
+                if (stmt->kind != StmtKind::Import || stmt->name != module || stmt->names.empty()) continue;
+                const auto end = stmt->name_starts.back() + stmt->names.back().size();
+                if (separate(end)) return doc.edit({end, end}, ", " + name);
+            }
+            auto anchor = Bytes{0};
+            const auto first_break = doc.text.find_first_of("\r\n");
+            const auto newline = first_break == std::string::npos || doc.text[first_break] == '\n' ? "\n"
+                                 : doc.text.substr(first_break, 2) == "\r\n" ? "\r\n" : "\r";
+            std::string before;
+            if (!separate(anchor))
+            {
+                // Inserting before the first token would overlap a first-line
+                // completion. Use a later top-level boundary if there is one.
+                for (const auto &stmt : doc.parsed.module.items)
+                {
+                    auto start = stmt->attributes.empty() ? stmt->start : stmt->attributes.front().start;
+                    if (stmt->type_span.end) start = std::min(start, stmt->type_span.start);
+                    const auto line = doc.lines.position(doc.text, start).line;
+                    if (separate(doc.lines.starts[line]))
+                    {
+                        anchor = doc.lines.starts[line];
+                        break;
+                    }
+                }
+                if (!separate(anchor))
+                {
+                    if (doc.parsed.module.items.empty() || !separate(doc.text.size()) ||
+                        doc.tokens.back()->end > doc.parsed.module.items.back()->end)
+                        return {};
+                    anchor = doc.text.size();
+                    if (doc.text.back() != '\r' && doc.text.back() != '\n') before = newline;
+                }
+            }
+            return doc.edit({anchor, anchor}, before + "from " + module + " import " + name + newline);
+        }
+
+        void auto_imports(Workspace &workspace, const Document &doc, Span replacement, Bytes at,
+                          bool type_site, bool decorator, bool type_or_keyword,
+                          const std::map<std::string, Symbol *> &choices, std::set<std::string> &seen,
+                          std::string &result)
+        {
+            if (!doc.path.is_absolute() || replacement.start == at) return;
+            const auto prefix = std::string_view(doc.text).substr(replacement.start, at - replacement.start);
+            if (const auto *occ = doc.at(replacement.start); occ && occ->declaration) return;
+            auto files = SourceCatalog::siblings(doc.path.parent_path());
+            for (const auto &[key, source] : workspace.documents)
+                if (source.open && !source.path.empty() && source.path.extension() == ".luc" &&
+                    path_key(source.path.parent_path()) == path_key(doc.path.parent_path()))
+                    files.try_emplace(key, source.path);
+
+            std::set<std::string> explicitly_imported;
+            for (const auto &stmt : doc.parsed.module.items)
+                if (stmt->kind == StmtKind::Import)
+                    explicitly_imported.insert(stmt->names.begin(), stmt->names.end());
+
+            // Follow source import declarations only. A candidate importing
+            // this document (even indirectly) would introduce a cycle.
+            std::map<std::string, bool> accessibility;
+            std::function<bool(const fs::path &)> accessible = [&](const fs::path &path) {
+                const auto key = path_key(path);
+                if (key == doc.key) return false;
+                const auto known = accessibility.find(key);
+                if (known != accessibility.end()) return known->second;
+                if (accessibility.size() >= 256) return false;
+                auto result = accessibility.emplace(key, false).first;
+                std::vector<std::string> imports;
+                const auto found = workspace.documents.find(key);
+                if (found != workspace.documents.end())
+                    imports = SourceCatalog::imports(found->second.parsed.module);
+                else if (const auto *source = workspace.catalog.read(path))
+                    imports = source->imports;
+                else
+                    return false;
+                for (const auto &name : imports)
+                    if (!accessible(path.parent_path() / (name + ".luc"))) return false;
+                return result->second = true;
+            };
+
+            Bytes count = 0;
+            for (const auto &[key, path] : files)
+            {
+                if (key == doc.key) continue;
+                const auto module = path_string(path.stem());
+                const auto tokens = lex(module);
+                if (!tokens.ok || tokens.tokens.empty() || tokens.tokens.front().kind != TokenKind::Identifier ||
+                    tokens.tokens.front().text != module)
+                    continue;
+                std::map<std::string, std::string> pending;
+                auto offer = [&](const std::vector<CatalogDeclaration> &declarations) {
+                    for (const auto &symbol : declarations)
+                    {
+                        const auto &name = symbol.name;
+                        if (!symbol.container.empty() || !symbol.exported || !name.starts_with(prefix) ||
+                            decorator != (symbol.kind == Kind::Attribute) ||
+                            ((type_site || type_or_keyword) && !type_kind(symbol.kind)) ||
+                            choices.count(name) || explicitly_imported.count(name) || seen.count(name) ||
+                            primitive(name) || name == "self" || name == "state" ||
+                            name == "Some" || name == "Ok" || name == "Err")
+                            continue;
+                        const auto edit = auto_import_edit(doc, replacement, module, name);
+                        if (edit.empty()) continue;
+                        const auto detail = symbol.detail.empty() ? module : symbol.detail + " (from " + module + ")";
+                        pending.try_emplace(name, "{\"label\":" + quote(name) + ",\"kind\":" +
+                                                std::to_string(completion_kind(symbol.kind)) +
+                                                ",\"detail\":" + quote(detail) +
+                                                ",\"textEdit\":" + doc.edit(replacement, name) +
+                                                ",\"additionalTextEdits\":[" + edit + "]}");
+                        if (count + pending.size() == 64) break;
+                    }
+                };
+                const auto found = workspace.documents.find(key);
+                if (found != workspace.documents.end())
+                    offer(SourceCatalog::declarations(found->second.parsed.module, found->second.lines,
+                                                      found->second.text));
+                else if (const auto *source = workspace.catalog.read(path))
+                    offer(source->declarations);
+                if (pending.empty() || !accessible(path)) continue;
+                for (const auto &[name, item] : pending)
+                {
+                    seen.insert(name);
+                    append_item(result, item);
+                    ++count;
+                }
+                if (count == 64) break;
+            }
+        }
+
+        std::string completion(Workspace &workspace, const Document &doc, Bytes at)
         {
             if (in_comment(doc, at)) return "[]";
             Bytes start = at, end = at;
@@ -1906,6 +2232,16 @@ namespace lucid
                             keyword(name);
                 }
             }
+            const auto first = doc.token_after(line_start);
+            const bool import_line = first < doc.tokens.size() && doc.tokens[first]->start <= start &&
+                                     (doc.tokens[first]->kind == TokenKind::KwImport ||
+                                      doc.tokens[first]->kind == TokenKind::KwFrom);
+            const auto after = doc.token_after(at + 1);
+            const bool string_site = after && doc.tokens[after - 1]->kind == TokenKind::StringLiteral &&
+                                     span_of(*doc.tokens[after - 1]).contains(at);
+            if (!dot && !import_line && !string_site)
+                auto_imports(workspace, doc, {start, end}, at, type_site, decorator,
+                             line_head && !in_function && !decorator, choices, seen, result);
             return result + "]";
         }
 
@@ -2130,6 +2466,55 @@ namespace lucid
             return result + "]";
         }
 
+        std::string workspace_symbols(Workspace &workspace, const std::string &query)
+        {
+            auto fold = [](std::string value) {
+                for (char &c : value)
+                    if ('A' <= c && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                return value;
+            };
+            const auto needle = fold(query);
+            std::string result = "[";
+            Bytes count = 0;
+            constexpr Bytes result_limit = 200;
+            auto add = [&](const std::vector<CatalogDeclaration> &declarations, const std::string &uri,
+                           const std::string &module) {
+                for (const auto &symbol : declarations)
+                {
+                    if (fold(symbol.name).find(needle) == std::string::npos) continue;
+                    const auto container = symbol.container.empty() ? module : module + "." + symbol.container;
+                    append_item(result, "{\"name\":" + quote(symbol.name) + ",\"kind\":" +
+                                            std::to_string(document_symbol_kind(symbol.kind)) +
+                                            ",\"containerName\":" + quote(container) +
+                                            ",\"location\":{\"uri\":" + quote(uri) +
+                                            ",\"range\":{\"start\":" +
+                                            position_json(symbol.start) +
+                                            ",\"end\":" + position_json(symbol.end) + "}}}");
+                    if (++count == result_limit) break;
+                }
+            };
+            for (const auto &[key, doc] : workspace.documents)
+            {
+                if (!doc.open) continue;
+                add(SourceCatalog::declarations(doc.parsed.module, doc.lines, doc.text), doc.uri, doc.name);
+                if (count == result_limit) return result + "]";
+            }
+            for (const auto &[key, path] : workspace.catalog.workspace_files())
+            {
+                const auto found = workspace.documents.find(key);
+                if (found != workspace.documents.end())
+                {
+                    const auto &doc = found->second;
+                    if (!doc.open)
+                        add(SourceCatalog::declarations(doc.parsed.module, doc.lines, doc.text), doc.uri, doc.name);
+                }
+                else if (const auto *source = workspace.catalog.read(path))
+                    add(source->declarations, source->uri, path_string(path.stem()));
+                if (count == result_limit) break;
+            }
+            return result + "]";
+        }
+
         std::string references(const Workspace &workspace, const Document &doc, Bytes at,
                                bool include_declaration)
         {
@@ -2143,6 +2528,17 @@ namespace lucid
             return result + "]";
         }
 
+        std::string document_highlights(const Document &doc, Bytes at)
+        {
+            const auto *selected = doc.at(at);
+            if (!selected) return "[]";
+            std::string result = "[";
+            for (const auto &[pos, use] : doc.occurrences)
+                if (use.symbol == selected->symbol)
+                    append_item(result, "{\"range\":" + doc.range(use.span) + ",\"kind\":1}");
+            return result + "]";
+        }
+
         bool renameable(const Symbol &symbol)
         {
             if (symbol.exported) return false;
@@ -2151,10 +2547,46 @@ namespace lucid
                    (symbol.kind == Kind::Method && symbol.name != "init");
         }
 
-        std::string rename(const Workspace &workspace, const Document &doc, Bytes at, const std::string &name)
+        bool rename_member(Kind kind)
+        {
+            return kind == Kind::Field || kind == Kind::Method || kind == Kind::EnumMember;
+        }
+
+        bool member_rename_collision(const Workspace &workspace, Symbol &symbol, const std::string &name)
+        {
+            if (Workspace::member_collision(symbol, name)) return true;
+            if (!symbol.parent || symbol.parent->kind != Kind::Class) return false;
+            // Renaming to or from a descendant's member would change dispatch.
+            for (const auto &[key, source] : workspace.documents)
+                for (const auto *root : source.roots)
+                    if (root != symbol.parent && Workspace::subclass_of(root, symbol.parent))
+                        for (const auto *child : root->children)
+                            if ((child->kind == Kind::Method || child->kind == Kind::Field) &&
+                                (child->name == symbol.name || child->name == name))
+                                return true;
+            return false;
+        }
+
+        const Occurrence *rename_target(const Document &doc, Bytes at)
         {
             const auto *occ = doc.at(at);
-            if (!occ || !renameable(*occ->symbol)) return "null";
+            return occ && renameable(*occ->symbol) ? occ : nullptr;
+        }
+
+        std::string prepare_rename(const Workspace &workspace, const Document &doc, Bytes at)
+        {
+            const auto *occ = rename_target(doc, at);
+            if (!occ || (rename_member(occ->symbol->kind) &&
+                         member_rename_collision(workspace, *occ->symbol, occ->symbol->name)))
+                return "null";
+            return "{\"range\":" + doc.range(occ->span) +
+                   ",\"placeholder\":" + quote(occ->symbol->name) + "}";
+        }
+
+        std::string rename(const Workspace &workspace, const Document &doc, Bytes at, const std::string &name)
+        {
+            const auto *occ = rename_target(doc, at);
+            if (!occ) return "null";
             const auto lexed = lex(name);
             if (!lexed.ok || lexed.tokens.empty() || lexed.tokens[0].kind != TokenKind::Identifier ||
                 lexed.tokens[0].text != name || primitive(name) || name == "self" || name == "Some" ||
@@ -2162,24 +2594,11 @@ namespace lucid
                 return "null";
             const auto &symbol = *occ->symbol;
             if (name == symbol.name) return "{\"changes\":{}}";
-            const bool member = symbol.kind == Kind::Field || symbol.kind == Kind::Method ||
-                                symbol.kind == Kind::EnumMember;
+            const bool member = rename_member(symbol.kind);
             if (member)
             {
                 if (symbol.kind == Kind::Method && name == "init") return "null";
-                if (Workspace::member_collision(*occ->symbol, name)) return "null";
-                if (symbol.parent && symbol.parent->kind == Kind::Class)
-                {
-                    // Across a class hierarchy a member rename could change
-                    // dispatch even if no textual occurrence is captured.
-                    for (const auto &[key, source] : workspace.documents)
-                        for (const auto *root : source.roots)
-                            if (root != symbol.parent && Workspace::subclass_of(root, symbol.parent))
-                                for (const auto *child : root->children)
-                                    if ((child->kind == Kind::Method || child->kind == Kind::Field) &&
-                                        (child->name == symbol.name || child->name == name))
-                                        return "null";
-                }
+                if (member_rename_collision(workspace, *occ->symbol, name)) return "null";
             }
             else
             {
@@ -2273,7 +2692,8 @@ namespace lucid
                    "\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]},"
                    "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},"
                    "\"documentSymbolProvider\":true,\"referencesProvider\":true,"
-                   "\"renameProvider\":true,\"inlayHintProvider\":true}}";
+                   "\"workspaceSymbolProvider\":true,\"documentHighlightProvider\":true,"
+                   "\"renameProvider\":{\"prepareProvider\":true},\"inlayHintProvider\":true}}";
         }
     } // namespace
 
@@ -2288,11 +2708,13 @@ namespace lucid
         Workspace workspace;
         std::string body;
         bool shutdown = false;
+        bool register_watch = false;
         while (read_message(input, body))
         {
             Json message;
             if (!JsonReader(body).parse(message)) continue;
             const auto &method = message["method"].text;
+            if (method.empty()) continue; // Responses to server requests are not requests.
             const auto &params = message["params"];
             const auto &id = message["id"];
             auto reply = [&](const std::string &result) {
@@ -2316,7 +2738,35 @@ namespace lucid
             }
             if (method == "initialize")
             {
+                workspace.catalog.configure(params);
+                const auto &dynamic = params["capabilities"]["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"];
+                register_watch = dynamic.kind == Json::Kind::Boolean && dynamic.text == "true";
                 reply(capabilities());
+                continue;
+            }
+            if (method == "initialized")
+            {
+                if (register_watch)
+                    send(output, R"({"jsonrpc":"2.0","id":"lucid-watch-files","method":"client/registerCapability","params":{"registrations":[{"id":"lucid-watch-files","method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":[{"globPattern":"**/*.luc"}]}}]}})");
+                register_watch = false;
+                continue;
+            }
+            if (method == "workspace/didChangeWatchedFiles")
+            {
+                if (workspace.watched(params["changes"]))
+                {
+                    workspace.refresh();
+                    for (const auto &[key, source] : workspace.documents)
+                        if (source.open) publish(output, workspace, source);
+                }
+                continue;
+            }
+            if (method == "workspace/symbol")
+            {
+                if (workspace.refresh())
+                    for (const auto &[key, source] : workspace.documents)
+                        if (source.open) publish(output, workspace, source);
+                reply(workspace_symbols(workspace, params["query"].text));
                 continue;
             }
             const auto &text_document = params["textDocument"];
@@ -2370,7 +2820,7 @@ namespace lucid
             else if (doc && at && method == "textDocument/definition")
                 reply(definition(*doc, *at));
             else if (doc && at && method == "textDocument/completion")
-                reply(completion(*doc, *at));
+                reply(completion(workspace, *doc, *at));
             else if (doc && at && method == "textDocument/signatureHelp")
                 reply(signature_help(*doc, *at));
             else if (doc && at && method == "textDocument/references")
@@ -2378,6 +2828,10 @@ namespace lucid
                     references(workspace, *doc, *at, params["context"]["includeDeclaration"].text == "true"));
             else if (doc && at && method == "textDocument/rename")
                 reply(rename(workspace, *doc, *at, params["newName"].text));
+            else if (doc && at && method == "textDocument/prepareRename")
+                reply(prepare_rename(workspace, *doc, *at));
+            else if (doc && at && method == "textDocument/documentHighlight")
+                reply(document_highlights(*doc, *at));
             else
                 reply("null");
         }

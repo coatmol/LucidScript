@@ -4,10 +4,14 @@ LucidScript is a small, embeddable compiled language with Python-like syntax.
 Source files use `.luc` and compile to validated, versioned `.lux` modules that
 run on the LucidScript virtual machine.
 
-The runtime is written in C++20 with no third-party dependencies and exposes a
-stable C11-compatible embedding API in [`include/lucid/lucid.h`](include/lucid/lucid.h).
-See [`DESIGN.md`](DESIGN.md) for the language, module format, sandbox limits,
-snapshot rules, and roadmap, and [`AUDIT.md`](AUDIT.md) for the initial audit.
+Start with the [quickstart](https://coatmol.github.io/LucidScript/quickstart),
+follow the [tutorial](https://coatmol.github.io/LucidScript/tutorial), or browse
+the [full documentation](https://coatmol.github.io/LucidScript/).
+The site's source is in [`website/docs/`](website/docs).
+
+The C++20 runtime has no third-party dependencies. For embedding, see the
+C11-compatible API in [`include/lucid/lucid.h`](include/lucid/lucid.h).
+[`DESIGN.md`](DESIGN.md) describes the implementation and roadmap.
 
 ## Building
 
@@ -25,35 +29,24 @@ Targets:
 - `lucid_refhost` — generic reference host that uses only the public C API.
 - `lucid_format`, `lucid_runtime`, `lucid_compiler` — static libraries.
 
-## Command line
+## Try it
 
-```powershell
-lucid --version
-lucid check program.luc
-lucid build program.luc -o program.lux
-lucid run program.luc [export] [args...]
-lucid run program.lux [export] [args...]
-lucid emit-manifest program.luc
+Save as `hello.luc`:
+
+```text
+export String Greet(String name)
+    return "Hello, " + name + "!"
+end
 ```
 
-`build` accepts `.luc` sources and writes a `.lux` module. `run` accepts either
-source or a compiled module and invokes an exported function, printing the
-result. Arguments are parsed according to the export's declared parameter
-types.
-
-## Reference host
-
-`lucid_refhost` loads compiled `.lux` modules and is intentionally
-application-agnostic. It supports the simple host imports `print` and `echo`
-through the public C API and provides inspection, invocation, state, and
-snapshot commands:
-
 ```powershell
-lucid_refhost program.lux inspect
-lucid_refhost program.lux manifest
-lucid_refhost program.lux call [--fuel N] [--memory N] [--stack N] export [args...]
-lucid_refhost program.lux get-state field
-lucid_refhost program.lux set-state field value
-lucid_refhost program.lux snapshot state.luxs
-lucid_refhost program.lux restore state.luxs
+.\build\Debug\lucid.exe run hello.luc Greet Ada
 ```
+
+This prints `Hello, Ada!`. On a Unix-like system with a single-configuration
+CMake generator, the executable is typically `./build/lucid`.
+
+See the [command line guide](https://coatmol.github.io/LucidScript/cli) for
+`check`, `build`, `run`, `emit-manifest`, and the `lucid_refhost` reference
+executable. See [editor setup](https://coatmol.github.io/LucidScript/editor)
+for `lucid lsp`.

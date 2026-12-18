@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
 
@@ -601,6 +602,185 @@ export def calc() -> Float:
         CHECK(reply(9).find("self") == std::string::npos);
         CHECK(reply(10).find("String pick(String label, Int amount)") != std::string::npos);
         CHECK(reply(11).find("Int pick(String label, Int amount)") != std::string::npos);
+
+        // Highlights use the same binding as references, but never include the other file.
+        in.clear();
+        in.str("");
+        out.str("");
+        send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+             "\"uri\":\"" + main + "\",\"text\":\"Int run(Int value)\\n    return value\\nend\\n"
+             "Int other(Int value)\\n    return value\\nend\\nexport Int api()\\n    return 0\\nend\\n\"}}}");
+        request(12, "prepareRename", R"(,"position":{"line":1,"character":12})");
+        request(13, "documentHighlight", R"(,"position":{"line":1,"character":12})");
+        request(14, "prepareRename", R"(,"position":{"line":6,"character":12})");
+        CHECK_EQ(lucid::run_language_server(in, out), 0);
+        const auto bindings = out.str();
+        CHECK(bindings.find(R"("id":12,"result":{"range":{"start":{"line":1,"character":11},"end":{"line":1,"character":16}},"placeholder":"value"})") != std::string::npos);
+        const auto highlights = bindings.substr(bindings.find("\"id\":13,"));
+        CHECK(highlights.find(R"("line":0,"character":12)") != std::string::npos);
+        CHECK(highlights.find(R"("line":1,"character":11)") != std::string::npos);
+        CHECK(highlights.find(R"("line":3)") == std::string::npos);
+        CHECK(highlights.find(R"("line":4)") == std::string::npos);
+        CHECK(bindings.find(R"("id":14,"result":null)") != std::string::npos);
+    }
+
+    void test_lsp_workspace_requests()
+    {
+        namespace fs = std::filesystem;
+        const auto directory = fs::temp_directory_path() / "lucid-lsp-workspace-requests";
+        fs::remove_all(directory);
+        fs::create_directories(directory / "nested");
+        fs::create_directories(directory / ".git");
+        auto write = [](const fs::path &path, const char *text) {
+            std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+        };
+        const auto library = directory / "library.luc";
+        write(library, "export Int answer(Int guess)\n    return guess\nend\nInt answerPrivate()\n    return 0\nend\n");
+        write(directory / "library_extra.luc", "export Int answer()\n    return 0\nend\n"
+              "export Int anchor()\n    return 0\nend\nexport struct VisibleType\n    Int value\nend\n");
+        write(directory / "cycle.luc", "import cycle_bridge\nexport Int answerCycle()\n    return 0\nend\n");
+        write(directory / "cycle_bridge.luc", "import main\n");
+        write(directory / "nested" / "types.luc", "struct DistantThing\n    Int value\nend\n");
+        write(directory / ".git" / "ignored.luc", "struct IgnoredThing\n    Int value\nend\n");
+        const auto before = fs::last_write_time(library);
+        auto path = directory.generic_string();
+        for (auto i = path.find(' '); i != std::string::npos; i = path.find(' ', i + 3))
+            path.replace(i, 1, "%20");
+        const auto root = (path.front() == '/' ? "file://" : "file:///") + path;
+        const auto main = root + "/main.luc";
+        const auto lib = root + "/library.luc";
+        std::stringstream in;
+        struct Output : std::stringbuf
+        {
+            std::function<void(const std::string &)> flushed;
+            int sync() override
+            {
+                if (flushed) flushed(str());
+                return 0;
+            }
+        } buffer;
+        std::ostream out(&buffer);
+        bool replaced = false, removed = false;
+        buffer.flushed = [&](const std::string &messages) {
+            if (!replaced && messages.find("\"id\":6,") != std::string::npos)
+            {
+                replaced = true;
+                write(library, "export Int across(Int guess)\n    return guess\nend\nInt answerPrivate()\n    return 0\nend\n");
+                fs::last_write_time(library, before);
+                write(directory / "nested" / "new.luc", "struct NewThing\n    Int value\nend\n");
+            }
+            if (!removed && messages.find("\"id\":8,") != std::string::npos)
+            {
+                removed = true;
+                fs::remove(library);
+            }
+        };
+        auto send = [&](const std::string &body) {
+            in << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+        };
+        auto search = [&](int id, const std::string &query) {
+            send("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+                 ",\"method\":\"workspace/symbol\",\"params\":{\"query\":\"" + query + "\"}}");
+        };
+        auto open = [&](const std::string &uri, const std::string &text) {
+            send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+                 "\"uri\":\"" + uri + "\",\"version\":1,\"text\":\"" + text + "\"}}}");
+        };
+        auto change = [&](int version, const std::string &text) {
+            send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"" +
+                 main + "\",\"version\":" + std::to_string(version) +
+                 "},\"contentChanges\":[{\"text\":\"" + text + "\"}]}}");
+        };
+        auto complete = [&](int id, int line, int character) {
+            send("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+                 ",\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"" +
+                 main + "\"},\"position\":{\"line\":" + std::to_string(line) +
+                 ",\"character\":" + std::to_string(character) + "}}}");
+        };
+        auto watch = [&](const std::string &uri, int type) {
+            send("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{\"changes\":["
+                 "{\"uri\":\"" + uri + "\",\"type\":" + std::to_string(type) + "}]}}");
+        };
+        send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///unused\","
+             "\"workspaceFolders\":[{\"uri\":\"" + root + "\",\"name\":\"fixture\"}],"
+             "\"capabilities\":{\"workspace\":{\"didChangeWatchedFiles\":{\"dynamicRegistration\":true}}}}}");
+        send(R"({"jsonrpc":"2.0","method":"initialized"})");
+        send(R"({"jsonrpc":"2.0","id":"lucid-watch-files","result":null})");
+        search(2, "THING");
+        open(main, "Int run()\\n    return answ\\nend\\n");
+        complete(3, 1, 15);
+        change(2, "from library import answer\\nInt run()\\n    return answer(1)\\nend\\n");
+        complete(4, 2, 15);
+        search(6, "answer");
+        watch(lib, 2);
+        watch(root + "/nested/new.luc", 1);
+        search(7, "newthing");
+        search(8, "across");
+        open(lib, "export Int overlay()\\n    return 42\\nend\\n");
+        watch(lib, 3);
+        search(9, "overlay");
+        search(10, "across");
+        change(3, "from library_extra import anchor\\r\\nInt run()\\r\\n    return answ\\r\\nend\\r\\n");
+        complete(11, 2, 15);
+        change(4, "Int run(Int answer)\\n    return answ\\nend\\n");
+        complete(12, 1, 15);
+        change(5, "Vis value\\r\\n");
+        complete(13, 0, 3);
+        CHECK_EQ(lucid::run_language_server(in, out), 0);
+        const auto messages = buffer.str();
+        auto reply = [&](int id) {
+            const auto begin = messages.find("\"id\":" + std::to_string(id) + ",");
+            return begin == std::string::npos ? std::string{} :
+                messages.substr(begin, messages.find("Content-Length:", begin) - begin);
+        };
+        CHECK(reply(1).find(R"("workspaceSymbolProvider":true)") != std::string::npos);
+        CHECK(reply(1).find(R"("documentHighlightProvider":true)") != std::string::npos);
+        CHECK(reply(1).find(R"("renameProvider":{"prepareProvider":true})") != std::string::npos);
+        CHECK(messages.find(R"("method":"client/registerCapability")") != std::string::npos);
+        CHECK(messages.find(R"("globPattern":"**/*.luc")") != std::string::npos);
+        CHECK(reply(2).find("DistantThing") != std::string::npos);
+        CHECK(reply(2).find("IgnoredThing") == std::string::npos);
+        CHECK(reply(3).find(R"("label":"answer")") != std::string::npos);
+        CHECK(reply(3).find("Int answer(Int guess)") != std::string::npos);
+        CHECK(reply(3).find("answerPrivate") == std::string::npos);
+        CHECK(reply(3).find("answerCycle") == std::string::npos);
+        const auto first_answer = reply(3).find(R"("label":"answer")");
+        CHECK(reply(3).find(R"("label":"answer")", first_answer + 1) == std::string::npos);
+        CHECK(reply(3).find(R"("additionalTextEdits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"from library import answer\n"})") != std::string::npos);
+        CHECK(reply(3).find(R"("textEdit":{"range":{"start":{"line":1,"character":11},"end":{"line":1,"character":15}},"newText":"answer"})") != std::string::npos);
+        CHECK(reply(4).find(R"("label":"answer")") != std::string::npos);
+        CHECK(reply(4).find("additionalTextEdits") == std::string::npos);
+        const auto watched = messages.substr(messages.find("\"id\":6,"), messages.find("\"id\":7,") - messages.find("\"id\":6,"));
+        CHECK(watched.find("\"version\":2") != std::string::npos);
+        CHECK(watched.find("not exported") != std::string::npos);
+        CHECK(reply(7).find("NewThing") != std::string::npos);
+        CHECK(reply(8).find("across") != std::string::npos);
+        CHECK(reply(9).find("overlay") != std::string::npos);
+        CHECK(reply(10).find(R"("result":[])") != std::string::npos);
+        CHECK(reply(11).find(R"("additionalTextEdits":[{"range":{"start":{"line":0,"character":32},"end":{"line":0,"character":32}},"newText":", answer"})") != std::string::npos);
+        CHECK(reply(12).find(R"("label":"answer")") != std::string::npos);
+        CHECK(reply(12).find("additionalTextEdits") == std::string::npos);
+        CHECK(reply(13).find(R"("additionalTextEdits":[{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":0}},"newText":"from library_extra import VisibleType\r\n"})") != std::string::npos);
+
+        // A client that did not opt into registration can still send events.
+        in.clear();
+        in.str("");
+        buffer.str("");
+        buffer.flushed = {};
+        send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" + root + "\"}}");
+        send(R"({"jsonrpc":"2.0","method":"initialized"})");
+        search(2, "Distant");
+        buffer.flushed = [&](const std::string &current) {
+            if (current.find("\"id\":2,") != std::string::npos)
+                fs::remove(directory / "nested" / "types.luc");
+        };
+        watch(root + "/nested/types.luc", 3);
+        search(3, "Distant");
+        CHECK_EQ(lucid::run_language_server(in, out), 0);
+        fs::remove_all(directory);
+        CHECK(buffer.str().find("client/registerCapability") == std::string::npos);
+        CHECK(buffer.str().find("DistantThing") != std::string::npos);
+        CHECK(buffer.str().find(R"("id":3,"result":[])") != std::string::npos);
     }
 } // namespace
 
@@ -619,6 +799,7 @@ int main()
     test_diagnostics_cache_and_lsp();
     test_lsp_incremental_protocol();
     test_lsp_symbol_requests();
+    test_lsp_workspace_requests();
     std::printf("compiler_tests passed\n");
     return 0;
 }

@@ -4,83 +4,82 @@ title: Examples
 
 # Examples
 
-These programs compile with the current compiler.
+Save each example under the filename shown and invoke it with `lucid` from the [quickstart](./quickstart.md).
 
 ## Struct state and an export
 
-```
+```text title="point.luc"
 struct Point
     Int x
     Int y
 end
 
-state origin: Point = Point(1, 2)
+Point origin = Point(1, 2)
 
 export Int Sum()
     return origin.x + origin.y
 end
 ```
 
-`lucid run program.luc Sum` prints `3`. A function that returns `Point` prints `struct(...)` with the raw words.
+`lucid run point.luc Sum` prints `3`. `origin` is a [state field](./modules.md#module-state); each instance starts with its own copy.
 
-## Optional narrowing
+## Safe map lookup
 
-```
-export Int Present(Int? slot)
-    if slot is not None
-        return slot
-    end
-    return 0
-end
-```
-
-`slot!` is the explicit unwrap. It traps on `None` and poisons the instance.
-
-## Result propagation
-
-```
-Result<Int, String> parse(String text)
-    if text == ""
-        return Err("empty")
-    end
-    return Ok(1)
-end
-
-Result<String, String> propagated()
-    Int value = parse("")?
-    return Ok("ran")
-end
-```
-
-`propagated` returns `Err("empty")` and does not evaluate the `Ok`. Postfix `?` is allowed only inside a function whose return type is `Result<_, E>` with the same error type.
-
-## Arrays and maps
-
-```
-export Int Total()
-    Array<Int> numbers = [1, 2, 3]
-    Int sum = 0
-    for value in numbers
-        sum = sum + value
-    end
-    numbers.push(4)
-    for i in range(#numbers)
-        sum = sum + i
-    end
-    return sum + #numbers
-end
-
-export Int Lookup()
+```text title="scores.luc"
+export Int Score(String name)
     Map<String, Int> scores = Map()
     scores["ada"] = 10
-    Int? found = scores.get("ada")
-    if found is not None
+    Int? found = scores.get(name)
+    if found is not None then
         return found
     end
     return 0
 end
 ```
 
-`numbers` and any other name assigned from it share one array. `scores["missing"]` traps. `scores.get("missing")` is `None`.
+`lucid run scores.luc Score ada` prints `10`; `lucid run scores.luc Score grace` prints `0`. `get` returns an [optional](./values.md#optionals), which the `if` narrows to `Int`. Directly indexing `scores[name]` would trap on a missing key. For this fallback, `return scores.get(name) ?? 0` also works.
 
-An exported function cannot return `Array<Int>`, `Map<String, Int>`, `Int?`, a tuple, an enum, or a `Result`. Return a primitive or a struct instead.
+## Result propagation
+
+```text title="tickets.luc"
+Result<Int, String> ticketPrice(String category)
+    if category == "adult" then
+        return Ok(12)
+    elif category == "child" then
+        return Ok(6)
+    end
+    return Err("unknown category")
+end
+
+Result<Int, String> totalPrice(String category, Int count)
+    Int unitPrice = ticketPrice(category)?
+    return Ok(unitPrice * count)
+end
+
+export Int Total(String category, Int count)
+    Result<Int, String> total = totalPrice(category, count)
+    Result<Int, String> unknown = Err("unknown category")
+    if total == unknown then
+        return 0
+    end
+    return total!
+end
+```
+
+`lucid run tickets.luc Total adult 3` prints `36`; `lucid run tickets.luc Total other 3` prints `0`. `?` returns the error early from `totalPrice`, skipping multiplication. `Total` maps the only possible error to `0` before it unwraps the success with `!`. Its signature returns `Int` because a `Result` cannot cross the [host boundary](./runtime.md#what-crosses-the-host-boundary).
+
+## Iterate over an array
+
+```text title="weighted.luc"
+export Int WeightedTotal()
+    Array<Int> numbers = [1, 2, 3]
+    numbers.push(4)
+    Int total = 0
+    for i, value in enumerate(numbers) do
+        total = total + (i + 1) * value
+    end
+    return total
+end
+```
+
+`lucid run weighted.luc WeightedTotal` prints `30`. `enumerate` starts at index zero. An assignment such as `Array<Int> alias = numbers` would share the same array; it would not copy its elements.

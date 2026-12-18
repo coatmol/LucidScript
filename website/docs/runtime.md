@@ -1,39 +1,50 @@
 ---
-title: Modules and runtime
+title: Embedding and runtime
 ---
 
-# Modules and runtime
+# Embedding and runtime
 
-A compiled module is a `.lux` file, format 1.0. The header names the module, a source hash, and either 9 or 10 sections. Sections cover strings, constants, code, lines, functions, state, imports, and exports. Section 10 is the type table. It is written only when the module has types beyond the five primitives, so a primitive module is unchanged from the original encoding.
+The host is the application that loads a compiled `.lux`, supplies capabilities, and calls exports. Within the script, an `import` brings in LucidScript source at compile time. An `extern` is different: it declares a function the host supplies at runtime. Scripts have no built-in access to the filesystem or network.
 
-Constants of enums, structs, optionals, results, tuples, arrays, and maps are tagged payloads in the constant section. Primitive constants keep their original encoding.
+## Load and call a module
 
-## Instances
+Link the CMake target `lucid_runtime` and use the [public C header](https://github.com/coatmol/LucidScript/blob/master/include/lucid/lucid.h). You do not need to link the compiler to run compiled modules. The repository's [C smoke test](https://github.com/coatmol/LucidScript/blob/master/tests/c_api_smoke.c) demonstrates the API from a C11 application.
 
-`lucid_runtime_create` owns modules, instances, snapshots, and type tokens. `lucid_module_load` verifies a module before it becomes a handle. `lucid_instance_create` copies state defaults and binds every extern. A missing import is an error. Limits are a memory cap and a maximum number of live call frames. Fuel is supplied per call. Zero means zero, not unlimited.
+1. Create a runtime with `lucid_runtime_create` and load module bytes with `lucid_module_load`. Loading validates the compiled format before the host can use the module.
+2. Call `lucid_instance_create` with the module and its host bindings. Each instance has its own state initialized from the module defaults. Instance limits govern memory and call-stack depth.
+3. Use `lucid_call` to invoke an export with typed arguments and a fuel budget. The same instance can be reused for several calls. Handle both normal return and suspension.
+4. Release tasks and destroy the instance when done, then release the module and destroy the runtime.
 
-`lucid_call` runs an export until it returns or executes `wait`. Arguments and results use the C value ABI: none, bool, int, float, string, struct, and handle. Strings returned to the host stay valid until the next mutating call on that instance. A struct result carries the module's struct type token and its words. A handle carries its bits and the nominal type token.
+## What crosses the host boundary
 
-A call that executes `wait` returns `LUCID_RUN_SUSPENDED`, a task token, and a `None` result. Frames, locals, and the operand stack stay on the instance. `lucid_task_run` resumes that token with a new fuel budget and continues after `wait`. The same token stays live when the task waits again. When the task finishes, the outcome is `LUCID_RUN_DONE`, the result is the return value, and the token stays live until `lucid_task_release`. Releasing a suspended task drops its frames. Destroying the instance invalidates its tasks. Another export may run on the same instance while a task is suspended. A trap while resuming poisons the instance and invalidates that task token.
+Exports and externs can take and return `None` (`Void` for a no-result signature), booleans, integers, floats, strings, structs, and handles. The host cannot pass arrays, maps, tuples, optionals, results, classes, function values, or standalone enums as arguments or results. Keep those types inside the script and expose an API in boundary types.
 
-A breakpoint is a source path and a 1-based line, or a function name and an instruction offset within that function. A line breakpoint binds to the first instruction generated for that line. An instruction breakpoint pauses at that exact instruction. Either kind can be set before a call or while a task is paused between resumes. Hitting one returns `LUCID_RUN_PAUSED` and a task that can be inspected. Frame 0 is the innermost frame. Locals are the named parameters and variables live at that instruction. A module built with `--strip-locals` still reports the frame and source location, and local queries return `LUCID_ERR_DEBUG_UNAVAILABLE`. Step into, step over, and step out are accepted only while the task is paused. Continue from `wait` or from a pause runs until the next breakpoint, the next `wait`, or the return. Fuel and memory limits still apply while stepping. A class value, array, or map read from a paused local is a borrowed view; it cannot be passed back into a call, and it dies when the task resumes.
+`lucid_instance_get_state` and `lucid_instance_set_state` also require a boundary-compatible field type. This is separate from snapshot support: a snapshot can save some state types the host cannot pass to a function.
 
-`lucid_refhost` exposes the same operations with `debug`. The source string is the exact source path stored in the module (`inspect` lists those paths). Each `--break <source> <line>` is set before the call. Each `--step into|over|out|continue` resumes the paused or suspended task once. While paused, the command prints every frame from the inside out, each live local, and the fields of a class value, struct, array, tuple, or map.
+The C ABI represents a struct as a type token and up to eight 64-bit words. Use the manifest or `lucid_type_get_struct_layout` and `lucid_type_get_struct_field` to look up offsets. A host should copy returned string data if it needs it beyond the next mutating operation on that instance.
 
+## Host functions and handles
+
+```text title="announce.luc"
+extern Void print(String message)
+
+export Void Announce()
+    print("ready")
+end
 ```
-lucid_refhost module.lux debug --break main.luc 3 --step over add 1 2
-```
 
-Fuel is per call or resume. Zero fuel runs no instruction, so a resume with zero fuel faults before the statement after `wait`. `LUCID_FUEL_UNLIMITED` disables the fuel check for that slice.
+`lucid run announce.luc Announce` prints `ready` from the host callback, followed by `None` as the export's return value. The generic CLI host recognizes `print` and `echo`; neither is built into the language. A custom application can bind its own implementation. If any declared host import is unbound, instance creation fails.
 
-`lucid_instance_get_state` and `lucid_instance_set_state` accept a bare or qualified field name. The field must be boundary-compatible, so an enum, optional, tuple, result, array, or map state returns `LUCID_ERR_UNSUPPORTED_TYPE`. Struct state can be read and written. A struct with the wrong word count is rejected.
+Declare `extern handle Resource` when a host needs to pass an opaque resource token to script code. `Handle<Resource>` denotes the same type. Script code can pass, store, and test equality on handles of the same type; it cannot create a token, inspect its bits, or order handles. The host manages the resource itself. Handles are not saved in snapshots.
 
-`lucid_module_find_type` resolves a qualified name such as `main.Point` or `app.Resource`. `lucid_module_get_info` reports struct and enum counts. A bundled module lists every source file. State and host-import metadata use the declaring module's qualified name, so an imported field is `util.hits` and an imported extern is `util.hostWrite`.
+## Suspend and resume
 
-## Manifest
+`wait` cooperatively suspends the whole call, even if it runs inside a helper. `lucid_call` returns `LUCID_RUN_SUSPENDED` with a task token. Call `lucid_task_run` with a new fuel budget to continue after `wait`; the task can suspend again or return `LUCID_RUN_DONE`. Call `lucid_task_release` when you no longer need the task. Releasing a suspended task abandons it; destroying the instance invalidates its tasks.
 
-`lucid emit-manifest` and `lucid_module_manifest_json` project the module to JSON with schema `lucid.manifest/1`. `lucid build --manifest out.json` writes that same document while compiling. `lucid_refhost old.lux reload new.lux` snapshots the old instance and restores it into a new instance of another module, matching fields by name and `@formerly`. Primitive constants stay JSON null, booleans, numbers, and strings. Struct and enum constants, and the `structs` and `enums` arrays, use tagged records: a struct has `name`, `word_count`, and `fields` with `name`, `type`, and `word`; an enum has `name` and `members` with `name` and `ordinal`. Classes list their own fields and methods. Type descriptors include `optional`, `tuple`, `result`, `array`, `map`, `struct`, `enum`, `class`, and `handle`. Attribute declarations are `attribute_types`. Each use is an `attributes` entry with `type` and `args` keyed by parameter name. `@formerly` is also copied into that declaration's `formerly` array, in source order. A function or method parameter is a record with `name`, `type`, `attributes`, and `default` when a default was written.
+Fuel is a budget per call or resume. Zero fuel allows no instructions; `LUCID_FUEL_UNLIMITED` explicitly disables the fuel limit for that slice. A [runtime trap](./errors.md#runtime-failures) can poison the instance. `lucid run` does not resume a suspended call; use a host that drives tasks, or step through one with the [reference host debugger](./cli.md#inspect-and-debug-with-the-reference-host).
 
-## Snapshots
+## Save state and reload
 
-`lucid_snapshot_take` records every state field, including while tasks are suspended. The snapshot is the state at the wait point. Tasks themselves are not serialized. Non-serializable fields, including every `Result`, are skipped and reported. The encoded form is `LUXS` 1.0. Primitive fields use the original type tags 0 through 4, so an older primitive snapshot still decodes. Composite fields are self-describing: optional, tuple, struct (qualified name and named fields), enum (type name and member name), array, and map. Restore matches qualified field names, then `@formerly` names on state fields, checks the shape, and retags values to the destination module's type ids. A former name matches the snapshot field as written or as `module.old_name`. A possibly inconsistent snapshot restores only when the host passes `LUCID_RESTORE_ALLOW_INCONSISTENT`.
+`lucid_snapshot_take` captures instance state, not suspended tasks, local variables, or host resources. Primitives and serializable structs, enums, tuples, optionals, arrays, and maps can be saved. Fields containing nonserializable values, such as results, function values, or handles, are skipped and reported.
+
+To reload, load the replacement module, create a new instance, and restore the old snapshot to it. Restore matches qualified field names or [`@formerly`](./modules.md#attributes-and-renames) names and checks type compatibility. Review the restore report for fields that were skipped or could not be matched. Snapshots from poisoned instances are marked possibly inconsistent and require explicit opt-in to restore.

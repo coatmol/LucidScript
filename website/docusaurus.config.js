@@ -3,7 +3,7 @@
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'LucidScript',
-  tagline: 'An embeddable language with an explicit value and error model',
+  tagline: 'A small, statically typed language for embedding scripts',
   url: 'https://coatmol.github.io',
   baseUrl: '/LucidScript/',
   onBrokenLinks: 'throw',
@@ -31,12 +31,16 @@ const config = {
     navbar: {
       title: 'LucidScript',
       items: [
-        {to: '/', label: 'Language', position: 'left'},
+        {to: '/quickstart', label: 'Quickstart', position: 'left'},
+        {to: '/syntax', label: 'Language reference', position: 'left'},
+        {to: '/cli', label: 'Tooling', position: 'left'},
+        {to: '/runtime', label: 'Embedding', position: 'left'},
+        {href: 'https://github.com/coatmol/LucidScript', label: 'GitHub', position: 'right'},
       ],
     },
     footer: {
       style: 'dark',
-      copyright: 'Documents the language implemented in this repository.',
+      copyright: 'LucidScript documentation',
     },
   },
 };

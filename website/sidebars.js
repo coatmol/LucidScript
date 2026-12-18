@@ -2,12 +2,22 @@
 const sidebars = {
   docs: [
     'intro',
-    'syntax',
-    'types',
-    'values',
-    'errors',
+    {
+      type: 'category',
+      label: 'Learn',
+      items: ['quickstart', 'tutorial', 'examples'],
+    },
+    {
+      type: 'category',
+      label: 'Language reference',
+      items: ['syntax', 'types', 'values', 'modules'],
+    },
+    {
+      type: 'category',
+      label: 'Tooling',
+      items: ['cli', 'editor', 'errors'],
+    },
     'runtime',
-    'examples',
   ],
 };
 

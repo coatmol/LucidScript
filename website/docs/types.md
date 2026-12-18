@@ -4,13 +4,19 @@ title: Types
 
 # Types
 
-Primitive types are `None`, `Bool`, `Int`, `Float`, and `String`. `Int` is a 64-bit integer. `Float` is IEEE-754 binary64. `String` is immutable UTF-8. `Void` in source means `None`.
+LucidScript is statically typed. Function signatures and state declarations name their types explicitly. Locals can be inferred from their initializer.
 
-Further types are declared in the module and stored in an optional type section. A module has at most 256 types. A module that uses only primitives omits that section and stays compatible with the original module format.
+## Primitive types
+
+- `Int`: signed 64-bit integer, such as `42`.
+- `Float`: IEEE-754 binary64, such as `1.5`.
+- `Bool`: `True` or `False`.
+- `String`: immutable UTF-8 text, such as `"ready"`.
+- `None`: the absence of a value. Use `Void` in a function signature when the function does not return a result.
 
 ## Structs and enums
 
-```
+```text title="model.luc"
 struct Point
     Int x
     Int y
@@ -22,42 +28,25 @@ enum Mode
 end
 ```
 
-A struct field is `Int`, `Float`, `Bool`, an enum, or another struct. The layout is a flat list of 64-bit words: one word for a scalar or enum, and the nested struct's own words inline. The total is at most 8 words. An empty struct is allowed. A cycle of struct fields is rejected.
+A struct groups a fixed set of fields. Create a `Point` with `Point(1, 2)` and read a field with `point.x`. Fields can be `Int`, `Float`, `Bool`, an enum, or another struct, but not `String`. The layout can contain at most eight 64-bit words, with nested structs flattened. Recursive struct definitions are not allowed.
 
-Enum members are fieldless names with ordinals in declaration order, starting at 0. An enum needs at least one member. Duplicate field names, member names, and type names are errors.
+An enum is a closed set of named values: `Mode.Idle` and `Mode.Running` above. An enum needs at least one member. Members have no fields; their ordinals start at zero in declaration order.
 
 ## Tuples, optionals, and results
 
-```
-(Int, String,)
-Int?
-Result<Int, String>
-```
+- `(Int, String,)` is a tuple type. A tuple has at least one element: `(Int,)` is a one-element tuple, whereas `(Int)` is only a grouped type.
+- `Int?` represents an integer that may be absent. Initialize it with `Some(1)` or `None`. LucidScript does not automatically wrap a plain `Int` as `Int?`.
+- `Result<T, E>` represents either success (`Ok(value)`) or failure (`Err(error)`). The constructors need an expected result type, such as the return type of the function.
 
-A tuple has at least one element. `(Int)` is just `Int`. `()` is not a tuple type.
-
-`Int?` is an optional of `Int`. It is not an `Int`. `Int??` is an optional of an optional. `None` is an empty optional only when the expected type is optional. `Some(value)` builds an optional. There is no implicit wrap of `T` into `T?`.
-
-`Result<T, E>` is `Ok(value)` or `Err(error)`. `Ok` and `Err` require an expected result type.
+See [Values and collections](./values.md) for narrowing, fallbacks, and error propagation.
 
 ## Collections
 
-```
-Array<Int>
-Map<String, Int>
-```
-
-`Array<T>` is a growable sequence. `Map<K, V>` is a hash map. Keys are `Int`, `Bool`, `String`, or an enum. An empty array or `Array()` / `Map()` needs an expected collection type. A non-empty array literal `[1, 2]` infers `Array<Int>` when every element has that type.
-
-## What can cross the host boundary
-
-Primitives, structs, and handles can be export or extern parameter and return types. Enums, optionals, tuples, results, arrays, maps, classes, and function values cannot. An internal function may still return them; the host calls only exports.
-
-Structs, enums, optionals, tuples, arrays, and maps are serializable when every element they contain is serializable. `Result` state is not serializable. Class values are not serializable and cannot be stored in module state. Function values are not serializable. They can be stored in state, a field, or a collection, and called after the function that created them has returned. An uninitialized function state value is null; calling it traps. Handles are host tokens. They can be stored in state and passed across the ABI, and a snapshot skips them.
+`Array<T>` (also written `T[]`) is a growable sequence of values of one type. `[1, 2]` can infer `Array<Int>`. `Map<K, V>` maps keys to values; keys must be `Int`, `Bool`, `String`, or an enum. Empty `[]`, `Array()`, and `Map()` need an expected type, such as `Map<String, Int> scores = Map()`.
 
 ## Classes
 
-```
+```text title="counters.luc"
 class Counter
     Int value = 0
     Int step = 1
@@ -84,6 +73,19 @@ class NamedCounter(Counter)
         return super().bump()
     end
 end
+
+export Int Count()
+    NamedCounter counter = NamedCounter("visits", 4)
+    return counter.bump()
+end
 ```
 
-A class has a single base class or none. Fields have constant defaults and are installed before `init`. Fields are visible only to methods of that class and its subclasses. `init` returns `Void`. A subclass `init` calls `super().init(...)` before it uses `self`. A subclass with no `init` uses the base initializer. `super().method(...)` calls the base method. Other calls dispatch through the instance's class. An override keeps the same parameter types and return type. `init` is not called as a value. A subclass value may be stored where the base class is expected. Instances are references. Unreachable instances, including cycles, are collected when an allocation does not fit.
+`lucid run counters.luc Count` prints `5`. A class can have one base class. Fields have constant defaults and can be accessed by methods of their class and subclasses, not by outside callers. `init` returns `Void`; construct the object by calling its class, not by calling `init` on an object. A subclass initializer must call `super().init(...)` before using `self`. If it declares no initializer, it uses the base initializer. An override keeps the same parameter and return types. An ordinary call dispatches through the object's actual class; `super().method(...)` explicitly calls the base implementation.
+
+Class instances are references. They cannot be stored as module state or passed directly across the [host boundary](./runtime.md#what-crosses-the-host-boundary).
+
+## Function values
+
+A function type is `(T1, T2) -> R`, or `() -> R` for no parameters. A lambda takes its parameter and return types from an expected function type, as in `(Int) -> Int twice = lambda x: x * 2`. The form for no parameters is `lambda: expression`.
+
+Lambdas capture local bindings. If a captured binding is reassigned, the enclosing function and closure share the change. Loop variables get a fresh binding each iteration. A function value can outlive the call that created it, but it cannot cross the host boundary or be saved in a snapshot.

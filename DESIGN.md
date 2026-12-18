@@ -1141,11 +1141,12 @@ for compiler-produced errors.
 
 ### 11.4 Language server
 
-`lucid lsp` speaks LSP over stdio and never compiles or runs code in the host
-process. It uses full source analysis on open documents and cached analysis of
-dependencies, with incremental text synchronization.
+`lucid lsp` speaks LSP over stdio. It analyzes source and never loads bytecode
+or runs a module. It uses incremental, versioned text synchronization and
+caches analysis of dependencies. Open buffers take precedence over disk
+copies, including when a watched source file changes.
 
-Capabilities in v1:
+Capabilities:
 
 - **Diagnostics** pushed on open/change, using the same diagnostics as `check`.
 - **Hover** showing the inferred or declared type, signature, qualified name,
@@ -1154,15 +1155,20 @@ Capabilities in v1:
   enum members, and attribute names, including across bundled source modules.
 - **Completion** for names visible at the cursor, members after `.`, keyword
   contexts, and type positions, with detail strings and replacement ranges.
+  Completion can also add imports for exported names in sibling source files.
 - **Semantic highlighting** using LSP token types for declarations, references,
   types, functions, methods, parameters, properties, enum members, decorators,
   strings, numbers, and keywords. Offsets are converted correctly between
   UTF-8 byte spans and LSP UTF-16 positions.
 
-Formatting is optional and not part of the first implementation. Rename,
-signature help, code actions, and inlay hints can be added without changing the
-analysis model. Protocol tests drive the server over pipes with recorded
-JSON-RPC sessions and verify results against fixtures.
+- **Navigation** includes document and workspace symbols, references, and
+  same-document highlights. Workspace symbol discovery includes unopened
+  source files within bounded scans of the workspace roots.
+- **Editing assistance** includes rename preparation, collision-checked rename,
+  quick fixes from compiler diagnostics, signature help, and inlay hints.
+
+Formatting is not implemented. Protocol tests send JSON-RPC messages over
+pipes and verify responses against fixtures.
 
 ### 11.5 Debug information and debugging API
 

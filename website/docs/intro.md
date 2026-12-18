@@ -5,22 +5,23 @@ slug: /
 
 # LucidScript
 
-LucidScript is the language compiled by the `lucid` tool in this repository. A source file is a sequence of declarations. There is no executable module body: the host calls an exported function, and each instance has its own state.
+LucidScript is a small, statically typed language for embedding scripts in an application. Write `.luc` source, compile it to a `.lux` module, and call its exported functions from the command line or an application that embeds the virtual machine.
 
-Build the compiler and runtime from the repository root:
-
-```
-cmake -S . -B build -G "Visual Studio 18 2026" -A x64
-cmake --build build --config Debug
-```
-
-Then:
-
-```
-build\Debug\lucid.exe run program.luc Main
-build\Debug\lucid.exe emit-manifest program.luc
+```text title="hello.luc"
+export String Greet(String name)
+    return "Hello, " + name + "!"
+end
 ```
 
-`lucid run` compiles `.luc` source or loads a `.lux` module, calls the named export (the first export when the name is omitted), and prints the result. `lucid check` accepts several files and `--json` writes machine-readable diagnostics. `lucid build --manifest` writes the manifest beside the module, and `--source-root` selects the directory searched for imports. `emit-manifest` prints manifest JSON, or writes it with `-o`, and does not run the module.
+`lucid run hello.luc Greet Ada` prints `Hello, Ada!`. The CLI calls `Greet` and prints its return value; the script doesn't need a printing function.
 
-The pages here match the language that currently compiles and runs. `lucid lsp` answers diagnostics, hover, completion, and semantic tokens over stdio. Hover shows the declared type, qualified name, and attributes of the declaration, local, parameter, or expression under the cursor, and a function signature when the name is a function. Go to definition resolves functions, locals, parameters, fields, methods, types, imports, enum members, and attributes, including a name imported from another open file or from a sibling module on disk. `lucid build --cache DIR` reuses a content-addressed module cache, and `--strip-locals` omits local names from the debug tables. Breakpoints and step into, over, and out pause a task without giving up fuel or memory limits.
+## Find your starting point
+
+- [Quickstart](./quickstart.md): build `lucid` from source and run the program above.
+- [Tutorial](./tutorial.md): write a small program with functions, a loop, and a choice.
+- [Examples](./examples.md): look up a key, handle a recoverable error, or work with structured state.
+- [Language reference](./syntax.md): look up declarations, operators, and control flow.
+- [Tooling](./cli.md): check and compile scripts, inspect modules, or [connect an editor](./editor.md).
+- [Embedding](./runtime.md): call scripts from an application, bind host functions, and manage state.
+
+There is no executable top-level body or required `Main` function. The host chooses which export to call. It also supplies capabilities such as logging and owns the lifetime of each script instance.
