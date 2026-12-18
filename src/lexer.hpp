@@ -52,6 +52,8 @@ namespace lucid
         KwLambda,
         KwConst,
         KwHandle,
+        KwImport,
+        KwFrom,
 
         LParen,
         RParen,

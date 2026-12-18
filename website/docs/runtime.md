@@ -12,11 +12,11 @@ Constants of enums, structs, optionals, results, tuples, arrays, and maps are ta
 
 `lucid_runtime_create` owns modules, instances, snapshots, and type tokens. `lucid_module_load` verifies a module before it becomes a handle. `lucid_instance_create` copies state defaults and binds every extern. A missing import is an error. Limits are a memory cap and a maximum number of live call frames. Fuel is supplied per call. Zero means zero, not unlimited.
 
-`lucid_call` runs an export to completion. Arguments and results use the C value ABI: none, bool, int, float, string, and struct. Strings returned to the host stay valid until the next mutating call on that instance. A struct result carries the module's struct type token and its words.
+`lucid_call` runs an export to completion. Arguments and results use the C value ABI: none, bool, int, float, string, struct, and handle. Strings returned to the host stay valid until the next mutating call on that instance. A struct result carries the module's struct type token and its words. A handle carries its bits and the nominal type token.
 
 `lucid_instance_get_state` and `lucid_instance_set_state` accept a bare or qualified field name. The field must be boundary-compatible, so an enum, optional, tuple, result, array, or map state returns `LUCID_ERR_UNSUPPORTED_TYPE`. Struct state can be read and written. A struct with the wrong word count is rejected.
 
-`lucid_module_find_type` resolves a qualified name such as `main.Point`. `lucid_module_get_info` reports struct and enum counts.
+`lucid_module_find_type` resolves a qualified name such as `main.Point` or `app.Resource`. `lucid_module_get_info` reports struct and enum counts. A bundled module lists every source file. State and host-import metadata use the declaring module's qualified name, so an imported field is `util.hits` and an imported extern is `util.hostWrite`.
 
 ## Manifest
 

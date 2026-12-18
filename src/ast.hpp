@@ -73,7 +73,9 @@ namespace lucid
         Assert,
         Assign,
         ExprStmt,
-        ClassDef
+        ClassDef,
+        Import,
+        HandleDef
     };
 
     struct Stmt;

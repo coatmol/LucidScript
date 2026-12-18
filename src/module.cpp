@@ -600,6 +600,8 @@ namespace lucid
                 text += display_type(module, desc.children.back(), depth + 1);
                 return text;
             }
+            case TypeForm::Handle:
+                return "Handle<" + (desc.name.empty() ? std::string("?") : desc.name) + ">";
             }
             return "<invalid>";
         }
@@ -619,6 +621,7 @@ namespace lucid
                 return true;
             case TypeForm::Class:
             case TypeForm::Function:
+            case TypeForm::Handle:
                 return false;
             case TypeForm::Optional:
                 return desc.children.size() == 1 &&
@@ -658,7 +661,8 @@ namespace lucid
             return false;
         }
         TypeForm form = module.types[id.value].form;
-        return form == TypeForm::Primitive || form == TypeForm::Struct;
+        return form == TypeForm::Primitive || form == TypeForm::Struct ||
+               form == TypeForm::Handle;
     }
 
     bool is_abi_return(const Module &module, TypeId id)

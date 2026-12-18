@@ -101,7 +101,7 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
         lucid_status status = LUCID_OK;
         std::string message;
         if (!value_from_lucid(mod, arguments[i], fn.signature.params[i], converted, status,
-                              message))
+                              message, self))
         {
             return fail(error, status, message);
         }

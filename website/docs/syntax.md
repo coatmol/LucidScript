@@ -27,6 +27,28 @@ Parameters are `Type name`. Locals are `Type name = expression`, or `name = expr
 
 `const` names a constant and is written in `SCREAMING_SNAKE_CASE`. Exported functions are warned toward `PascalCase`. Other functions are warned toward `camelCase`. These are warnings, not errors.
 
+## Imports and handles
+
+```
+import util
+
+export Int Main()
+    return util.Twice(3)
+end
+```
+
+`import util` compiles the sibling file `util.luc` into the same module. `from util import Twice` binds an exported name directly. Imports are acyclic. Only names marked `export` are visible to another file. A bundled module keeps its own state: inside that file the field is `hits` or `state.hits`, and from the importer it is `util.state.hits`. Metadata reports that field as `util.hits`. Only the root file's exported functions are host entry points. An `extern` in an imported file is still a host function and must be bound.
+
+```
+extern handle Resource
+
+export Resource echo(Resource value)
+    return value
+end
+```
+
+`extern handle Resource` declares a nominal handle type. `Handle<Resource>` is the same type. Language code can store, pass, return, and compare handles of one type with `==` and `!=`. It cannot create a handle, order one, or read its bits. The host passes the bits and the type token. Two loaded modules with the same module name and handle name accept each other's tokens. A forged token is `LUCID_ERR_BAD_HANDLE`. A different handle type or a non-handle value is `LUCID_ERR_TYPE_MISMATCH`. Handles are not serializable. An uninitialized handle state field is zero bits.
+
 ## Statements
 
 ```

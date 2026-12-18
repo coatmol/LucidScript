@@ -66,11 +66,11 @@ namespace lucid
         {
             for (const StateField &field : module.states)
             {
-                qualified_states.push_back(module.name + "." + field.name);
+                qualified_states.push_back(metadata_name(module.name, field.name));
             }
             for (const HostImport &imp : module.imports)
             {
-                qualified_imports.push_back(module.name + "." + imp.name);
+                qualified_imports.push_back(metadata_name(module.name, imp.name));
             }
             for (const Export &ex : module.exports)
             {
@@ -126,13 +126,25 @@ namespace lucid
             for (std::size_t i = 0; i < module.types.size(); ++i)
             {
                 const ModuleType &desc = module.types[i];
-                if (desc.form != TypeForm::Struct && desc.form != TypeForm::Enum)
+                if (desc.form != TypeForm::Struct && desc.form != TypeForm::Enum &&
+                    desc.form != TypeForm::Handle)
                 {
                     continue;
                 }
                 auto type = std::make_shared<TypeDesc>();
-                type->kind = desc.form == TypeForm::Struct ? LUCID_TYPE_STRUCT : LUCID_TYPE_ENUM;
-                type->name = module.name + "." + desc.name;
+                if (desc.form == TypeForm::Struct)
+                {
+                    type->kind = LUCID_TYPE_STRUCT;
+                }
+                else if (desc.form == TypeForm::Enum)
+                {
+                    type->kind = LUCID_TYPE_ENUM;
+                }
+                else
+                {
+                    type->kind = LUCID_TYPE_HANDLE;
+                }
+                type->name = metadata_name(module.name, desc.name);
                 type->word_count = desc.word_count;
                 type->members = desc.members;
                 make_type(type);
@@ -388,6 +400,20 @@ namespace lucid
                         const std::string *borrowed_string, lucid_value *out)
         {
             if (out && module_data && type_index_valid(module_data->module, value.type) &&
+                module_data->module.types[value.type.value].form == TypeForm::Handle)
+            {
+                std::uint64_t bits = 0;
+                std::memcpy(&bits, &value.integer, sizeof(bits));
+                lucid_type token{0};
+                if (value.type.value < module_data->type_descs.size() &&
+                    module_data->type_descs[value.type.value])
+                {
+                    token.token = module_data->type_descs[value.type.value]->token;
+                }
+                *out = lucid_value_handle(bits, token);
+                return;
+            }
+            if (out && module_data && type_index_valid(module_data->module, value.type) &&
                 module_data->module.types[value.type.value].form == TypeForm::Struct)
             {
                 *out = lucid_value_none();
@@ -432,8 +458,44 @@ namespace lucid
         }
 
         bool value_from_lucid(const Module &module, const lucid_value &input, TypeId expected,
-                              Value &out, lucid_status &status, std::string &message)
+                              Value &out, lucid_status &status, std::string &message,
+                              Runtime *runtime)
         {
+            if (type_index_valid(module, expected) &&
+                module.types[expected.value].form == TypeForm::Handle)
+            {
+                if (input.kind != LUCID_VALUE_HANDLE)
+                {
+                    status = LUCID_ERR_TYPE_MISMATCH;
+                    message = "expected a handle value";
+                    return false;
+                }
+                if (!runtime)
+                {
+                    status = LUCID_ERR_BAD_HANDLE;
+                    message = "handle type token is not valid";
+                    return false;
+                }
+                std::shared_ptr<TypeDesc> desc = runtime->types.get(input.as.handle.type.token);
+                if (!desc || desc->kind != LUCID_TYPE_HANDLE)
+                {
+                    status = LUCID_ERR_BAD_HANDLE;
+                    message = "handle type token is not valid";
+                    return false;
+                }
+                const std::string expected_name =
+                    metadata_name(module.name, module.types[expected.value].name);
+                if (desc->name != expected_name)
+                {
+                    status = LUCID_ERR_TYPE_MISMATCH;
+                    message = "handle type does not match";
+                    return false;
+                }
+                out = Value::none();
+                out.type = expected;
+                std::memcpy(&out.integer, &input.as.handle.bits, sizeof(out.integer));
+                return true;
+            }
             if (type_index_valid(module, expected) &&
                 module.types[expected.value].form == TypeForm::Struct)
             {
@@ -637,7 +699,7 @@ namespace lucid
         {
             for (std::size_t i = 0; i < module.states.size(); ++i)
             {
-                if (module.name + "." + module.states[i].name == name)
+                if (metadata_name(module.name, module.states[i].name) == name)
                 {
                     return static_cast<int>(i);
                 }
@@ -678,6 +740,15 @@ namespace lucid
                 return name;
             }
             return module_name + "." + name;
+        }
+
+        std::string metadata_name(const std::string &module_name, const std::string &name)
+        {
+            if (name.find('.') != std::string::npos)
+            {
+                return name;
+            }
+            return qualified_name(module_name, name);
         }
 
         void populate_snapshot_info(const SnapshotData &snapshot, lucid_snapshot_info *out)

@@ -230,6 +230,15 @@ namespace lucid
                     }
                     out += ">";
                 }
+                while (match(TokenKind::Dot))
+                {
+                    if (!check(TokenKind::Identifier))
+                    {
+                        return fail("expected a name");
+                    }
+                    out += ".";
+                    out += advance().text;
+                }
                 return true;
             }
 
@@ -565,7 +574,7 @@ namespace lucid
                     if (check(TokenKind::Dot))
                     {
                         advance();
-                        if (!check(TokenKind::Identifier))
+                        if (!check(TokenKind::Identifier) && !check(TokenKind::KwState))
                         {
                             fail("expected a member name after '.'");
                             return nullptr;
@@ -720,7 +729,7 @@ namespace lucid
                     expr->end = expr->children.back()->end;
                     return parse_postfix(std::move(expr));
                 }
-                if (token.kind == TokenKind::Identifier)
+                if (token.kind == TokenKind::Identifier || token.kind == TokenKind::KwState)
                 {
                     advance();
                     auto expr = make_expr(ExprKind::Name, token);
@@ -1838,12 +1847,102 @@ namespace lucid
                 return stmt;
             }
 
+            StmtPtr parse_handle(const Token &start_token, bool exported)
+            {
+                if (!expect(TokenKind::KwHandle, "'handle'"))
+                {
+                    return nullptr;
+                }
+                if (!check(TokenKind::Identifier))
+                {
+                    fail("expected a handle type name");
+                    return nullptr;
+                }
+                const Token &name = advance();
+                auto stmt = std::make_unique<Stmt>();
+                stmt->kind = StmtKind::HandleDef;
+                stmt->line = start_token.line;
+                stmt->column = start_token.column;
+                stmt->start = static_cast<std::uint32_t>(start_token.start);
+                stmt->name = name.text;
+                stmt->exported = exported;
+                if (!expect_newline())
+                {
+                    return nullptr;
+                }
+                stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                return stmt;
+            }
+
             bool parse_module(AstModule &module)
             {
                 skip_layout();
                 while (!check(TokenKind::EndOfFile))
                 {
                     const Token &token = peek();
+                    if (token.kind == TokenKind::KwImport)
+                    {
+                        advance();
+                        if (!check(TokenKind::Identifier))
+                        {
+                            return fail("expected a module name");
+                        }
+                        const Token &name = advance();
+                        auto stmt = std::make_unique<Stmt>();
+                        stmt->kind = StmtKind::Import;
+                        stmt->line = token.line;
+                        stmt->column = token.column;
+                        stmt->start = static_cast<std::uint32_t>(token.start);
+                        stmt->name = name.text;
+                        if (!expect_newline())
+                        {
+                            return false;
+                        }
+                        stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        module.items.push_back(std::move(stmt));
+                        skip_layout();
+                        continue;
+                    }
+                    if (token.kind == TokenKind::KwFrom)
+                    {
+                        advance();
+                        if (!check(TokenKind::Identifier))
+                        {
+                            return fail("expected a module name");
+                        }
+                        const Token &module_name = advance();
+                        if (!expect(TokenKind::KwImport, "'import'"))
+                        {
+                            return false;
+                        }
+                        if (!check(TokenKind::Identifier))
+                        {
+                            return fail("expected a name to import");
+                        }
+                        auto stmt = std::make_unique<Stmt>();
+                        stmt->kind = StmtKind::Import;
+                        stmt->line = token.line;
+                        stmt->column = token.column;
+                        stmt->start = static_cast<std::uint32_t>(token.start);
+                        stmt->name = module_name.text;
+                        stmt->names.push_back(advance().text);
+                        while (match(TokenKind::Comma))
+                        {
+                            if (!check(TokenKind::Identifier))
+                            {
+                                return fail("expected a name to import");
+                            }
+                            stmt->names.push_back(advance().text);
+                        }
+                        if (!expect_newline())
+                        {
+                            return false;
+                        }
+                        stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        module.items.push_back(std::move(stmt));
+                        skip_layout();
+                        continue;
+                    }
                     if (token.kind == TokenKind::KwState)
                     {
                         advance();
@@ -1889,7 +1988,14 @@ namespace lucid
                         advance();
                         if (check(TokenKind::KwHandle))
                         {
-                            return fail("extern handle declarations arrive in milestone 2e");
+                            StmtPtr stmt = parse_handle(token, false);
+                            if (!stmt)
+                            {
+                                return false;
+                            }
+                            module.items.push_back(std::move(stmt));
+                            skip_layout();
+                            continue;
                         }
                         if (check(TokenKind::KwExport))
                         {
@@ -1911,6 +2017,18 @@ namespace lucid
                         advance();
                         if (check(TokenKind::KwExtern))
                         {
+                            if (check(TokenKind::KwHandle, 1))
+                            {
+                                advance();
+                                StmtPtr stmt = parse_handle(token, true);
+                                if (!stmt)
+                                {
+                                    return false;
+                                }
+                                module.items.push_back(std::move(stmt));
+                                skip_layout();
+                                continue;
+                            }
                             return fail("'extern' functions cannot be exported");
                         }
                         if (check(TokenKind::KwDef))

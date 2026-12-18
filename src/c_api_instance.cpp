@@ -51,7 +51,7 @@ extern "C" lucid_status lucid_instance_create(lucid_runtime *runtime,
         for (std::size_t i = 0; i < mod.imports.size(); ++i)
         {
             const HostImport &imp = mod.imports[i];
-            const std::string qualified = qualified_name(mod.name, imp.name);
+            const std::string qualified = metadata_name(mod.name, imp.name);
             bool found = false;
             for (uint32_t j = 0; j < import_count; ++j)
             {
@@ -340,7 +340,7 @@ extern "C" lucid_status lucid_instance_set_state(lucid_runtime *runtime,
     Value converted;
     lucid_status status = LUCID_OK;
     std::string message;
-    if (!value_from_lucid(mod, *value, field.type, converted, status, message))
+    if (!value_from_lucid(mod, *value, field.type, converted, status, message, self))
     {
         return fail(error, status, message);
     }

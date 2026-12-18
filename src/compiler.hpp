@@ -3,6 +3,7 @@
 #include "module.hpp"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lucid
@@ -12,6 +13,8 @@ namespace lucid
     {
         bool include_debug_lines = true;
         bool naming_warnings = true;
+        std::string base_directory;
+        std::unordered_map<std::string, std::string> bundled_sources;
     };
 
     struct CompileResult

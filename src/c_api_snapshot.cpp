@@ -409,7 +409,7 @@ extern "C" lucid_status lucid_instance_restore(lucid_runtime *runtime,
         for (std::size_t i = 0; i < mod.states.size(); ++i)
         {
             const StateField &field = mod.states[i];
-            std::string field_qualified = qualified_name(mod.name, field.name);
+            std::string field_qualified = metadata_name(mod.name, field.name);
             RestoreEntryData entry;
             entry.field_name = field_qualified;
             entry.field_type = type_token(field.type);
@@ -431,7 +431,7 @@ extern "C" lucid_status lucid_instance_restore(lucid_runtime *runtime,
                 std::vector<std::size_t> candidates;
                 for (const std::string &old_name : field.formerly)
                 {
-                    std::string old_qualified = qualified_name(mod.name, old_name);
+                    std::string old_qualified = metadata_name(mod.name, old_name);
                     for (std::size_t j = 0; j < snap->fields.size(); ++j)
                     {
                         if (snap->fields[j].name == old_qualified ||

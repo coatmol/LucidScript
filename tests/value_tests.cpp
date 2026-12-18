@@ -1,6 +1,8 @@
 #include "test_common.hpp"
 #include "vm.hpp"
 
+#include <lucid/lucid.h>
+
 #include <cstring>
 #include <limits>
 #include <string>
@@ -213,6 +215,7 @@ namespace
     void test_iteration_assert_snapshots();
     void test_classes();
     void test_closures();
+    void test_imports_and_handles();
 
 } // namespace
 
@@ -298,6 +301,7 @@ int main()
     test_iteration_assert_snapshots();
     test_classes();
     test_closures();
+    test_imports_and_handles();
     std::printf("value_tests passed\n");
     return 0;
 }
@@ -1554,5 +1558,355 @@ namespace
         CHECK(run_limit("Collect", collect_limit) == LUCID_OK);
         std::uint64_t hold_limit = frame_bytes(hold) + retained + fat_bytes - 1;
         CHECK(run_limit("Hold", hold_limit) == LUCID_ERR_LIMIT_MEMORY);
+    }
+
+    lucid::Module compile_with(const std::string &source, const lucid::CompileOptions &options,
+                               const std::string &module_name = "main")
+    {
+        lucid::CompileResult result =
+            lucid::compile_source(source, module_name, module_name + ".luc", options);
+        if (!result.ok)
+        {
+            std::fprintf(stderr, "compile failed at %u:%u: %s\n", result.diagnostic.line,
+                         result.diagnostic.column, result.diagnostic.message.c_str());
+            std::exit(1);
+        }
+        return std::move(result.module);
+    }
+
+    lucid::Value call_module(const lucid::Module &module, const std::string &name,
+                             const std::vector<lucid::Value> &args,
+                             lucid::VmCallbacks callbacks = {})
+    {
+        std::vector<lucid::Value> state(module.states.size());
+        for (std::size_t i = 0; i < module.states.size(); ++i)
+        {
+            state[i] = lucid::Value::from_constant(module, module.states[i].default_value);
+        }
+        lucid::VmContext context;
+        context.module = &module;
+        context.state = state.empty() ? nullptr : &state;
+        context.callbacks = callbacks;
+        context.max_stack_depth = 16;
+        context.memory_limit = 1u << 20;
+        context.base_memory = static_cast<std::uint64_t>(state.size()) * sizeof(lucid::Value);
+        lucid::VmExecution execution;
+        lucid::VmError error;
+        lucid_status started =
+            lucid::vm_start(context, test::find_function(module, name), args, execution, error);
+        if (started != LUCID_OK)
+        {
+            std::fprintf(stderr, "vm_start %s failed: %s\n", name.c_str(), error.message.c_str());
+            std::exit(1);
+        }
+        lucid_status status = lucid::vm_run(context, execution, 1000000, error);
+        if (status != LUCID_OK)
+        {
+            std::fprintf(stderr, "vm_run %s failed: %s\n", name.c_str(), error.message.c_str());
+            std::exit(1);
+        }
+        return execution.result;
+    }
+
+    void require_status(lucid_status actual, lucid_status expected, const lucid_error &error)
+    {
+        if (actual != expected)
+        {
+            std::fprintf(stderr, "status %d expected %d (%s)\n", static_cast<int>(actual),
+                         static_cast<int>(expected), error.message);
+            std::exit(1);
+        }
+    }
+
+    void test_imports_and_handles()
+    {
+        const std::string util =
+            "export Int Twice(Int n)\n"
+            "    return n * 2\n"
+            "end\n"
+            "Int hits\n"
+            "export Void Bump()\n"
+            "    hits = hits + 1\n"
+            "    return None\n"
+            "end\n"
+            "Int hidden(Int n)\n"
+            "    return n\n"
+            "end\n"
+            "export class Counter\n"
+            "    Int n = 0\n"
+            "    Int add(Int x)\n"
+            "        self.n = self.n + x\n"
+            "        return self.n\n"
+            "    end\n"
+            "end\n"
+            "export enum Mode\n"
+            "    Idle\n"
+            "    Ready\n"
+            "end\n"
+            "extern Void hostWrite(Int n)\n"
+            "export Int Ping(Int n)\n"
+            "    hostWrite(n)\n"
+            "    return n\n"
+            "end\n";
+        lucid::CompileOptions options;
+        options.bundled_sources.emplace("util", util);
+        const std::string root =
+            "import util\n"
+            "Int attempts = 0\n"
+            "export Int Go(Int n)\n"
+            "    util.Bump()\n"
+            "    util.Counter box = util.Counter()\n"
+            "    Int added = box.add(n)\n"
+            "    util.Mode mode = util.Mode.Ready\n"
+            "    if mode == util.Mode.Idle then\n"
+            "        return 0\n"
+            "    end\n"
+            "    attempts = util.Twice(n) + added + util.state.hits\n"
+            "    return attempts\n"
+            "end\n";
+        lucid::Module module = compile_with(root, options);
+        CHECK(module.exports.size() == 1);
+        CHECK(module.exports[0].name == "Go");
+        CHECK(module.sources.size() == 2);
+        bool saw_twice = false;
+        bool saw_hidden = false;
+        for (const lucid::Function &fn : module.functions)
+        {
+            if (fn.name == "util.Twice")
+            {
+                saw_twice = true;
+            }
+            if (fn.name == "util.hidden")
+            {
+                saw_hidden = true;
+            }
+        }
+        CHECK(saw_twice);
+        CHECK(saw_hidden);
+        bool saw_hits = false;
+        bool saw_attempts = false;
+        for (const lucid::StateField &field : module.states)
+        {
+            if (field.name == "util.hits")
+            {
+                saw_hits = true;
+            }
+            if (field.name == "attempts")
+            {
+                saw_attempts = true;
+            }
+        }
+        CHECK(saw_hits);
+        CHECK(saw_attempts);
+        CHECK(module.imports.size() == 1);
+        CHECK(module.imports[0].name == "util.hostWrite");
+        lucid::Value three = lucid::Value::int_value(3);
+        CHECK_EQ(call_module(module, "Go", {three}).integer, 10);
+        lucid::Module loaded = test::load_ok(lucid::write_module(module));
+        CHECK_EQ(call_module(loaded, "Go", {three}).integer, 10);
+
+        const std::string from_root =
+            "from util import Twice, Counter, Mode\n"
+            "export Int Go(Int n)\n"
+            "    Counter box = Counter()\n"
+            "    if Mode.Ready == Mode.Idle then\n"
+            "        return 0\n"
+            "    end\n"
+            "    return Twice(n) + box.add(1)\n"
+            "end\n";
+        lucid::Module from_module = compile_with(from_root, options);
+        CHECK_EQ(call_module(from_module, "Go", {three}).integer, 7);
+
+        const std::string ping_root =
+            "import util\n"
+            "export Int Go(Int n)\n"
+            "    return util.Ping(n)\n"
+            "end\n";
+        lucid::Module ping = compile_with(ping_root, options);
+        int seen = -1;
+        lucid::VmCallbacks callbacks;
+        callbacks.context = &seen;
+        callbacks.call_host = [](void *context, std::uint32_t, const lucid::Value *args,
+                                 std::uint32_t count, lucid::Value &result, std::string &) {
+            if (count == 1)
+            {
+                *static_cast<int *>(context) = static_cast<int>(args[0].integer);
+            }
+            result = lucid::Value::none();
+            return LUCID_OK;
+        };
+        CHECK_EQ(call_module(ping, "Go", {lucid::Value::int_value(4)}, callbacks).integer, 4);
+        CHECK_EQ(seen, 4);
+
+        lucid::CompileResult missing =
+            lucid::compile_source("import missing\n", "main", "main.luc");
+        CHECK(!missing.ok);
+        CHECK(missing.diagnostic.message.find("cannot find") != std::string::npos);
+        lucid::CompileOptions cycle_options;
+        cycle_options.bundled_sources.emplace("b", "import a\n");
+        lucid::CompileResult cycle =
+            lucid::compile_source("import b\n", "a", "a.luc", cycle_options);
+        CHECK(!cycle.ok);
+        CHECK(cycle.diagnostic.message.find("cycle") != std::string::npos);
+        lucid::CompileResult private_call = lucid::compile_source(
+            "import util\n"
+            "export Int Go()\n"
+            "    return util.hidden(1)\n"
+            "end\n",
+            "main", "main.luc", options);
+        CHECK(!private_call.ok);
+        CHECK(private_call.diagnostic.message.find("no member") != std::string::npos);
+        lucid::CompileResult private_from = lucid::compile_source(
+            "from util import hidden\n", "main", "main.luc", options);
+        CHECK(!private_from.ok);
+        CHECK(private_from.diagnostic.message.find("not exported") != std::string::npos);
+
+        lucid::Diagnostic ordering = lucid::compile_source(
+                                         "extern handle Resource\n"
+                                         "export Bool bad(Resource left, Resource right)\n"
+                                         "    return left < right\n"
+                                         "end\n",
+                                         "main", "main.luc")
+                                         .diagnostic;
+        CHECK(ordering.valid);
+        CHECK(ordering.message.find("handle") != std::string::npos);
+
+        const std::string handles =
+            "extern handle Resource\n"
+            "extern handle Other\n"
+            "Resource held\n"
+            "export Resource echo(Resource value)\n"
+            "    return value\n"
+            "end\n"
+            "export Bool same(Resource left, Resource right)\n"
+            "    return left == right\n"
+            "end\n"
+            "export Void keep(Resource value)\n"
+            "    held = value\n"
+            "    return None\n"
+            "end\n";
+        lucid::Module handle_module = test::compile_ok(handles, "app", "app.luc");
+        bool held_serializable = true;
+        for (const lucid::StateField &field : handle_module.states)
+        {
+            if (field.name == "held")
+            {
+                held_serializable = field.serializable;
+                CHECK(field.abi_compatible);
+            }
+        }
+        CHECK(!held_serializable);
+        std::vector<std::uint8_t> handle_bytes = lucid::write_module(handle_module);
+        std::vector<std::uint8_t> other_bytes = lucid::write_module(handle_module);
+
+        lucid_error error;
+        std::memset(&error, 0, sizeof(error));
+        lucid_runtime *runtime = nullptr;
+        require_status(lucid_runtime_create(&runtime, &error), LUCID_OK, error);
+        lucid_module first;
+        first.token = 0;
+        lucid_module second;
+        second.token = 0;
+        require_status(lucid_module_load(runtime, handle_bytes.data(), handle_bytes.size(), &first,
+                                         &error),
+                       LUCID_OK, error);
+        require_status(lucid_module_load(runtime, other_bytes.data(), other_bytes.size(), &second,
+                                         &error),
+                       LUCID_OK, error);
+        lucid_type resource_v1{0};
+        lucid_type resource_v2{0};
+        lucid_type other_type{0};
+        require_status(lucid_module_find_type(runtime, first, lucid_str_from_cstr("app.Resource"),
+                                              &resource_v1, &error),
+                       LUCID_OK, error);
+        require_status(lucid_module_find_type(runtime, second, lucid_str_from_cstr("app.Resource"),
+                                              &resource_v2, &error),
+                       LUCID_OK, error);
+        require_status(lucid_module_find_type(runtime, second, lucid_str_from_cstr("app.Other"),
+                                              &other_type, &error),
+                       LUCID_OK, error);
+        CHECK(resource_v1.token != 0);
+        CHECK(resource_v2.token != 0);
+        CHECK(resource_v1.token != resource_v2.token);
+
+        lucid_instance instance;
+        instance.token = 0;
+        require_status(lucid_instance_create(runtime, second, nullptr, nullptr, 0, &instance, &error),
+                       LUCID_OK, error);
+        const std::uint64_t bits = 0x8000000000000001ULL;
+        lucid_value argument = lucid_value_handle(bits, resource_v1);
+        lucid_run_outcome outcome = LUCID_RUN_DONE;
+        lucid_task task{0};
+        lucid_value result = lucid_value_none();
+        require_status(lucid_call(runtime, instance, lucid_str_from_cstr("echo"), &argument, 1,
+                                  LUCID_FUEL_UNLIMITED, &outcome, &task, &result, &error),
+                       LUCID_OK, error);
+        CHECK(outcome == LUCID_RUN_DONE);
+        CHECK(result.kind == LUCID_VALUE_HANDLE);
+        CHECK(result.as.handle.bits == bits);
+        CHECK(result.as.handle.type.token == resource_v2.token);
+
+        lucid_value pair[2] = {lucid_value_handle(bits, resource_v2),
+                               lucid_value_handle(bits, resource_v2)};
+        require_status(lucid_call(runtime, instance, lucid_str_from_cstr("same"), pair, 2,
+                                  LUCID_FUEL_UNLIMITED, &outcome, &task, &result, &error),
+                       LUCID_OK, error);
+        CHECK(result.kind == LUCID_VALUE_BOOL);
+        CHECK(result.as.boolean == 1);
+        pair[1] = lucid_value_handle(bits + 1, resource_v2);
+        require_status(lucid_call(runtime, instance, lucid_str_from_cstr("same"), pair, 2,
+                                  LUCID_FUEL_UNLIMITED, &outcome, &task, &result, &error),
+                       LUCID_OK, error);
+        CHECK(result.as.boolean == 0);
+
+        lucid_type forged{0xFFFFFFFFFFFFFFFFULL};
+        lucid_value forged_value = lucid_value_handle(1, forged);
+        require_status(lucid_call(runtime, instance, lucid_str_from_cstr("echo"), &forged_value, 1,
+                                  LUCID_FUEL_UNLIMITED, &outcome, &task, &result, &error),
+                       LUCID_ERR_BAD_HANDLE, error);
+        lucid_value wrong = lucid_value_handle(1, other_type);
+        require_status(lucid_call(runtime, instance, lucid_str_from_cstr("echo"), &wrong, 1,
+                                  LUCID_FUEL_UNLIMITED, &outcome, &task, &result, &error),
+                       LUCID_ERR_TYPE_MISMATCH, error);
+        lucid_value integer = lucid_value_int(1);
+        require_status(lucid_call(runtime, instance, lucid_str_from_cstr("echo"), &integer, 1,
+                                  LUCID_FUEL_UNLIMITED, &outcome, &task, &result, &error),
+                       LUCID_ERR_TYPE_MISMATCH, error);
+
+        require_status(lucid_call(runtime, instance, lucid_str_from_cstr("keep"), &argument, 1,
+                                  LUCID_FUEL_UNLIMITED, &outcome, &task, &result, &error),
+                       LUCID_OK, error);
+        lucid_value stored = lucid_value_none();
+        require_status(lucid_instance_get_state(runtime, instance, lucid_str_from_cstr("app.held"),
+                                                &stored, &error),
+                       LUCID_OK, error);
+        CHECK(stored.kind == LUCID_VALUE_HANDLE);
+        CHECK(stored.as.handle.bits == bits);
+        CHECK(stored.as.handle.type.token == resource_v2.token);
+
+        lucid_state_info state_info;
+        std::memset(&state_info, 0, sizeof(state_info));
+        require_status(lucid_module_get_state_info(runtime, second, 0, &state_info, &error),
+                       LUCID_OK, error);
+        CHECK(state_info.name.length == std::strlen("app.held"));
+        CHECK(std::memcmp(state_info.name.data, "app.held", state_info.name.length) == 0);
+        CHECK((state_info.flags & LUCID_STATE_SERIALIZABLE) == 0);
+        CHECK((state_info.flags & LUCID_STATE_ABI_COMPATIBLE) != 0);
+
+        lucid_snapshot snapshot;
+        snapshot.token = 0;
+        require_status(lucid_snapshot_take(runtime, instance, &snapshot, nullptr, &error), LUCID_OK,
+                       error);
+        std::uint32_t field_count = 0;
+        require_status(lucid_snapshot_field_count(runtime, snapshot, &field_count, &error), LUCID_OK,
+                       error);
+        CHECK(field_count == 1);
+        lucid_snapshot_field_info field_info;
+        std::memset(&field_info, 0, sizeof(field_info));
+        require_status(lucid_snapshot_get_field_info(runtime, snapshot, 0, &field_info, &error),
+                       LUCID_OK, error);
+        CHECK((field_info.flags & LUCID_SNAPSHOT_FIELD_SKIPPED) != 0);
+        require_status(lucid_snapshot_release(runtime, snapshot, &error), LUCID_OK, error);
+        lucid_runtime_destroy(runtime);
     }
 }

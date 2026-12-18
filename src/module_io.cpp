@@ -144,6 +144,13 @@ namespace lucid
                 case TypeForm::Class:
                 case TypeForm::Function:
                     break;
+                case TypeForm::Handle:
+                {
+                    std::uint64_t bits = 0;
+                    std::memcpy(&bits, &value.integer, sizeof(bits));
+                    u64(bits);
+                    break;
+                }
                 case TypeForm::Primitive:
                     break;
                 }
@@ -474,6 +481,16 @@ namespace lucid
                     return fail("class values are not constants");
                 case TypeForm::Function:
                     return true;
+                case TypeForm::Handle:
+                {
+                    std::uint64_t bits = 0;
+                    if (!u64(bits))
+                    {
+                        return fail(error.empty() ? "handle constant is truncated" : error);
+                    }
+                    std::memcpy(&value.integer, &bits, sizeof(value.integer));
+                    return true;
+                }
                 case TypeForm::Primitive:
                     return fail("unknown type tag in module");
                 }
@@ -917,7 +934,7 @@ namespace lucid
                     return bad(types.error.empty() ? "type section is truncated" : types.error);
                 }
                 if (form < static_cast<std::uint8_t>(TypeForm::Optional) ||
-                    form > static_cast<std::uint8_t>(TypeForm::Function))
+                    form > static_cast<std::uint8_t>(TypeForm::Handle))
                 {
                     return bad("type section has an unknown type form");
                 }
@@ -1565,6 +1582,8 @@ namespace lucid
                 return false;
             case TypeForm::Function:
                 return value.items.empty() && value.words.empty() && value.tag == 0;
+            case TypeForm::Handle:
+                return value.items.empty() && value.words.empty() && value.tag == 0;
             case TypeForm::Primitive:
                 break;
             }
@@ -1822,6 +1841,15 @@ namespace lucid
                         desc.word_count != 0 || !desc.name.empty())
                     {
                         error = "function type is malformed";
+                        return false;
+                    }
+                }
+                else if (desc.form == TypeForm::Handle)
+                {
+                    if (desc.name.empty() || !desc.children.empty() || !desc.fields.empty() ||
+                        !desc.members.empty() || desc.word_count != 0)
+                    {
+                        error = "handle type is malformed";
                         return false;
                     }
                 }

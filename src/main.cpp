@@ -74,8 +74,11 @@ namespace
             std::fprintf(stderr, "lucid: cannot read '%s'\n", path.c_str());
             return false;
         }
+        lucid::CompileOptions options;
+        std::filesystem::path file(path);
+        options.base_directory = file.parent_path().string();
         lucid::CompileResult result =
-            lucid::compile_source(source, module_name_from_path(path), path);
+            lucid::compile_source(source, module_name_from_path(path), path, options);
         if (!result.ok)
         {
             report_diagnostic(path, result.diagnostic);

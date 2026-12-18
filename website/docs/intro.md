@@ -23,4 +23,4 @@ build\Debug\lucid.exe emit-manifest program.luc
 
 `lucid run` compiles `.luc` source or loads a `.lux` module, calls the named export (the first export when the name is omitted), and prints the result. `emit-manifest` prints manifest JSON and does not run the module.
 
-The pages here match the language that currently compiles and runs. Later design notes for module imports, handles, attributes, and `wait` are not part of this language yet.
+The pages here match the language that currently compiles and runs. Later design notes for attributes and `wait` are not part of this language yet.

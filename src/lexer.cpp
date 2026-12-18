@@ -129,7 +129,9 @@ namespace lucid
                     {"super", TokenKind::KwSuper},
                     {"lambda", TokenKind::KwLambda},
                     {"const", TokenKind::KwConst},
-                    {"handle", TokenKind::KwHandle}};
+                    {"handle", TokenKind::KwHandle},
+                    {"import", TokenKind::KwImport},
+                    {"from", TokenKind::KwFrom}};
                 auto it = keywords.find(text);
                 if (it == keywords.end())
                 {
@@ -901,6 +903,10 @@ namespace lucid
             return "'const'";
         case TokenKind::KwHandle:
             return "'handle'";
+        case TokenKind::KwImport:
+            return "'import'";
+        case TokenKind::KwFrom:
+            return "'from'";
         case TokenKind::LParen:
             return "'('";
         case TokenKind::RParen:

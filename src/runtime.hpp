@@ -343,7 +343,8 @@ namespace lucid
         bool str_slice_valid(lucid_str text);
         std::string str_to_std(lucid_str text);
         bool value_from_lucid(const Module &module, const lucid_value &input, TypeId expected,
-                              Value &out, lucid_status &status, std::string &message);
+                              Value &out, lucid_status &status, std::string &message,
+                              Runtime *runtime);
         bool build_snap_node(const Module &module, TypeId type, const Value &value, SnapNode &node);
         bool value_from_snap(const Module &module, TypeId expected, const SnapNode &node, Value &out,
                              std::string &message);
@@ -354,6 +355,7 @@ namespace lucid
         int find_state_index(const Module &module, const std::string &name);
         int find_export_index(const Module &module, const std::string &name);
         std::string qualified_name(const std::string &module_name, const std::string &name);
+        std::string metadata_name(const std::string &module_name, const std::string &name);
         std::string manifest_json(const ModuleData &data);
         std::string encode_snapshot(const SnapshotData &snapshot);
         bool decode_snapshot(Runtime &runtime, const std::uint8_t *data, std::size_t length,

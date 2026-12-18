@@ -754,6 +754,8 @@ namespace lucid
             case TypeForm::Class:
             case TypeForm::Function:
                 return left.integer == right.integer;
+            case TypeForm::Handle:
+                return left.type == right.type && left.integer == right.integer;
             case TypeForm::Primitive:
                 return true;
             }
@@ -907,6 +909,7 @@ namespace lucid
             break;
         case TypeForm::Class:
         case TypeForm::Function:
+        case TypeForm::Handle:
             value.integer = 0;
             break;
         case TypeForm::Primitive:
@@ -977,6 +980,9 @@ namespace lucid
         case TypeForm::Class:
         case TypeForm::Function:
             value.integer = 0;
+            break;
+        case TypeForm::Handle:
+            value.integer = constant.integer;
             break;
         case TypeForm::Primitive:
             break;

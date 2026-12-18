@@ -20,6 +20,6 @@ Expected absence and expected failure are values. Faults are traps. A trap poiso
 
 Float division by zero is not a trap. It follows IEEE-754.
 
-Compile-time diagnostics name the construct that is wrong: an unknown type, a struct over 8 words, a struct cycle, a non-boundary export or extern, a reserved constructor name, a map key type that is not `Int`, `Bool`, `String`, or an enum, a `?` whose enclosing function does not return a result with the same error type, a private field read, an override that changes a signature, a subclass `init` that uses `self` before `super().init`, and a lambda with no expected function type.
+Compile-time diagnostics name the construct that is wrong: an unknown type, a struct over 8 words, a struct cycle, a non-boundary export or extern, a reserved constructor name, a map key type that is not `Int`, `Bool`, `String`, or an enum, a `?` whose enclosing function does not return a result with the same error type, a private field read, an override that changes a signature, a subclass `init` that uses `self` before `super().init`, a lambda with no expected function type, a missing or cyclic import, a use of a name another module did not export, and ordering of handle values.
 
 `assert False` is an ordinary trap and poisons the instance. There is no `try`. Traps are reported to the host with the source line of the faulting instruction when debug info is present.

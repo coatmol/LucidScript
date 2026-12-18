@@ -98,7 +98,8 @@ namespace lucid
         Array = 6,
         Map = 7,
         Class = 8,
-        Function = 9
+        Function = 9,
+        Handle = 10
     };
 
     struct StructFieldDesc
