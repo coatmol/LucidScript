@@ -173,6 +173,7 @@ extern "C" lucid_status lucid_module_load(lucid_runtime *runtime, const void *by
         std::uint64_t token = 0;
         {
             std::lock_guard<std::mutex> lock(self->mutex);
+            self->bind_module_types(*module_data);
             token = self->modules.create(module_data);
         }
         if (token == 0)
@@ -233,8 +234,21 @@ extern "C" lucid_status lucid_module_get_info(lucid_runtime *runtime, lucid_modu
     out_details->export_count = static_cast<std::uint32_t>(m.exports.size());
     out_details->import_count = static_cast<std::uint32_t>(m.imports.size());
     out_details->class_count = 0;
-    out_details->struct_count = 0;
-    out_details->enum_count = 0;
+    std::uint32_t struct_count = 0;
+    std::uint32_t enum_count = 0;
+    for (const ModuleType &type : m.types)
+    {
+        if (type.form == TypeForm::Struct)
+        {
+            ++struct_count;
+        }
+        else if (type.form == TypeForm::Enum)
+        {
+            ++enum_count;
+        }
+    }
+    out_details->struct_count = struct_count;
+    out_details->enum_count = enum_count;
     out_details->function_count = static_cast<std::uint32_t>(m.functions.size());
     out_details->source_count = static_cast<std::uint32_t>(m.sources.size());
     out_details->name.data = m.name.data();
@@ -347,8 +361,13 @@ extern "C" lucid_status lucid_module_find_type(lucid_runtime *runtime, lucid_mod
     {
         return fail(error, LUCID_ERR_INVALID_UTF8, "type name is not valid UTF-8");
     }
-    // Milestone 1 has no nominal types.
-    return fail(error, LUCID_ERR_UNKNOWN_TYPE, "type '" + name + "' was not found");
+    auto found = data->types_by_name.find(name);
+    if (found == data->types_by_name.end() || !found->second)
+    {
+        return fail(error, LUCID_ERR_UNKNOWN_TYPE, "type '" + name + "' was not found");
+    }
+    out_type->token = found->second->token;
+    return LUCID_OK;
 }
 
 extern "C" lucid_status lucid_module_state_count(lucid_runtime *runtime, lucid_module module,
@@ -393,7 +412,18 @@ extern "C" lucid_status lucid_module_get_state_info(lucid_runtime *runtime, luci
     const std::string &name = data->qualified_states[index];
     out_info->name.data = name.data();
     out_info->name.length = name.size();
-    out_info->type = self->primitive(field.type);
+    if (field.type.value < data->type_descs.size() && data->type_descs[field.type.value])
+    {
+        out_info->type.token = data->type_descs[field.type.value]->token;
+    }
+    else if (is_primitive(field.type))
+    {
+        out_info->type = self->primitive(primitive_kind(field.type));
+    }
+    else
+    {
+        out_info->type = lucid_type{0};
+    }
     out_info->flags = 0;
     if (field.serializable)
     {
@@ -452,7 +482,7 @@ extern "C" lucid_status lucid_module_get_export_info(lucid_runtime *runtime, luc
     const std::string &name = data->qualified_exports[index];
     out_info->name.data = name.data();
     out_info->name.length = name.size();
-    out_info->type = self->function_type(data->module.functions[ex.function].signature);
+    out_info->type = self->function_type(*data, data->module.functions[ex.function].signature);
     if (out_info->type.token == 0)
     {
         return fail(error, LUCID_ERR_OUT_OF_HOST_MEMORY, "failed to create function type");
@@ -503,7 +533,7 @@ extern "C" lucid_status lucid_module_get_import_info(lucid_runtime *runtime, luc
     out_info->name.data = name.data();
     out_info->name.length = name.size();
     out_info->kind = LUCID_IMPORT_FUNCTION;
-    out_info->type = self->function_type(imp.signature);
+    out_info->type = self->function_type(*data, imp.signature);
     if (out_info->type.token == 0)
     {
         return fail(error, LUCID_ERR_OUT_OF_HOST_MEMORY, "failed to create function type");
@@ -590,7 +620,9 @@ extern "C" lucid_status lucid_type_get_struct_layout(lucid_runtime *runtime, luc
     {
         return fail(error, LUCID_ERR_UNSUPPORTED_TYPE, "type is not a struct");
     }
-    return fail(error, LUCID_ERR_UNSUPPORTED_TYPE, "struct types are not available yet");
+    out_layout->word_count = desc->word_count;
+    out_layout->field_count = static_cast<std::uint32_t>(desc->fields.size());
+    return LUCID_OK;
 }
 
 extern "C" lucid_status lucid_type_get_struct_field(lucid_runtime *runtime, lucid_type type,
@@ -614,5 +646,19 @@ extern "C" lucid_status lucid_type_get_struct_field(lucid_runtime *runtime, luci
     {
         return fail(error, LUCID_ERR_BAD_HANDLE, "type token is not valid");
     }
-    return fail(error, LUCID_ERR_UNSUPPORTED_TYPE, "struct types are not available yet");
+    if (desc->kind != LUCID_TYPE_STRUCT)
+    {
+        return fail(error, LUCID_ERR_UNSUPPORTED_TYPE, "type is not a struct");
+    }
+    if (index >= desc->fields.size())
+    {
+        return fail(error, LUCID_ERR_OUT_OF_BOUNDS, "struct field index is out of bounds");
+    }
+    const TypeField &field = desc->fields[index];
+    out_field->name.data = field.name.data();
+    out_field->name.length = field.name.size();
+    out_field->type.token = field.type ? field.type->token : 0;
+    out_field->word_offset = field.word_offset;
+    out_field->word_count = field.word_count;
+    return LUCID_OK;
 }

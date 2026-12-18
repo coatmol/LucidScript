@@ -65,6 +65,12 @@ extern "C" lucid_status lucid_snapshot_take(lucid_runtime *runtime,
             if (field.serialized)
             {
                 field.value = data->state[i];
+                if (!is_primitive(field.type) &&
+                    !build_snap_node(mod, field.type, field.value, field.node))
+                {
+                    field.serialized = false;
+                    field.value = Value::none();
+                }
             }
             else
             {
@@ -164,7 +170,8 @@ extern "C" lucid_status lucid_snapshot_get_field_info(lucid_runtime *runtime,
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->name.data = field.name.data();
     out_info->name.length = field.name.size();
-    out_info->type = self->primitive(field.type);
+    out_info->type = is_primitive(field.type) ? self->primitive(primitive_kind(field.type))
+                                             : lucid_type{0};
     out_info->flags = field.serialized ? LUCID_SNAPSHOT_FIELD_SERIALIZED
                                        : LUCID_SNAPSHOT_FIELD_SKIPPED;
     return LUCID_OK;
@@ -198,7 +205,10 @@ extern "C" lucid_status lucid_snapshot_read_field(lucid_runtime *runtime,
         return fail(error, LUCID_ERR_UNSUPPORTED_TYPE,
                     "snapshot field '" + field.name + "' was not serialized");
     }
-    fill_data_value(field.value, self->primitive(field.type), out_value);
+    fill_data_value(field.value,
+                    is_primitive(field.type) ? self->primitive(primitive_kind(field.type))
+                                             : lucid_type{0},
+                    out_value);
     return LUCID_OK;
 }
 
@@ -388,8 +398,12 @@ extern "C" lucid_status lucid_instance_restore(lucid_runtime *runtime,
         std::vector<Value> replacements(mod.states.size());
         std::vector<bool> has_replacement(mod.states.size(), false);
 
-        auto type_token = [&](TypeKind kind) -> lucid_type {
-            return self->primitive(kind);
+        auto type_token = [&](TypeId id) -> lucid_type {
+            if (!is_primitive(id))
+            {
+                return lucid_type{0};
+            }
+            return self->primitive(primitive_kind(id));
         };
 
         for (std::size_t i = 0; i < mod.states.size(); ++i)
@@ -469,6 +483,22 @@ extern "C" lucid_status lucid_instance_restore(lucid_runtime *runtime,
                     {
                         entry.outcome = LUCID_RESTORE_NOT_SERIALIZABLE;
                         entry.reason = "snapshot field was skipped because it was not serializable";
+                    }
+                    else if (snapshot_field.node.tag >= 5)
+                    {
+                        Value converted;
+                        std::string why;
+                        if (!value_from_snap(mod, field.type, snapshot_field.node, converted, why))
+                        {
+                            entry.outcome = LUCID_RESTORE_TYPE_INCOMPATIBLE;
+                            entry.reason = why;
+                        }
+                        else
+                        {
+                            entry.outcome = LUCID_RESTORE_RESTORED;
+                            replacements[i] = std::move(converted);
+                            has_replacement[i] = true;
+                        }
                     }
                     else if (field.type != snapshot_field.type)
                     {

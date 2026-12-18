@@ -167,7 +167,7 @@ namespace lucid
                 }
                 else
                 {
-                    frame.locals.push_back(Value::default_for(fn.locals[i]));
+                    frame.locals.push_back(Value::default_for(*context.module, fn.locals[i]));
                 }
             }
             frame.stack.reserve(8);
@@ -262,6 +262,283 @@ namespace lucid
             return true;
         }
 
+        std::uint64_t value_heap_bytes(const Value &value)
+        {
+            std::uint64_t total = value.string.size();
+            total += static_cast<std::uint64_t>(value.items.size()) * sizeof(Value);
+            for (const Value &item : value.items)
+            {
+                total += value_heap_bytes(item);
+            }
+            return total;
+        }
+
+        bool push_copied(VmExecution &execution, Frame &frame, const Value &value)
+        {
+            if (!value.items.empty())
+            {
+                std::uint64_t bytes = value_heap_bytes(value);
+                if (bytes != 0 && !execution.budget.charge(bytes))
+                {
+                    return false;
+                }
+                if (!push_value(execution, frame, value))
+                {
+                    if (bytes != 0 && execution.budget.used >= bytes)
+                    {
+                        execution.budget.used -= bytes;
+                    }
+                    return false;
+                }
+                return true;
+            }
+            return push_value(execution, frame, value);
+        }
+
+        std::uint64_t float_bits(double value)
+        {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &value, 8);
+            return bits;
+        }
+
+        double float_from_bits(std::uint64_t bits)
+        {
+            double value = 0.0;
+            std::memcpy(&value, &bits, 8);
+            return value;
+        }
+
+        std::uint64_t word_from_scalar(const Value &value)
+        {
+            if (value.type == TypeKind::Bool)
+            {
+                return value.boolean ? 1u : 0u;
+            }
+            if (value.type == TypeKind::Int)
+            {
+                std::uint64_t bits = 0;
+                std::memcpy(&bits, &value.integer, 8);
+                return bits;
+            }
+            if (value.type == TypeKind::Float)
+            {
+                return float_bits(value.floating);
+            }
+            if (value.word_count > 0)
+            {
+                return value.words[0];
+            }
+            return value.tag;
+        }
+
+        Value scalar_from_word(const Module &module, TypeId type, std::uint64_t word)
+        {
+            if (type == TypeKind::Bool)
+            {
+                return Value::boolean_value(word != 0);
+            }
+            if (type == TypeKind::Int)
+            {
+                std::int64_t integer = 0;
+                std::memcpy(&integer, &word, 8);
+                return Value::int_value(integer);
+            }
+            if (type == TypeKind::Float)
+            {
+                return Value::float_value(float_from_bits(word));
+            }
+            Value value;
+            value.type = type;
+            if (type_index_valid(module, type) && type_form(module, type) == TypeForm::Enum)
+            {
+                value.tag = static_cast<std::uint16_t>(word);
+                value.word_count = 1;
+                value.words[0] = word;
+                return value;
+            }
+            if (type_index_valid(module, type) && type_form(module, type) == TypeForm::Struct)
+            {
+                value.word_count = static_cast<std::uint8_t>(module.types[type.value].word_count);
+                if (value.word_count > 0)
+                {
+                    value.words[0] = word;
+                }
+                return value;
+            }
+            return value;
+        }
+
+        void append_field_words(const Module &module, std::vector<std::uint64_t> &out,
+                                const Value &value)
+        {
+            if (type_index_valid(module, value.type) &&
+                type_form(module, value.type) == TypeForm::Struct)
+            {
+                for (std::uint8_t i = 0; i < value.word_count; ++i)
+                {
+                    out.push_back(value.words[i]);
+                }
+                return;
+            }
+            out.push_back(word_from_scalar(value));
+        }
+
+        bool values_equal(const Module &module, const Value &left, const Value &right,
+                          std::uint64_t &visits)
+        {
+            visits += 2;
+            if (left.type != right.type)
+            {
+                return false;
+            }
+            if (!type_index_valid(module, left.type) || is_primitive(left.type))
+            {
+                if (left.type == TypeKind::Float)
+                {
+                    return left.floating == right.floating;
+                }
+                if (left.type == TypeKind::Int)
+                {
+                    return left.integer == right.integer;
+                }
+                if (left.type == TypeKind::Bool)
+                {
+                    return left.boolean == right.boolean;
+                }
+                if (left.type == TypeKind::String)
+                {
+                    return left.string == right.string;
+                }
+                return true;
+            }
+            const ModuleType &desc = module.types[left.type.value];
+            switch (desc.form)
+            {
+            case TypeForm::Enum:
+                return left.tag == right.tag;
+            case TypeForm::Struct:
+            {
+                std::size_t cursor = 0;
+                for (const StructFieldDesc &field : desc.fields)
+                {
+                    TypeForm form = type_form(module, field.type);
+                    std::uint16_t count = field.word_count;
+                    if (cursor + count > left.word_count || cursor + count > right.word_count)
+                    {
+                        return false;
+                    }
+                    if (field.type == TypeKind::Float)
+                    {
+                        if (float_from_bits(left.words[cursor]) != float_from_bits(right.words[cursor]))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (form == TypeForm::Struct)
+                    {
+                        Value nested_l;
+                        Value nested_r;
+                        nested_l.type = field.type;
+                        nested_r.type = field.type;
+                        nested_l.word_count = static_cast<std::uint8_t>(count);
+                        nested_r.word_count = static_cast<std::uint8_t>(count);
+                        for (std::uint16_t i = 0; i < count; ++i)
+                        {
+                            nested_l.words[i] = left.words[cursor + i];
+                            nested_r.words[i] = right.words[cursor + i];
+                        }
+                        if (!values_equal(module, nested_l, nested_r, visits))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (left.words[cursor] != right.words[cursor])
+                    {
+                        return false;
+                    }
+                    cursor += count;
+                }
+                return true;
+            }
+            case TypeForm::Optional:
+                if ((left.tag == 0) != (right.tag == 0))
+                {
+                    return false;
+                }
+                if (left.tag == 0)
+                {
+                    return true;
+                }
+                if (left.items.empty() || right.items.empty())
+                {
+                    return false;
+                }
+                return values_equal(module, left.items[0], right.items[0], visits);
+            case TypeForm::Result:
+                if ((left.tag == 0) != (right.tag == 0))
+                {
+                    return false;
+                }
+                if (left.items.empty() || right.items.empty())
+                {
+                    return left.items.empty() && right.items.empty();
+                }
+                return values_equal(module, left.items[0], right.items[0], visits);
+            case TypeForm::Tuple:
+                if (left.items.size() != right.items.size())
+                {
+                    return false;
+                }
+                for (std::size_t i = 0; i < left.items.size(); ++i)
+                {
+                    if (!values_equal(module, left.items[i], right.items[i], visits))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            case TypeForm::Primitive:
+                return true;
+            }
+            return false;
+        }
+
+        lucid_status return_from_frame(const VmContext &context, VmExecution &execution, Value result,
+                                       VmError &error)
+        {
+            if (execution.frames.empty())
+            {
+                execution.result = std::move(result);
+                execution.done = true;
+                return LUCID_OK;
+            }
+            Frame &frame = execution.frames.back();
+            std::uint64_t charged = frame.charged;
+            execution.frames.pop_back();
+            if (charged <= execution.budget.used)
+            {
+                execution.budget.used -= charged;
+            }
+            if (execution.frames.empty())
+            {
+                execution.result = std::move(result);
+                execution.done = true;
+                return LUCID_OK;
+            }
+            Frame &caller = execution.frames.back();
+            if (!push_value(execution, caller, std::move(result)))
+            {
+                if (caller.ip > 0)
+                {
+                    --caller.ip;
+                }
+                return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                            "instance memory limit exceeded", error);
+            }
+            return LUCID_OK;
+        }
+
         bool floor_mod(std::int64_t a, std::int64_t b, std::int64_t &out)
         {
             if (b == 0)
@@ -321,38 +598,107 @@ namespace lucid
         return v;
     }
 
-    Value Value::default_for(TypeKind type)
+    Value Value::default_for(const Module &module, TypeId type)
     {
-        switch (type)
+        if (is_primitive(type) || !type_index_valid(module, type))
         {
-        case TypeKind::Bool:
-            return boolean_value(false);
-        case TypeKind::Int:
-            return int_value(0);
-        case TypeKind::Float:
-            return float_value(0.0);
-        case TypeKind::String:
-            return string_value("");
-        default:
-            return none();
+            switch (is_primitive(type) ? primitive_kind(type) : TypeKind::None)
+            {
+            case TypeKind::Bool:
+                return boolean_value(false);
+            case TypeKind::Int:
+                return int_value(0);
+            case TypeKind::Float:
+                return float_value(0.0);
+            case TypeKind::String:
+                return string_value("");
+            case TypeKind::None:
+                return none();
+            }
         }
+        Value value;
+        value.type = type;
+        const ModuleType &desc = module.types[type.value];
+        switch (desc.form)
+        {
+        case TypeForm::Enum:
+            value.tag = 0;
+            value.word_count = 1;
+            value.words[0] = 0;
+            break;
+        case TypeForm::Struct:
+            value.word_count = static_cast<std::uint8_t>(desc.word_count);
+            break;
+        case TypeForm::Optional:
+            value.tag = 0;
+            break;
+        case TypeForm::Result:
+            value.tag = 0;
+            if (desc.children.size() == 2)
+            {
+                value.items.push_back(default_for(module, desc.children[1]));
+            }
+            break;
+        case TypeForm::Tuple:
+            for (TypeId child : desc.children)
+            {
+                value.items.push_back(default_for(module, child));
+            }
+            break;
+        case TypeForm::Primitive:
+            break;
+        }
+        return value;
     }
 
-    Value Value::from_constant(const ConstantValue &constant)
+    Value Value::from_constant(const Module &module, const ConstantValue &constant)
     {
-        switch (constant.type)
+        if (is_primitive(constant.type) || !type_index_valid(module, constant.type))
         {
-        case TypeKind::Bool:
-            return boolean_value(constant.boolean);
-        case TypeKind::Int:
-            return int_value(constant.integer);
-        case TypeKind::Float:
-            return float_value(constant.floating);
-        case TypeKind::String:
-            return string_value(constant.string);
-        default:
-            return none();
+            switch (is_primitive(constant.type) ? primitive_kind(constant.type) : TypeKind::None)
+            {
+            case TypeKind::Bool:
+                return boolean_value(constant.boolean);
+            case TypeKind::Int:
+                return int_value(constant.integer);
+            case TypeKind::Float:
+                return float_value(constant.floating);
+            case TypeKind::String:
+                return string_value(constant.string);
+            case TypeKind::None:
+                return none();
+            }
         }
+        Value value;
+        value.type = constant.type;
+        value.tag = constant.tag;
+        const ModuleType &desc = module.types[constant.type.value];
+        switch (desc.form)
+        {
+        case TypeForm::Enum:
+            value.word_count = 1;
+            value.words[0] = constant.tag;
+            break;
+        case TypeForm::Struct:
+            value.word_count = static_cast<std::uint8_t>(
+                std::min<std::size_t>(constant.words.size(), 8));
+            for (std::uint8_t i = 0; i < value.word_count; ++i)
+            {
+                value.words[i] = constant.words[i];
+            }
+            break;
+        case TypeForm::Optional:
+        case TypeForm::Result:
+        case TypeForm::Tuple:
+            for (const ConstantValue &item : constant.items)
+            {
+                value.items.push_back(from_constant(module, item));
+            }
+            break;
+        case TypeForm::Primitive:
+            break;
+        }
+        return value;
     }
 
     lucid_status vm_start(const VmContext &context, std::uint32_t function_index,
@@ -455,7 +801,7 @@ namespace lucid
                     return trap(context, execution, LUCID_ERR_INTERNAL,
                                 "constant index out of range", error);
                 }
-                Value value = Value::from_constant(module.constants[ins.b]);
+                Value value = Value::from_constant(module, module.constants[ins.b]);
                 if (!push_value(execution, frame, std::move(value)))
                 {
                     return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
@@ -881,7 +1227,7 @@ namespace lucid
                     return trap(context, execution, LUCID_ERR_HOST,
                                 "host function '" + imp.name + "' is not bound", error);
                 }
-                Value result = Value::default_for(sig.ret);
+                Value result = Value::default_for(module, sig.ret);
                 std::string message;
                 lucid_status host_status = context.callbacks.call_host(
                     context.callbacks.context, ins.b, args.data(),
@@ -900,7 +1246,8 @@ namespace lucid
                                 "host function '" + imp.name + "' returned the wrong type",
                                 error);
                 }
-                if (result.type == TypeKind::String && !execution.charge_string(result.string.size()))
+                if (result.type == TypeKind::String &&
+                    !execution.charge_string(result.string.size()))
                 {
                     return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
                                 "instance memory limit exceeded", error);
@@ -939,6 +1286,293 @@ namespace lucid
                     return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
                                 "instance memory limit exceeded", error);
                 }
+                break;
+            }
+            case Op::Dup:
+            {
+                if (frame.stack.empty())
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "operand stack underflow",
+                                error);
+                }
+                if (!push_copied(execution, frame, frame.stack.back()))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::NewStruct:
+            {
+                if (ins.b >= module.types.size() ||
+                    module.types[ins.b].form != TypeForm::Struct)
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "NewStruct type is invalid",
+                                error);
+                }
+                const ModuleType &desc = module.types[ins.b];
+                if (frame.stack.size() < desc.fields.size())
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "operand stack underflow",
+                                error);
+                }
+                std::vector<Value> fields(desc.fields.size());
+                for (std::size_t i = desc.fields.size(); i > 0; --i)
+                {
+                    fields[i - 1] = pop_value(frame);
+                }
+                std::vector<std::uint64_t> words;
+                for (const Value &field : fields)
+                {
+                    append_field_words(module, words, field);
+                }
+                Value value;
+                value.type = TypeId{static_cast<std::uint16_t>(ins.b)};
+                value.word_count = static_cast<std::uint8_t>(std::min<std::size_t>(words.size(), 8));
+                for (std::uint8_t i = 0; i < value.word_count; ++i)
+                {
+                    value.words[i] = words[i];
+                }
+                if (!push_value(execution, frame, std::move(value)))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::GetField:
+            {
+                if (ins.b >= module.types.size() ||
+                    module.types[ins.b].form != TypeForm::Struct ||
+                    ins.a >= module.types[ins.b].fields.size())
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "GetField is invalid",
+                                error);
+                }
+                const StructFieldDesc &field = module.types[ins.b].fields[ins.a];
+                Value object = pop_value(frame);
+                Value extracted;
+                if (type_form(module, field.type) == TypeForm::Struct)
+                {
+                    extracted.type = field.type;
+                    extracted.word_count = static_cast<std::uint8_t>(field.word_count);
+                    for (std::uint16_t i = 0; i < field.word_count && i < 8; ++i)
+                    {
+                        std::size_t index = static_cast<std::size_t>(field.word_offset) + i;
+                        if (index < object.word_count)
+                        {
+                            extracted.words[i] = object.words[index];
+                        }
+                    }
+                }
+                else
+                {
+                    std::uint64_t word = 0;
+                    if (field.word_offset < object.word_count)
+                    {
+                        word = object.words[field.word_offset];
+                    }
+                    extracted = scalar_from_word(module, field.type, word);
+                }
+                if (!push_value(execution, frame, std::move(extracted)))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::MakeEnum:
+            {
+                Value value;
+                value.type = TypeId{static_cast<std::uint16_t>(ins.b)};
+                value.tag = ins.a;
+                value.word_count = 1;
+                value.words[0] = ins.a;
+                if (!push_value(execution, frame, std::move(value)))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::EqValue:
+            case Op::NeValue:
+            {
+                if (frame.stack.size() < 2)
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "operand stack underflow",
+                                error);
+                }
+                Value right = pop_value(frame);
+                Value left = pop_value(frame);
+                std::uint64_t visits = 0;
+                bool equal = values_equal(module, left, right, visits);
+                if (fuel != kUnlimitedFuel)
+                {
+                    std::uint64_t extra = visits > 0 ? visits - 1 : 0;
+                    if (extra > fuel)
+                    {
+                        return trap(context, execution, LUCID_ERR_LIMIT_FUEL,
+                                    "instruction fuel exhausted", error);
+                    }
+                    fuel -= extra;
+                }
+                bool result = ins.op == Op::EqValue ? equal : !equal;
+                if (!push_value(execution, frame, Value::boolean_value(result)))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::MakeSome:
+            case Op::MakeOk:
+            case Op::MakeErr:
+            {
+                Value payload = pop_value(frame);
+                Value value;
+                value.type = TypeId{static_cast<std::uint16_t>(ins.b)};
+                value.tag = ins.op == Op::MakeErr ? 0 : 1;
+                value.items.push_back(std::move(payload));
+                if (!push_copied(execution, frame, value))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::MakeNone:
+            {
+                Value value;
+                value.type = TypeId{static_cast<std::uint16_t>(ins.b)};
+                value.tag = 0;
+                if (!push_value(execution, frame, std::move(value)))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::IsNone:
+            {
+                Value value = pop_value(frame);
+                if (!push_value(execution, frame, Value::boolean_value(value.tag == 0)))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::IsOk:
+            {
+                Value value = pop_value(frame);
+                if (!push_value(execution, frame, Value::boolean_value(value.tag != 0)))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::UnwrapOpt:
+            {
+                Value value = pop_value(frame);
+                if (value.tag == 0 || value.items.empty())
+                {
+                    return trap(context, execution, LUCID_ERR_TRAP_OPTIONAL,
+                                "unwrapped a None value", error);
+                }
+                if (!push_copied(execution, frame, value.items[0]))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::UnwrapOk:
+            {
+                Value value = pop_value(frame);
+                if (value.tag == 0 || value.items.empty())
+                {
+                    return trap(context, execution, LUCID_ERR_TRAP_OPTIONAL, "unwrapped an Err value",
+                                error);
+                }
+                if (!push_copied(execution, frame, value.items[0]))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::ReturnIfErr:
+            {
+                Value value = pop_value(frame);
+                if (value.tag == 0)
+                {
+                    value.type = TypeId{static_cast<std::uint16_t>(ins.b)};
+                    lucid_status status =
+                        return_from_frame(context, execution, std::move(value), error);
+                    if (status != LUCID_OK)
+                    {
+                        return status;
+                    }
+                    break;
+                }
+                Value payload = value.items.empty() ? Value::none() : std::move(value.items[0]);
+                if (!push_copied(execution, frame, payload))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::MakeTuple:
+            {
+                if (frame.stack.size() < ins.a)
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "operand stack underflow",
+                                error);
+                }
+                Value value;
+                value.type = TypeId{static_cast<std::uint16_t>(ins.b)};
+                value.items.resize(ins.a);
+                for (std::uint16_t i = ins.a; i > 0; --i)
+                {
+                    value.items[i - 1] = pop_value(frame);
+                }
+                if (!push_copied(execution, frame, value))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::GetTuple:
+            {
+                Value value = pop_value(frame);
+                if (ins.a >= value.items.size())
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "tuple index out of range",
+                                error);
+                }
+                if (!push_copied(execution, frame, value.items[ins.a]))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
                 break;
             }
             default:

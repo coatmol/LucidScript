@@ -161,13 +161,24 @@ namespace lucid
             }
         };
 
+        struct TypeField
+        {
+            std::string name;
+            std::shared_ptr<struct TypeDesc> type;
+            std::uint32_t word_offset = 0;
+            std::uint32_t word_count = 0;
+        };
+
         struct TypeDesc
         {
             std::uint64_t token = 0;
             lucid_type_kind kind = LUCID_TYPE_NONE;
             std::string name;
             std::uint32_t param_count = 0;
+            std::uint32_t word_count = 0;
             std::vector<std::shared_ptr<TypeDesc>> children;
+            std::vector<TypeField> fields;
+            std::vector<std::string> members;
         };
 
         struct ModuleData
@@ -177,8 +188,20 @@ namespace lucid
             std::vector<std::string> qualified_states;
             std::vector<std::string> qualified_imports;
             std::vector<std::string> qualified_exports;
+            std::vector<std::shared_ptr<TypeDesc>> type_descs;
+            std::unordered_map<std::string, std::shared_ptr<TypeDesc>> types_by_name;
 
             ModuleData(Module m, std::uint64_t bytes);
+        };
+
+        struct SnapNode
+        {
+            std::uint8_t tag = 0;
+            Value value;
+            std::string type_name;
+            std::string member_name;
+            std::vector<std::string> field_names;
+            std::vector<SnapNode> children;
         };
 
         struct HostBinding
@@ -202,9 +225,10 @@ namespace lucid
         struct SnapshotField
         {
             std::string name;
-            TypeKind type = TypeKind::None;
+            TypeId type = kTypeNone;
             Value value;
             bool serialized = true;
+            SnapNode node;
         };
 
         struct SnapshotData
@@ -249,7 +273,8 @@ namespace lucid
 
             lucid_type make_type(std::shared_ptr<TypeDesc> desc);
             lucid_type primitive(TypeKind type) const;
-            lucid_type function_type(const FunctionSig &sig);
+            lucid_type function_type(const ModuleData &data, const FunctionSig &sig);
+            void bind_module_types(ModuleData &data);
 
             std::shared_ptr<ModuleData> get_module(std::uint64_t token);
             std::shared_ptr<InstanceData> get_instance(std::uint64_t token);
@@ -296,6 +321,7 @@ namespace lucid
         {
             InstanceData *instance = nullptr;
             const Module *module = nullptr;
+            const ModuleData *module_data = nullptr;
         };
 
         lucid_status host_bridge_call(void *context, std::uint32_t import_index,
@@ -309,12 +335,17 @@ namespace lucid
                             const VmError *vm_error = nullptr);
         void fill_value(const Value &value, const std::string *borrowed_string,
                         lucid_value *out);
+        void fill_value(const ModuleData *module_data, const Value &value,
+                        const std::string *borrowed_string, lucid_value *out);
         lucid_type type_token_for(Runtime &runtime, TypeKind type);
 
         bool str_slice_valid(lucid_str text);
         std::string str_to_std(lucid_str text);
-        bool value_from_lucid(const lucid_value &input, TypeKind expected, Value &out,
-                              lucid_status &status, std::string &message);
+        bool value_from_lucid(const Module &module, const lucid_value &input, TypeId expected,
+                              Value &out, lucid_status &status, std::string &message);
+        bool build_snap_node(const Module &module, TypeId type, const Value &value, SnapNode &node);
+        bool value_from_snap(const Module &module, TypeId expected, const SnapNode &node, Value &out,
+                             std::string &message);
         std::uint64_t instance_memory_bytes(const InstanceData &instance);
         std::uint64_t instance_memory_bytes_with(const InstanceData &instance,
                                                  std::size_t replace_index,

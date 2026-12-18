@@ -13,7 +13,11 @@ namespace lucid
 
     struct Value
     {
-        TypeKind type = TypeKind::None;
+        TypeId type = kTypeNone;
+        std::uint16_t tag = 0;
+        std::uint64_t words[8]{};
+        std::uint8_t word_count = 0;
+        std::vector<Value> items;
         bool boolean = false;
         std::int64_t integer = 0;
         double floating = 0.0;
@@ -24,8 +28,8 @@ namespace lucid
         static Value int_value(std::int64_t value);
         static Value float_value(double value);
         static Value string_value(std::string value);
-        static Value default_for(TypeKind type);
-        static Value from_constant(const ConstantValue &constant);
+        static Value default_for(const Module &module, TypeId type);
+        static Value from_constant(const Module &module, const ConstantValue &constant);
     };
 
     struct VmTraceFrame

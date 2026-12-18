@@ -310,8 +310,7 @@ end
             "export Int F()\n    for x in xs do\n        pass\n    end\n    return 0\nend\n");
         CHECK(loop.message.find("2b") != std::string::npos);
 
-        lucid::Diagnostic strukt = test::compile_fail("struct Vec2\n    Float x\n    Float y\nend\n");
-        CHECK(strukt.message.find("2a") != std::string::npos);
+        test::compile_ok("struct Vec2\n    Float x\n    Float y\nend\n");
     }
 } // namespace
 

@@ -37,6 +37,18 @@ namespace lucid_host
                 std::fwrite(value.as.string.data, 1, value.as.string.length, out);
             }
             break;
+        case LUCID_VALUE_STRUCT:
+            std::fputs("struct(", out);
+            for (uint32_t i = 0; i < value.as.structure.word_count && i < LUCID_STRUCT_MAX_WORDS; ++i)
+            {
+                if (i > 0)
+                {
+                    std::fputs(", ", out);
+                }
+                std::fprintf(out, "%llu", static_cast<unsigned long long>(value.as.structure.words[i]));
+            }
+            std::fputc(')', out);
+            break;
         default:
             std::fputs("<opaque>", out);
             break;

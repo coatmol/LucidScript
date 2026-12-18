@@ -1,0 +1,897 @@
+#include "test_common.hpp"
+#include "vm.hpp"
+
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace
+{
+
+    lucid::Instruction op(lucid::Op code, std::uint16_t a = 0, std::uint32_t b = 0)
+    {
+        lucid::Instruction ins;
+        ins.op = code;
+        ins.a = a;
+        ins.b = b;
+        return ins;
+    }
+
+    std::uint32_t add_function(lucid::Module &module, const std::string &name, lucid::TypeId ret,
+                               const std::vector<lucid::Instruction> &code)
+    {
+        lucid::Function fn;
+        fn.name = name;
+        fn.signature.ret = ret;
+        fn.code_offset = static_cast<std::uint32_t>(module.code.size());
+        fn.code_count = static_cast<std::uint32_t>(code.size());
+        fn.max_stack = 8;
+        fn.lines.resize(code.size());
+        module.code.insert(module.code.end(), code.begin(), code.end());
+        std::uint32_t index = static_cast<std::uint32_t>(module.functions.size());
+        module.functions.push_back(std::move(fn));
+        return index;
+    }
+
+    lucid::Module test_module()
+    {
+        lucid::Module module;
+        lucid::init_primitive_types(module);
+        module.name = "main";
+        module.source_hash = "sha256:" + std::string(64, 'b');
+        module.sources.push_back("value.luc");
+
+        lucid::ModuleType point;
+        point.form = lucid::TypeForm::Struct;
+        point.name = "Point";
+        point.word_count = 2;
+        lucid::StructFieldDesc x;
+        x.name = "x";
+        x.type = lucid::TypeKind::Int;
+        x.word_offset = 0;
+        x.word_count = 1;
+        lucid::StructFieldDesc y = x;
+        y.name = "y";
+        y.word_offset = 1;
+        point.fields = {x, y};
+        module.types.push_back(point);
+        const std::uint32_t point_ty = 5;
+
+        lucid::ModuleType vec;
+        vec.form = lucid::TypeForm::Struct;
+        vec.name = "Vec";
+        vec.word_count = 2;
+        lucid::StructFieldDesc fx = x;
+        fx.name = "x";
+        fx.type = lucid::TypeKind::Float;
+        lucid::StructFieldDesc fy = fx;
+        fy.name = "y";
+        fy.word_offset = 1;
+        vec.fields = {fx, fy};
+        module.types.push_back(vec);
+        const std::uint32_t vec_ty = 6;
+
+        lucid::ModuleType mode;
+        mode.form = lucid::TypeForm::Enum;
+        mode.name = "Mode";
+        mode.word_count = 1;
+        mode.members = {"Idle", "Running"};
+        module.types.push_back(mode);
+        const std::uint32_t mode_ty = 7;
+
+        lucid::ModuleType pair;
+        pair.form = lucid::TypeForm::Tuple;
+        pair.children = {lucid::TypeKind::Int, lucid::TypeKind::Int};
+        module.types.push_back(pair);
+        const std::uint32_t pair_ty = 8;
+
+        lucid::ModuleType one;
+        one.form = lucid::TypeForm::Tuple;
+        one.children = {lucid::TypeKind::Int};
+        module.types.push_back(one);
+        const std::uint32_t one_ty = 9;
+
+        lucid::ModuleType opt;
+        opt.form = lucid::TypeForm::Optional;
+        opt.children = {lucid::TypeKind::Int};
+        module.types.push_back(opt);
+        const std::uint32_t opt_ty = 10;
+
+        lucid::ModuleType res;
+        res.form = lucid::TypeForm::Result;
+        res.children = {lucid::TypeKind::Int, lucid::TypeKind::Int};
+        module.types.push_back(res);
+        const std::uint32_t res_ty = 11;
+
+        module.constants.push_back(lucid::ConstantValue::int_value(1));
+        module.constants.push_back(lucid::ConstantValue::int_value(2));
+        module.constants.push_back(lucid::ConstantValue::int_value(3));
+        module.constants.push_back(lucid::ConstantValue::int_value(4));
+        module.constants.push_back(lucid::ConstantValue::int_value(7));
+        module.constants.push_back(lucid::ConstantValue::int_value(5));
+        module.constants.push_back(lucid::ConstantValue::int_value(0));
+        module.constants.push_back(
+            lucid::ConstantValue::float_value(std::numeric_limits<double>::quiet_NaN()));
+        module.constants.push_back(lucid::ConstantValue::float_value(-0.0));
+        module.constants.push_back(lucid::ConstantValue::float_value(0.0));
+
+        auto push_c = [](std::uint32_t index) {
+            return op(lucid::Op::PushConst, 0, index);
+        };
+        auto ret = []() { return op(lucid::Op::Return); };
+
+        add_function(module, "make_point", lucid::TypeId{static_cast<std::uint16_t>(point_ty)},
+                     {push_c(2), push_c(3), op(lucid::Op::NewStruct, 0, point_ty), ret()});
+        add_function(module, "get_y", lucid::TypeKind::Int,
+                     {push_c(2), push_c(3), op(lucid::Op::NewStruct, 0, point_ty),
+                      op(lucid::Op::GetField, 1, point_ty), ret()});
+        add_function(module, "enum_eq", lucid::TypeKind::Bool,
+                     {op(lucid::Op::MakeEnum, 0, mode_ty), op(lucid::Op::Dup),
+                      op(lucid::Op::EqValue, 0, mode_ty), ret()});
+        add_function(module, "enum_ne", lucid::TypeKind::Bool,
+                     {op(lucid::Op::MakeEnum, 0, mode_ty), op(lucid::Op::MakeEnum, 1, mode_ty),
+                      op(lucid::Op::NeValue, 0, mode_ty), ret()});
+        add_function(module, "tuple_get", lucid::TypeKind::Int,
+                     {push_c(0), push_c(1), op(lucid::Op::MakeTuple, 2, pair_ty),
+                      op(lucid::Op::GetTuple, 1, pair_ty), ret()});
+        add_function(module, "some_unwrap", lucid::TypeKind::Int,
+                     {push_c(4), op(lucid::Op::MakeSome, 0, opt_ty), op(lucid::Op::UnwrapOpt, 0, opt_ty),
+                      ret()});
+        add_function(module, "none_check", lucid::TypeKind::Bool,
+                     {op(lucid::Op::MakeNone, 0, opt_ty), op(lucid::Op::IsNone, 0, opt_ty), ret()});
+        add_function(module, "none_unwrap", lucid::TypeKind::Int,
+                     {op(lucid::Op::MakeNone, 0, opt_ty), op(lucid::Op::UnwrapOpt, 0, opt_ty), ret()});
+        add_function(module, "ok_propagate", lucid::TypeId{static_cast<std::uint16_t>(res_ty)},
+                     {push_c(0), op(lucid::Op::MakeOk, 0, res_ty), op(lucid::Op::ReturnIfErr, 0, res_ty),
+                      op(lucid::Op::MakeOk, 0, res_ty), ret()});
+        add_function(module, "err_propagate", lucid::TypeId{static_cast<std::uint16_t>(res_ty)},
+                     {push_c(1), op(lucid::Op::MakeErr, 0, res_ty), op(lucid::Op::ReturnIfErr, 0, res_ty),
+                      op(lucid::Op::MakeOk, 0, res_ty), ret()});
+        add_function(module, "err_unwrap", lucid::TypeKind::Int,
+                     {push_c(5), op(lucid::Op::MakeErr, 0, res_ty), op(lucid::Op::UnwrapOk, 0, res_ty),
+                      ret()});
+        add_function(module, "nan_eq", lucid::TypeKind::Bool,
+                     {push_c(7), push_c(7), op(lucid::Op::NewStruct, 0, vec_ty), op(lucid::Op::Dup),
+                      op(lucid::Op::EqValue, 0, vec_ty), ret()});
+        add_function(module, "negzero_eq", lucid::TypeKind::Bool,
+                     {push_c(8), push_c(9), op(lucid::Op::NewStruct, 0, vec_ty), push_c(9), push_c(9),
+                      op(lucid::Op::NewStruct, 0, vec_ty), op(lucid::Op::EqValue, 0, vec_ty), ret()});
+        add_function(module, "one_tuple", lucid::TypeId{static_cast<std::uint16_t>(one_ty)},
+                     {push_c(0), op(lucid::Op::MakeTuple, 1, one_ty), ret()});
+        return module;
+    }
+
+    lucid::Value run_ok(const lucid::Module &module, std::uint32_t function, std::uint64_t fuel,
+                        std::uint64_t memory = 1u << 20)
+    {
+        lucid::VmContext context;
+        context.module = &module;
+        context.max_stack_depth = 8;
+        context.memory_limit = memory;
+        lucid::VmExecution execution;
+        lucid::VmError error;
+        CHECK(lucid::vm_start(context, function, {}, execution, error) == LUCID_OK);
+        lucid_status status = lucid::vm_run(context, execution, fuel, error);
+        if (status != LUCID_OK)
+        {
+            std::fprintf(stderr, "vm_run failed: %s\n", error.message.c_str());
+        }
+        CHECK(status == LUCID_OK);
+        CHECK(execution.done);
+        return execution.result;
+    }
+
+    lucid::VmError run_fail(const lucid::Module &module, std::uint32_t function, std::uint64_t fuel,
+                            std::uint64_t memory, lucid::VmExecution &execution)
+    {
+        lucid::VmContext context;
+        context.module = &module;
+        context.max_stack_depth = 8;
+        context.memory_limit = memory;
+        lucid::VmError error;
+        CHECK(lucid::vm_start(context, function, {}, execution, error) == LUCID_OK);
+        lucid_status status = lucid::vm_run(context, execution, fuel, error);
+        CHECK(status != LUCID_OK);
+        CHECK(error.status == status);
+        return error;
+    }
+
+    std::int64_t word_int(std::uint64_t word)
+    {
+        std::int64_t value = 0;
+        std::memcpy(&value, &word, sizeof(value));
+        return value;
+    }
+
+    void test_compiled_structs();
+    void test_compiled_tuples();
+    void test_compiled_optionals();
+    void test_compiled_results();
+    void test_abi_manifest_snapshot();
+
+} // namespace
+
+int main()
+{
+    lucid::Module module = test_module();
+    std::string verify_error;
+    if (!lucid::verify_module(module, lucid::ModuleLimits{}, verify_error))
+    {
+        std::fprintf(stderr, "verify failed: %s\n", verify_error.c_str());
+        return 1;
+    }
+
+    lucid::Value point = run_ok(module, 0, 100);
+    CHECK(point.type == lucid::TypeId{5});
+    CHECK_EQ(point.word_count, 2);
+    CHECK_EQ(word_int(point.words[0]), 3);
+    CHECK_EQ(word_int(point.words[1]), 4);
+
+    lucid::Value y = run_ok(module, 1, 100);
+    CHECK(y.type == lucid::TypeKind::Int);
+    CHECK_EQ(y.integer, 4);
+
+    lucid::Value same = run_ok(module, 2, 100);
+    CHECK(same.boolean);
+
+    lucid::VmExecution fuel_exec;
+    lucid::VmError fuel_error = run_fail(module, 2, 1, 1u << 20, fuel_exec);
+    CHECK(fuel_error.status == LUCID_ERR_LIMIT_FUEL);
+
+    lucid::Value different = run_ok(module, 3, 100);
+    CHECK(different.boolean);
+
+    lucid::Value second = run_ok(module, 4, 100);
+    CHECK_EQ(second.integer, 2);
+
+    lucid::Value unwrapped = run_ok(module, 5, 100);
+    CHECK_EQ(unwrapped.integer, 7);
+
+    lucid::Value is_none = run_ok(module, 6, 100);
+    CHECK(is_none.boolean);
+
+    lucid::VmExecution trap_exec;
+    lucid::VmError none_trap = run_fail(module, 7, 100, 1u << 20, trap_exec);
+    CHECK(none_trap.status == LUCID_ERR_TRAP_OPTIONAL);
+    CHECK(none_trap.message.find("None") != std::string::npos);
+
+    lucid::Value ok = run_ok(module, 8, 100);
+    CHECK_EQ(ok.tag, 1);
+    CHECK_EQ(ok.items.size(), 1u);
+    CHECK_EQ(ok.items[0].integer, 1);
+
+    lucid::Value err = run_ok(module, 9, 100);
+    CHECK(err.type == lucid::TypeId{11});
+    CHECK_EQ(err.tag, 0);
+    CHECK_EQ(err.items.size(), 1u);
+    CHECK_EQ(err.items[0].integer, 2);
+
+    lucid::VmExecution err_exec;
+    lucid::VmError err_trap = run_fail(module, 10, 100, 1u << 20, err_exec);
+    CHECK(err_trap.status == LUCID_ERR_TRAP_OPTIONAL);
+    CHECK(err_trap.message.find("Err") != std::string::npos);
+
+    lucid::Value nan_eq = run_ok(module, 11, 100);
+    CHECK(!nan_eq.boolean);
+
+    lucid::Value negzero = run_ok(module, 12, 100);
+    CHECK(negzero.boolean);
+
+    std::uint64_t frame_bytes = 64 + 8 * sizeof(lucid::Value);
+    lucid::VmExecution memory_exec;
+    lucid::VmError memory_error = run_fail(module, 13, 100, frame_bytes, memory_exec);
+    CHECK(memory_error.status == LUCID_ERR_LIMIT_MEMORY);
+    CHECK(!memory_exec.done);
+    CHECK_EQ(memory_exec.budget.used, frame_bytes);
+
+    test_compiled_structs();
+    test_compiled_tuples();
+    test_compiled_optionals();
+    test_compiled_results();
+    test_abi_manifest_snapshot();
+    std::printf("value_tests passed\n");
+    return 0;
+}
+
+namespace
+{
+    lucid::Value run_named(const lucid::Module &module, const char *name)
+    {
+        std::uint32_t index = test::find_function(module, name);
+        lucid::VmContext context;
+        context.module = &module;
+        context.max_stack_depth = 16;
+        context.memory_limit = 1u << 20;
+        std::vector<lucid::Value> state;
+        state.reserve(module.states.size());
+        for (const lucid::StateField &field : module.states)
+        {
+            state.push_back(lucid::Value::from_constant(module, field.default_value));
+        }
+        context.state = &state;
+        lucid::VmExecution execution;
+        lucid::VmError error;
+        CHECK(lucid::vm_start(context, index, {}, execution, error) == LUCID_OK);
+        lucid_status status = lucid::vm_run(context, execution, 10000, error);
+        if (status != LUCID_OK)
+        {
+            std::fprintf(stderr, "vm_run %s failed: %s\n", name, error.message.c_str());
+        }
+        CHECK(status == LUCID_OK);
+        return execution.result;
+    }
+
+    void test_compiled_structs()
+    {
+        lucid::Diagnostic nine = test::compile_fail(
+            "struct Wide\n    Int a\n    Int b\n    Int c\n    Int d\n    Int e\n    Int f\n"
+            "    Int g\n    Int h\n    Int i\nend\n");
+        CHECK(nine.message.find("8") != std::string::npos);
+
+        lucid::Diagnostic text = test::compile_fail("struct Box\n    String name\nend\n");
+        CHECK(text.message.find("String") != std::string::npos);
+
+        lucid::Diagnostic cycle = test::compile_fail(
+            "struct A\n    B b\nend\nstruct B\n    A a\nend\n");
+        CHECK(cycle.message.find("cycle") != std::string::npos);
+
+        lucid::Diagnostic order = test::compile_fail(
+            "enum Mode\n    Idle\n    Running\nend\n"
+            "Bool bad()\n    return Mode.Idle < Mode.Running\nend\n");
+        CHECK(order.message.find("==") != std::string::npos);
+
+        lucid::Diagnostic cast = test::compile_fail(
+            "enum Mode\n    Idle\nend\nBool bad()\n    return Mode.Idle == 0\nend\n");
+        CHECK(cast.message.find("incompatible") != std::string::npos);
+
+        test::compile_fail("struct Point\n    Int x\n    Int y\nend\n"
+                           "Int bad()\n    Point v = Point(1, 2)\n    v.x = 1\n    return v.x\nend\n");
+
+        test::compile_ok("export struct Vec2\n    Float x\n    Float y\nend\n");
+        test::compile_ok("struct Vec2\n    Float x\n    Float y\nend\n");
+        test::compile_ok("struct Empty\nend\n");
+
+        lucid::Module module = test::compile_ok(
+            "struct Point\n    Int x\n    Int y\nend\n"
+            "enum Mode\n    Idle\n    Running\nend\n"
+            "state origin: Point = Point(1, 2)\n"
+            "state mode: Mode = Mode.Idle\n"
+            "Point replace(Point p)\n    p = Point(8, 8)\n    return p\nend\n"
+            "Int kept()\n    Point a = Point(1, 2)\n    Point b = a\n    b = Point(9, 9)\n"
+            "    Point c = replace(a)\n    return a.x + a.y + c.x\nend\n"
+            "Bool same()\n    return Mode.Idle == Mode.Idle\nend\n"
+            "Bool different()\n    return Mode.Idle != Mode.Running\nend\n");
+
+        CHECK(lucid::type_form(module, module.states[0].type) == lucid::TypeForm::Struct);
+        CHECK(module.states[0].abi_compatible);
+        CHECK(module.states[0].serializable);
+        CHECK_EQ(module.states[0].default_value.words.size(), 2u);
+        CHECK_EQ(word_int(module.states[0].default_value.words[0]), 1);
+        CHECK_EQ(word_int(module.states[0].default_value.words[1]), 2);
+        CHECK(lucid::type_form(module, module.states[1].type) == lucid::TypeForm::Enum);
+        CHECK(!module.states[1].abi_compatible);
+        CHECK(module.states[1].serializable);
+        CHECK_EQ(module.states[1].default_value.tag, 0);
+
+        std::string verify_error;
+        if (!lucid::verify_module(module, lucid::ModuleLimits{}, verify_error))
+        {
+            std::fprintf(stderr, "struct module verify failed: %s\n", verify_error.c_str());
+            std::exit(1);
+        }
+        CHECK_EQ(run_named(module, "kept").integer, 11);
+        CHECK(run_named(module, "same").boolean);
+        CHECK(run_named(module, "different").boolean);
+    }
+
+    void test_compiled_tuples()
+    {
+        lucid::Diagnostic mismatch = test::compile_fail(
+            "Int bad()\n    Int a = 0\n    Int b = 0\n    a, b = (1,)\n    return a\nend\n");
+        CHECK(mismatch.message.find("length") != std::string::npos);
+
+        lucid::Diagnostic compare = test::compile_fail(
+            "Bool bad()\n    return (1, 2) == (1,)\nend\n");
+        CHECK(compare.message.find("incompatible") != std::string::npos);
+
+        test::compile_fail("Bool bad()\n    return ()\nend\n");
+
+        lucid::Module module = test::compile_ok(
+            "state pair: (Int, String,) = (1, \"two\")\n"
+            "(Int, String,) replace((Int, String,) p)\n"
+            "    p = (8, \"no\")\n"
+            "    return p\n"
+            "end\n"
+            "Int kept()\n"
+            "    (Int, String,) a = (1, \"two\")\n"
+            "    (Int, String,) b = a\n"
+            "    b = (9, \"nine\")\n"
+            "    (Int, String,) c = replace(a)\n"
+            "    Int x = 0\n"
+            "    String s = \"\"\n"
+            "    Int y = 0\n"
+            "    String t = \"\"\n"
+            "    x, s = a\n"
+            "    y, t = c\n"
+            "    return x + y\n"
+            "end\n"
+            "String original()\n"
+            "    (Int, String,) a = (1, \"two\")\n"
+            "    Int n = 0\n"
+            "    String s = \"\"\n"
+            "    n, s = a\n"
+            "    return s\n"
+            "end\n"
+            "(Int,) one()\n"
+            "    (Int,) a = (7,)\n"
+            "    (Int,) b = a\n"
+            "    return b\n"
+            "end\n"
+            "Bool same()\n"
+            "    return (1, \"two\") == (1, \"two\")\n"
+            "end\n");
+
+        CHECK(!module.states[0].abi_compatible);
+        CHECK(module.states[0].serializable);
+        CHECK_EQ(module.states[0].default_value.items.size(), 2u);
+        CHECK_EQ(module.states[0].default_value.items[0].integer, 1);
+        CHECK_EQ(module.states[0].default_value.items[1].string, std::string("two"));
+
+        std::string verify_error;
+        if (!lucid::verify_module(module, lucid::ModuleLimits{}, verify_error))
+        {
+            std::fprintf(stderr, "tuple module verify failed: %s\n", verify_error.c_str());
+            std::exit(1);
+        }
+        CHECK_EQ(run_named(module, "kept").integer, 9);
+        CHECK_EQ(run_named(module, "original").string, std::string("two"));
+        lucid::Value single = run_named(module, "one");
+        CHECK(lucid::type_form(module, single.type) == lucid::TypeForm::Tuple);
+        CHECK_EQ(single.items.size(), 1u);
+        CHECK_EQ(single.items[0].integer, 7);
+        CHECK(run_named(module, "same").boolean);
+    }
+
+    void test_compiled_optionals()
+    {
+        lucid::Diagnostic wrapped = test::compile_fail(
+            "Int? bad()\n    Int x = 1\n    return x\nend\n");
+        CHECK(wrapped.message.find("Int?") != std::string::npos);
+
+        lucid::Diagnostic on_int = test::compile_fail(
+            "Bool bad()\n    Int x = 1\n    return x is None\nend\n");
+        CHECK(on_int.message.find("optional") != std::string::npos);
+
+        lucid::Diagnostic bang = test::compile_fail(
+            "Int bad()\n    Int x = 1\n    return x!\nend\n");
+        CHECK(bang.message.find("optional") != std::string::npos);
+
+        lucid::Diagnostic ended = test::compile_fail(
+            "Int ended()\n    Int? x = Some(3)\n    Int n = 0\n"
+            "    if x is not None\n        n = x\n        x = None\n        n = x\n    end\n"
+            "    return n\nend\n");
+        CHECK(ended.message.find("Int?") != std::string::npos);
+
+        lucid::Diagnostic reserved = test::compile_fail("Int Some()\n    return 1\nend\n");
+        CHECK(reserved.message.find("reserved") != std::string::npos);
+
+        lucid::Module module = test::compile_ok(
+            "extern Int tick()\n"
+            "state slot: Int? = Some(1)\n"
+            "Int present()\n    Int? x = Some(3)\n    if x is not None\n        return x\n    end\n"
+            "    return 0\nend\n"
+            "Int missing()\n    Int? x = None\n    if x is not None\n        return x\n    end\n"
+            "    return 0\nend\n"
+            "Int else_arm()\n    Int? x = Some(6)\n    if x is None\n        return 0\n    else\n"
+            "        return x\n    end\nend\n"
+            "Int chain()\n    Int? x = Some(4)\n    if x is None\n        return 0\n"
+            "    elif x > 1\n        return x\n    else\n        return x\n    end\nend\n"
+            "Int fine()\n    Int? a = Some(4)\n    return a!\nend\n"
+            "export Int boom()\n    Int? a = None\n    return a!\nend\n"
+            "export Int after()\n    return 1\nend\n"
+            "export Int from_some()\n    Int? a = Some(1)\n    return a ?? tick()\nend\n"
+            "export Int from_none()\n    Int? a = None\n    return a ?? tick()\nend\n");
+
+        CHECK(!module.states[0].abi_compatible);
+        CHECK(module.states[0].serializable);
+        CHECK_EQ(module.states[0].default_value.tag, 1);
+        CHECK_EQ(module.states[0].default_value.items.size(), 1u);
+        CHECK_EQ(module.states[0].default_value.items[0].integer, 1);
+
+        std::string verify_error;
+        if (!lucid::verify_module(module, lucid::ModuleLimits{}, verify_error))
+        {
+            std::fprintf(stderr, "optional module verify failed: %s\n", verify_error.c_str());
+            std::exit(1);
+        }
+        CHECK_EQ(run_named(module, "present").integer, 3);
+        CHECK_EQ(run_named(module, "missing").integer, 0);
+        CHECK_EQ(run_named(module, "else_arm").integer, 6);
+        CHECK_EQ(run_named(module, "chain").integer, 4);
+        CHECK_EQ(run_named(module, "fine").integer, 4);
+
+        int ticks = 0;
+        auto tick = [](void *context, const lucid_value *, uint32_t, lucid_value *result,
+                       lucid_error *) -> lucid_status {
+            ++*static_cast<int *>(context);
+            *result = lucid_value_int(5);
+            return LUCID_OK;
+        };
+        std::vector<std::uint8_t> bytes = lucid::write_module(module);
+        lucid_runtime *runtime = nullptr;
+        lucid_error error;
+        std::memset(&error, 0, sizeof(error));
+        CHECK(lucid_runtime_create(&runtime, &error) == LUCID_OK);
+        lucid_module loaded{0};
+        CHECK(lucid_module_load(runtime, bytes.data(), bytes.size(), &loaded, &error) == LUCID_OK);
+        lucid_host_import binding{lucid_str_from_cstr("tick"), tick, &ticks};
+        lucid_instance instance{0};
+        CHECK(lucid_instance_create(runtime, loaded, nullptr, &binding, 1, &instance, &error) ==
+              LUCID_OK);
+
+        auto call = [&](const char *name, lucid_value &result) {
+            std::memset(&error, 0, sizeof(error));
+            lucid_run_outcome outcome = LUCID_RUN_DONE;
+            lucid_task task{0};
+            result = lucid_value_none();
+            return lucid_call(runtime, instance, lucid_str_from_cstr(name), nullptr, 0, 10000,
+                              &outcome, &task, &result, &error);
+        };
+        lucid_value result = lucid_value_none();
+        CHECK(call("from_some", result) == LUCID_OK);
+        CHECK_EQ(result.as.integer, 1);
+        CHECK_EQ(ticks, 0);
+        CHECK(call("from_none", result) == LUCID_OK);
+        CHECK_EQ(result.as.integer, 5);
+        CHECK_EQ(ticks, 1);
+        CHECK(call("boom", result) == LUCID_ERR_TRAP_OPTIONAL);
+        CHECK(std::strstr(error.message, "None") != nullptr);
+        CHECK(call("after", result) == LUCID_ERR_POISONED);
+        CHECK(lucid_instance_destroy(runtime, instance, nullptr) == LUCID_OK);
+        CHECK(lucid_module_release(runtime, loaded, nullptr) == LUCID_OK);
+        lucid_runtime_destroy(runtime);
+    }
+
+    void test_compiled_results()
+    {
+        lucid::Diagnostic bare = test::compile_fail(
+            "Int bad()\n    Result<Int, String> value = Err(\"x\")\n    return value?\nend\n");
+        CHECK(bare.message.find("Result") != std::string::npos);
+
+        lucid::Diagnostic question = test::compile_fail(
+            "Int? bad()\n    Int? value = Some(1)\n    return value?\nend\n");
+        CHECK(question.message.find("Result") != std::string::npos);
+
+        lucid::Diagnostic mismatch = test::compile_fail(
+            "Result<Int, String> bad()\n    Result<Int, Int> value = Err(1)\n"
+            "    Int unwrapped = value?\n    return Ok(unwrapped)\nend\n");
+        CHECK(mismatch.message.find("error type") != std::string::npos);
+
+        lucid::Module module = test::compile_ok(
+            "state slot: Result<Int, String> = Ok(1)\n"
+            "state flag: Int = 0\n"
+            "Result<Int, String> fail()\n    return Err(\"nope\")\nend\n"
+            "Result<Int, String> succeed()\n    return Ok(3)\nend\n"
+            "Result<String, String> propagated()\n"
+            "    Int value = fail()?\n"
+            "    flag = 1\n"
+            "    return Ok(\"ran\")\n"
+            "end\n"
+            "Result<String, String> kept()\n"
+            "    Int value = succeed()?\n"
+            "    return Ok(\"yes\")\n"
+            "end\n"
+            "Int unwrapped()\n"
+            "    Result<Int, String> value = Ok(9)\n"
+            "    return value!\n"
+            "end\n"
+            "export Int explode()\n"
+            "    Result<Int, String> value = Err(\"x\")\n"
+            "    return value!\n"
+            "end\n"
+            "export Int after()\n    return 1\nend\n"
+            "Result<Int, String> divide()\n    return Ok(1 // 0)\nend\n");
+
+        CHECK(!module.states[0].abi_compatible);
+        CHECK(!module.states[0].serializable);
+        CHECK_EQ(module.states[0].default_value.tag, 1);
+        CHECK_EQ(module.states[0].default_value.items[0].integer, 1);
+
+        std::string verify_error;
+        if (!lucid::verify_module(module, lucid::ModuleLimits{}, verify_error))
+        {
+            std::fprintf(stderr, "result module verify failed: %s\n", verify_error.c_str());
+            std::exit(1);
+        }
+
+        auto run_with_state = [&](const char *name, std::vector<lucid::Value> &state,
+                                  lucid::VmError &error) {
+            lucid::VmContext context;
+            context.module = &module;
+            context.max_stack_depth = 16;
+            context.memory_limit = 1u << 20;
+            context.state = &state;
+            lucid::VmExecution execution;
+            std::uint32_t index = test::find_function(module, name);
+            CHECK(lucid::vm_start(context, index, {}, execution, error) == LUCID_OK);
+            lucid_status status = lucid::vm_run(context, execution, 10000, error);
+            if (status == LUCID_OK)
+            {
+                return execution.result;
+            }
+            return lucid::Value::none();
+        };
+        std::vector<lucid::Value> state;
+        for (const lucid::StateField &field : module.states)
+        {
+            state.push_back(lucid::Value::from_constant(module, field.default_value));
+        }
+        lucid::VmError error;
+        lucid::Value propagated = run_with_state("propagated", state, error);
+        CHECK(error.status == LUCID_OK);
+        CHECK(propagated.type == module.functions[test::find_function(module, "propagated")]
+                                     .signature.ret);
+        CHECK_EQ(propagated.tag, 0);
+        CHECK_EQ(propagated.items.size(), 1u);
+        CHECK_EQ(propagated.items[0].string, std::string("nope"));
+        CHECK_EQ(state[1].integer, 0);
+
+        state[1] = lucid::Value::int_value(0);
+        lucid::Value kept = run_with_state("kept", state, error);
+        CHECK(error.status == LUCID_OK);
+        CHECK_EQ(kept.tag, 1);
+        CHECK_EQ(kept.items[0].string, std::string("yes"));
+        CHECK_EQ(run_named(module, "unwrapped").integer, 9);
+
+        std::vector<lucid::Value> empty_state = state;
+        lucid::VmContext context;
+        context.module = &module;
+        context.max_stack_depth = 16;
+        context.memory_limit = 1u << 20;
+        context.state = &empty_state;
+        lucid::VmExecution execution;
+        lucid::VmError trap;
+        CHECK(lucid::vm_start(context, test::find_function(module, "divide"), {}, execution, trap) ==
+              LUCID_OK);
+        CHECK(lucid::vm_run(context, execution, 10000, trap) == LUCID_ERR_TRAP_DIV_ZERO);
+
+        std::vector<std::uint8_t> bytes = lucid::write_module(module);
+        lucid_runtime *runtime = nullptr;
+        lucid_error c_error;
+        std::memset(&c_error, 0, sizeof(c_error));
+        CHECK(lucid_runtime_create(&runtime, &c_error) == LUCID_OK);
+        lucid_module loaded{0};
+        CHECK(lucid_module_load(runtime, bytes.data(), bytes.size(), &loaded, &c_error) == LUCID_OK);
+        lucid_instance instance{0};
+        CHECK(lucid_instance_create(runtime, loaded, nullptr, nullptr, 0, &instance, &c_error) ==
+              LUCID_OK);
+        lucid_run_outcome outcome = LUCID_RUN_DONE;
+        lucid_task task{0};
+        lucid_value result = lucid_value_none();
+        CHECK(lucid_call(runtime, instance, lucid_str_from_cstr("explode"), nullptr, 0, 10000,
+                         &outcome, &task, &result, &c_error) == LUCID_ERR_TRAP_OPTIONAL);
+        CHECK(std::strstr(c_error.message, "Err") != nullptr);
+        std::memset(&c_error, 0, sizeof(c_error));
+        CHECK(lucid_call(runtime, instance, lucid_str_from_cstr("after"), nullptr, 0, 10000,
+                         &outcome, &task, &result, &c_error) == LUCID_ERR_POISONED);
+        CHECK(lucid_instance_destroy(runtime, instance, nullptr) == LUCID_OK);
+        CHECK(lucid_module_release(runtime, loaded, nullptr) == LUCID_OK);
+        lucid_runtime_destroy(runtime);
+    }
+
+    void test_abi_manifest_snapshot()
+    {
+        lucid::Diagnostic duplicate = test::compile_fail(
+            "struct Dup\n    Int x\n    Int x\nend\n");
+        CHECK(duplicate.message.find("duplicate") != std::string::npos);
+        lucid::Diagnostic empty_enum = test::compile_fail("enum Empty\nend\n");
+        CHECK(empty_enum.message.find("at least one") != std::string::npos);
+        lucid::Diagnostic enum_export = test::compile_fail(
+            "enum Mode\n    Idle\nend\nexport Mode Bad()\n    return Mode.Idle\nend\n");
+        CHECK(enum_export.message.find("boundary") != std::string::npos);
+        lucid::Diagnostic result_export = test::compile_fail(
+            "export Result<Int, String> Bad()\n    return Ok(1)\nend\n");
+        CHECK(result_export.message.find("boundary") != std::string::npos);
+        lucid::Diagnostic coalesce = test::compile_fail(
+            "Result<Int, String> bad(Result<Int, String> value)\n"
+            "    return value ?? Ok(1)\n"
+            "end\n");
+        CHECK(coalesce.message.find("optional") != std::string::npos);
+
+        const char *source =
+            "struct Vec3\n"
+            "    Float x\n"
+            "    Float y\n"
+            "    Float z\n"
+            "end\n"
+            "enum Mode\n"
+            "    Idle\n"
+            "    Running\n"
+            "end\n"
+            "state origin: Vec3 = Vec3(1.0, 2.0, 3.0)\n"
+            "state mode: Mode = Mode.Idle\n"
+            "state slot: Int? = Some(4)\n"
+            "state pair: (Int, String,) = (7, \"seven\")\n"
+            "state failed: Result<Int, String> = Err(\"no\")\n"
+            "export Vec3 Origin()\n"
+            "    return Vec3(0.0, 0.0, 0.0)\n"
+            "end\n"
+            "export Int Take(Vec3 value)\n"
+            "    return 1\n"
+            "end\n"
+            "export None SetRunning()\n"
+            "    mode = Mode.Running\n"
+            "    return None\n"
+            "end\n"
+            "export Int ModeRunning()\n"
+            "    if mode == Mode.Running\n"
+            "        return 1\n"
+            "    end\n"
+            "    return 0\n"
+            "end\n"
+            "export Int Probe()\n"
+            "    Int? value = slot\n"
+            "    if value is not None\n"
+            "        return value\n"
+            "    end\n"
+            "    return 0\n"
+            "end\n"
+            "export Int PairHead()\n"
+            "    Int n = 0\n"
+            "    String text = \"\"\n"
+            "    n, text = pair\n"
+            "    return n\n"
+            "end\n";
+        lucid::Module module = test::compile_ok(source);
+        std::string verify_error;
+        CHECK(lucid::verify_module(module, lucid::ModuleLimits{}, verify_error));
+        std::vector<std::uint8_t> bytes = lucid::write_module(module);
+
+        lucid_runtime *runtime = nullptr;
+        lucid_error error;
+        std::memset(&error, 0, sizeof(error));
+        CHECK(lucid_runtime_create(&runtime, &error) == LUCID_OK);
+        lucid_module loaded{0};
+        CHECK(lucid_module_load(runtime, bytes.data(), bytes.size(), &loaded, &error) == LUCID_OK);
+        lucid_module_details details;
+        std::memset(&details, 0, sizeof(details));
+        CHECK(lucid_module_get_info(runtime, loaded, &details, &error) == LUCID_OK);
+        CHECK_EQ(details.struct_count, 1u);
+        CHECK_EQ(details.enum_count, 1u);
+        lucid_type vec3{0};
+        CHECK(lucid_module_find_type(runtime, loaded, lucid_str_from_cstr("main.Vec3"), &vec3,
+                                     &error) == LUCID_OK);
+        lucid_struct_layout layout;
+        std::memset(&layout, 0, sizeof(layout));
+        CHECK(lucid_type_get_struct_layout(runtime, vec3, &layout, &error) == LUCID_OK);
+        CHECK_EQ(layout.word_count, 3u);
+        CHECK_EQ(layout.field_count, 3u);
+        lucid_struct_field_info field_info;
+        std::memset(&field_info, 0, sizeof(field_info));
+        CHECK(lucid_type_get_struct_field(runtime, vec3, 0, &field_info, &error) == LUCID_OK);
+        CHECK(std::string(field_info.name.data, field_info.name.length) == "x");
+        CHECK_EQ(field_info.word_offset, 0u);
+
+        lucid_bytes manifest{nullptr, 0};
+        CHECK(lucid_module_manifest_json(runtime, loaded, 0, &manifest, &error) == LUCID_OK);
+        std::string json(manifest.data, manifest.data + manifest.length);
+        CHECK(json.find("\"name\":\"main.Vec3\"") != std::string::npos);
+        CHECK(json.find("\"name\":\"main.Mode\"") != std::string::npos);
+        CHECK(json.find("\"member\":\"Idle\"") != std::string::npos);
+        CHECK(json.find("\"kind\":\"struct\"") != std::string::npos);
+        lucid_bytes_release(runtime, &manifest);
+
+        lucid_instance instance{0};
+        CHECK(lucid_instance_create(runtime, loaded, nullptr, nullptr, 0, &instance, &error) ==
+              LUCID_OK);
+        lucid_run_outcome outcome = LUCID_RUN_DONE;
+        lucid_task task{0};
+        lucid_value result = lucid_value_none();
+        CHECK(lucid_call(runtime, instance, lucid_str_from_cstr("Origin"), nullptr, 0, 10000,
+                         &outcome, &task, &result, &error) == LUCID_OK);
+        CHECK(result.kind == LUCID_VALUE_STRUCT);
+        CHECK_EQ(result.as.structure.word_count, 3u);
+        CHECK_EQ(result.as.structure.words[0], 0u);
+
+        lucid_value bad = lucid_value_struct(result.as.structure);
+        bad.as.structure.word_count = 2;
+        CHECK(lucid_call(runtime, instance, lucid_str_from_cstr("Take"), &bad, 1, 10000, &outcome,
+                         &task, &result, &error) == LUCID_ERR_TYPE_MISMATCH);
+        CHECK(std::strstr(error.message, "word count") != nullptr);
+
+        lucid_value state = lucid_value_none();
+        CHECK(lucid_instance_get_state(runtime, instance, lucid_str_from_cstr("origin"), &state,
+                                       &error) == LUCID_OK);
+        CHECK(state.kind == LUCID_VALUE_STRUCT);
+        double first = 0.0;
+        std::memcpy(&first, &state.as.structure.words[0], 8);
+        CHECK(first == 1.0);
+        CHECK(lucid_instance_get_state(runtime, instance, lucid_str_from_cstr("mode"), &state,
+                                       &error) == LUCID_ERR_UNSUPPORTED_TYPE);
+
+        double replacement[3] = {4.0, 5.0, 6.0};
+        lucid_struct_value edited{};
+        edited.type = vec3;
+        edited.word_count = 3;
+        for (int i = 0; i < 3; ++i)
+        {
+            std::memcpy(&edited.words[i], &replacement[i], 8);
+        }
+        lucid_value edited_value = lucid_value_struct(edited);
+        CHECK(lucid_instance_set_state(runtime, instance, lucid_str_from_cstr("origin"),
+                                       &edited_value, &error) == LUCID_OK);
+        CHECK(lucid_instance_get_state(runtime, instance, lucid_str_from_cstr("origin"), &state,
+                                       &error) == LUCID_OK);
+        double stored = 0.0;
+        std::memcpy(&stored, &state.as.structure.words[2], 8);
+        CHECK(stored == 6.0);
+
+        double back[3] = {1.0, 2.0, 3.0};
+        lucid_struct_value restored_words{};
+        restored_words.type = vec3;
+        restored_words.word_count = 3;
+        for (int i = 0; i < 3; ++i)
+        {
+            std::memcpy(&restored_words.words[i], &back[i], 8);
+        }
+        lucid_value back_value = lucid_value_struct(restored_words);
+        CHECK(lucid_instance_set_state(runtime, instance, lucid_str_from_cstr("origin"), &back_value,
+                                       &error) == LUCID_OK);
+
+        std::memset(&error, 0, sizeof(error));
+        CHECK(lucid_call(runtime, instance, lucid_str_from_cstr("SetRunning"), nullptr, 0, 10000,
+                         &outcome, &task, &result, &error) == LUCID_OK);
+        lucid_snapshot snap{0};
+        CHECK(lucid_snapshot_take(runtime, instance, &snap, nullptr, &error) == LUCID_OK);
+        lucid_bytes encoded{nullptr, 0};
+        CHECK(lucid_snapshot_encode(runtime, snap, &encoded, &error) == LUCID_OK);
+        lucid_snapshot decoded{0};
+        CHECK(lucid_snapshot_decode(runtime, encoded.data, encoded.length, &decoded, &error) ==
+              LUCID_OK);
+        lucid_instance fresh{0};
+        CHECK(lucid_instance_create(runtime, loaded, nullptr, nullptr, 0, &fresh, &error) ==
+              LUCID_OK);
+        lucid_restore_report report{0};
+        CHECK(lucid_instance_restore(runtime, fresh, decoded, 0, &report, &error) == LUCID_OK);
+        uint32_t entries = 0;
+        CHECK(lucid_restore_report_count(runtime, report, &entries, &error) == LUCID_OK);
+        bool saw_result = false;
+        for (uint32_t i = 0; i < entries; ++i)
+        {
+            lucid_restore_entry entry;
+            CHECK(lucid_restore_report_info(runtime, report, i, &entry, &error) == LUCID_OK);
+            std::string name(entry.field_name.data, entry.field_name.length);
+            if (name == "main.failed")
+            {
+                saw_result = true;
+                CHECK(entry.outcome == LUCID_RESTORE_NOT_SERIALIZABLE);
+            }
+            else
+            {
+                CHECK(entry.outcome == LUCID_RESTORE_RESTORED);
+            }
+        }
+        CHECK(saw_result);
+        CHECK(lucid_call(runtime, fresh, lucid_str_from_cstr("ModeRunning"), nullptr, 0, 10000,
+                         &outcome, &task, &result, &error) == LUCID_OK);
+        CHECK_EQ(result.as.integer, 1);
+        CHECK(lucid_call(runtime, fresh, lucid_str_from_cstr("Probe"), nullptr, 0, 10000, &outcome,
+                         &task, &result, &error) == LUCID_OK);
+        CHECK_EQ(result.as.integer, 4);
+        CHECK(lucid_call(runtime, fresh, lucid_str_from_cstr("PairHead"), nullptr, 0, 10000,
+                         &outcome, &task, &result, &error) == LUCID_OK);
+        CHECK_EQ(result.as.integer, 7);
+        CHECK(lucid_instance_get_state(runtime, fresh, lucid_str_from_cstr("origin"), &state,
+                                       &error) == LUCID_OK);
+        double restored_number = 0.0;
+        std::memcpy(&restored_number, &state.as.structure.words[0], 8);
+        CHECK(restored_number == 1.0);
+
+        lucid_bytes_release(runtime, &encoded);
+        CHECK(lucid_instance_destroy(runtime, fresh, nullptr) == LUCID_OK);
+        CHECK(lucid_instance_destroy(runtime, instance, nullptr) == LUCID_OK);
+        CHECK(lucid_module_release(runtime, loaded, nullptr) == LUCID_OK);
+        lucid_runtime_destroy(runtime);
+    }
+}

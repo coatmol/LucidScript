@@ -152,6 +152,250 @@ namespace lucid
 
             constexpr std::size_t kMaxSnapshotString = 64u * 1024u * 1024u;
             constexpr std::uint32_t kMaxSnapshotFields = 65536;
+            constexpr int kMaxSnapshotDepth = 64;
+
+            void encode_tagged(Encoder &enc, const SnapNode &node);
+
+            void encode_payload(Encoder &enc, const SnapNode &node)
+            {
+                if (node.tag <= static_cast<std::uint8_t>(TypeKind::String))
+                {
+                    switch (static_cast<TypeKind>(node.tag))
+                    {
+                    case TypeKind::Int:
+                        enc.u64(static_cast<std::uint64_t>(node.value.integer));
+                        break;
+                    case TypeKind::Float:
+                    {
+                        std::uint64_t bits = 0;
+                        std::memcpy(&bits, &node.value.floating, 8);
+                        enc.u64(bits);
+                        break;
+                    }
+                    case TypeKind::Bool:
+                        enc.u8(node.value.boolean ? 1u : 0u);
+                        break;
+                    case TypeKind::String:
+                        enc.str(node.value.string);
+                        break;
+                    case TypeKind::None:
+                        break;
+                    }
+                    return;
+                }
+                if (node.tag == 5)
+                {
+                    enc.u8(node.children.empty() ? 0u : 1u);
+                    if (!node.children.empty())
+                    {
+                        encode_tagged(enc, node.children[0]);
+                    }
+                    return;
+                }
+                if (node.tag == 6)
+                {
+                    enc.u16(static_cast<std::uint16_t>(node.children.size()));
+                    for (const SnapNode &child : node.children)
+                    {
+                        encode_tagged(enc, child);
+                    }
+                    return;
+                }
+                if (node.tag == 7)
+                {
+                    enc.str(node.type_name);
+                    enc.u16(static_cast<std::uint16_t>(node.field_names.size()));
+                    for (std::size_t i = 0; i < node.field_names.size() && i < node.children.size(); ++i)
+                    {
+                        enc.str(node.field_names[i]);
+                        encode_tagged(enc, node.children[i]);
+                    }
+                    return;
+                }
+                if (node.tag == 8)
+                {
+                    enc.str(node.type_name);
+                    enc.str(node.member_name);
+                }
+            }
+
+            void encode_tagged(Encoder &enc, const SnapNode &node)
+            {
+                enc.u8(node.tag);
+                encode_payload(enc, node);
+            }
+
+            bool decode_payload(Decoder &dec, std::uint8_t tag, SnapNode &node, int depth);
+
+            bool decode_tagged(Decoder &dec, SnapNode &node, int depth)
+            {
+                std::uint8_t tag = 0;
+                if (!dec.u8(tag))
+                {
+                    return false;
+                }
+                return decode_payload(dec, tag, node, depth);
+            }
+
+            bool decode_payload(Decoder &dec, std::uint8_t tag, SnapNode &node, int depth)
+            {
+                if (depth > kMaxSnapshotDepth)
+                {
+                    return dec.fail("snapshot value is too deep");
+                }
+                node = SnapNode{};
+                node.tag = tag;
+                if (tag > 8)
+                {
+                    return dec.fail("snapshot field has an unknown type");
+                }
+                if (tag <= static_cast<std::uint8_t>(TypeKind::String))
+                {
+                    switch (static_cast<TypeKind>(tag))
+                    {
+                    case TypeKind::None:
+                        node.value = Value::none();
+                        break;
+                    case TypeKind::Bool:
+                    {
+                        std::uint8_t bit = 0;
+                        if (!dec.u8(bit))
+                        {
+                            return false;
+                        }
+                        if (bit > 1)
+                        {
+                            return dec.fail("snapshot Bool value is invalid");
+                        }
+                        node.value = Value::boolean_value(bit != 0);
+                        node.value.word_count = 1;
+                        node.value.words[0] = bit;
+                        break;
+                    }
+                    case TypeKind::Int:
+                    {
+                        std::uint64_t bits = 0;
+                        if (!dec.u64(bits))
+                        {
+                            return false;
+                        }
+                        std::int64_t integer = 0;
+                        std::memcpy(&integer, &bits, 8);
+                        node.value = Value::int_value(integer);
+                        node.value.word_count = 1;
+                        node.value.words[0] = bits;
+                        break;
+                    }
+                    case TypeKind::Float:
+                    {
+                        std::uint64_t bits = 0;
+                        if (!dec.u64(bits))
+                        {
+                            return false;
+                        }
+                        double number = 0.0;
+                        std::memcpy(&number, &bits, 8);
+                        node.value = Value::float_value(number);
+                        node.value.word_count = 1;
+                        node.value.words[0] = bits;
+                        break;
+                    }
+                    case TypeKind::String:
+                    {
+                        std::string text;
+                        if (!dec.str(text, kMaxSnapshotString, true))
+                        {
+                            return false;
+                        }
+                        node.value = Value::string_value(std::move(text));
+                        break;
+                    }
+                    }
+                    return true;
+                }
+                if (tag == 5)
+                {
+                    std::uint8_t present = 0;
+                    if (!dec.u8(present))
+                    {
+                        return false;
+                    }
+                    if (present > 1)
+                    {
+                        return dec.fail("snapshot optional tag is invalid");
+                    }
+                    if (present == 1)
+                    {
+                        SnapNode child;
+                        if (!decode_tagged(dec, child, depth + 1))
+                        {
+                            return false;
+                        }
+                        node.children.push_back(std::move(child));
+                    }
+                    return true;
+                }
+                if (tag == 6)
+                {
+                    std::uint16_t count = 0;
+                    if (!dec.u16(count))
+                    {
+                        return false;
+                    }
+                    if (count > 256)
+                    {
+                        return dec.fail("snapshot tuple is too large");
+                    }
+                    for (std::uint16_t i = 0; i < count; ++i)
+                    {
+                        SnapNode child;
+                        if (!decode_tagged(dec, child, depth + 1))
+                        {
+                            return false;
+                        }
+                        node.children.push_back(std::move(child));
+                    }
+                    return true;
+                }
+                if (tag == 7)
+                {
+                    if (!dec.str(node.type_name, kMaxSnapshotString, false))
+                    {
+                        return false;
+                    }
+                    std::uint16_t count = 0;
+                    if (!dec.u16(count))
+                    {
+                        return false;
+                    }
+                    if (count > 256)
+                    {
+                        return dec.fail("snapshot struct has too many fields");
+                    }
+                    for (std::uint16_t i = 0; i < count; ++i)
+                    {
+                        std::string name;
+                        if (!dec.str(name, kMaxSnapshotString, false))
+                        {
+                            return false;
+                        }
+                        SnapNode child;
+                        if (!decode_tagged(dec, child, depth + 1))
+                        {
+                            return false;
+                        }
+                        node.field_names.push_back(std::move(name));
+                        node.children.push_back(std::move(child));
+                    }
+                    return true;
+                }
+                if (!dec.str(node.type_name, kMaxSnapshotString, false) ||
+                    !dec.str(node.member_name, kMaxSnapshotString, false))
+                {
+                    return false;
+                }
+                return true;
+            }
         } // namespace
 
         std::string encode_snapshot(const SnapshotData &snapshot)
@@ -169,13 +413,27 @@ namespace lucid
             for (const SnapshotField &field : snapshot.fields)
             {
                 enc.str(field.name);
-                enc.u8(static_cast<std::uint8_t>(field.type));
+                std::uint8_t type_byte = 0;
+                if (field.serialized && field.node.tag >= 5 && field.node.tag <= 8)
+                {
+                    type_byte = field.node.tag;
+                }
+                else if (is_primitive(field.type))
+                {
+                    type_byte = static_cast<std::uint8_t>(field.type.value);
+                }
+                enc.u8(type_byte);
                 enc.u8(field.serialized ? 1u : 2u);
                 if (!field.serialized)
                 {
                     continue;
                 }
-                switch (field.type)
+                if (type_byte >= 5)
+                {
+                    encode_payload(enc, field.node);
+                    continue;
+                }
+                switch (primitive_kind(field.type))
                 {
                 case TypeKind::Int:
                     enc.u64(static_cast<std::uint64_t>(field.value.integer));
@@ -264,21 +522,36 @@ namespace lucid
                     message = "snapshot contains duplicate field names";
                     return false;
                 }
-                if (type_raw > static_cast<std::uint8_t>(TypeKind::String))
+                if (type_raw > 8)
                 {
                     message = "snapshot field has an unknown type";
                     return false;
                 }
-                field.type = static_cast<TypeKind>(type_raw);
+                field.type = TypeId{type_raw};
                 if (field_flags != 1 && field_flags != 2)
                 {
                     message = "snapshot field has invalid flags";
                     return false;
                 }
                 field.serialized = field_flags == 1;
+                if (field.serialized && type_raw >= 5)
+                {
+                    if (!decode_payload(dec, type_raw, field.node, 0))
+                    {
+                        message = dec.error.empty() ? "snapshot field has an unknown type" : dec.error;
+                        return false;
+                    }
+                    snapshot.fields.push_back(std::move(field));
+                    continue;
+                }
                 if (field.serialized)
                 {
-                    switch (field.type)
+                    if (!is_primitive(field.type))
+                    {
+                        message = "snapshot field has an unknown type";
+                        return false;
+                    }
+                    switch (primitive_kind(field.type))
                     {
                     case TypeKind::None:
                         field.value = Value::none();

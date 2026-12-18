@@ -1333,11 +1333,12 @@ namespace lucid
                     stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
                     return stmt;
                 }
-                if (token.kind == TokenKind::Identifier || token.kind == TokenKind::KwNone)
+                if (token.kind == TokenKind::Identifier || token.kind == TokenKind::KwNone ||
+                    token.kind == TokenKind::LParen)
                 {
                     return parse_local_or_assignment();
                 }
-                if (token.kind == TokenKind::LParen || token.kind == TokenKind::LBracket ||
+                if (token.kind == TokenKind::LBracket ||
                     token.kind == TokenKind::IntLiteral ||
                     token.kind == TokenKind::FloatLiteral ||
                     token.kind == TokenKind::StringLiteral ||
@@ -1761,7 +1762,8 @@ namespace lucid
                         skip_layout();
                         continue;
                     }
-                    if (token.kind == TokenKind::Identifier || token.kind == TokenKind::KwNone)
+                    if (token.kind == TokenKind::Identifier || token.kind == TokenKind::KwNone ||
+                        token.kind == TokenKind::LParen)
                     {
                         StmtPtr stmt = parse_new_declaration(false, false, false, token);
                         if (!stmt)

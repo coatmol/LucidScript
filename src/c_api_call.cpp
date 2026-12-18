@@ -100,7 +100,8 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
         Value converted;
         lucid_status status = LUCID_OK;
         std::string message;
-        if (!value_from_lucid(arguments[i], fn.signature.params[i], converted, status, message))
+        if (!value_from_lucid(mod, arguments[i], fn.signature.params[i], converted, status,
+                              message))
         {
             return fail(error, status, message);
         }
@@ -156,7 +157,7 @@ extern "C" lucid_status lucid_call(lucid_runtime *runtime,
     }
     else
     {
-        fill_value(result, nullptr, out_result);
+        fill_value(data->module.get(), result, nullptr, out_result);
     }
     return LUCID_OK;
 }

@@ -22,10 +22,103 @@ namespace lucid
     bool is_abi_return(TypeKind type);
     bool parse_type_name(const std::string &name, TypeKind &out_type);
 
+    // Module type index. 0-4 match TypeKind. Further indexes live in section 10.
+    // In memory the index is 16-bit; on disk every existing type slot is one byte,
+    // so a module holds at most 256 types.
+    struct TypeId
+    {
+        std::uint16_t value = 0;
+
+        constexpr TypeId() = default;
+        constexpr explicit TypeId(std::uint16_t raw) : value(raw) {}
+        constexpr TypeId(TypeKind kind) : value(static_cast<std::uint16_t>(kind)) {}
+
+        constexpr bool operator==(TypeId other) const
+        {
+            return value == other.value;
+        }
+        constexpr bool operator!=(TypeId other) const
+        {
+            return value != other.value;
+        }
+        constexpr bool operator==(TypeKind kind) const
+        {
+            return value == static_cast<std::uint16_t>(kind);
+        }
+        constexpr bool operator!=(TypeKind kind) const
+        {
+            return value != static_cast<std::uint16_t>(kind);
+        }
+    };
+
+    constexpr bool operator==(TypeKind kind, TypeId id)
+    {
+        return id == kind;
+    }
+    constexpr bool operator!=(TypeKind kind, TypeId id)
+    {
+        return id != kind;
+    }
+
+    constexpr TypeId kTypeNone{0};
+    constexpr TypeId kTypeBool{1};
+    constexpr TypeId kTypeInt{2};
+    constexpr TypeId kTypeFloat{3};
+    constexpr TypeId kTypeString{4};
+    constexpr std::uint16_t kTypePrimitiveCount = 5;
+    constexpr std::uint16_t kMaxModuleTypes = 256;
+    constexpr std::uint16_t kStructMaxWords = 8;
+
+    inline bool is_primitive(TypeId id)
+    {
+        return id.value <= static_cast<std::uint16_t>(TypeKind::String);
+    }
+
+    inline TypeKind primitive_kind(TypeId id)
+    {
+        return static_cast<TypeKind>(id.value);
+    }
+
+    inline bool is_numeric(TypeId id)
+    {
+        return id == TypeKind::Int || id == TypeKind::Float;
+    }
+
+    const char *type_name(TypeId id);
+
+    enum class TypeForm : std::uint8_t
+    {
+        Primitive = 0,
+        Optional = 1,
+        Result = 2,
+        Tuple = 3,
+        Struct = 4,
+        Enum = 5
+    };
+
+    struct StructFieldDesc
+    {
+        std::string name;
+        TypeId type = kTypeNone;
+        std::uint16_t word_offset = 0;
+        std::uint16_t word_count = 0;
+    };
+
+    struct ModuleType
+    {
+        TypeForm form = TypeForm::Primitive;
+        TypeKind primitive = TypeKind::None;
+        std::string name;
+        std::vector<TypeId> children;
+        std::vector<StructFieldDesc> fields;
+        std::vector<std::string> members;
+        std::uint16_t word_count = 0;
+    };
+
     struct FunctionSig
     {
-        std::vector<TypeKind> params;
-        TypeKind ret = TypeKind::None;
+        std::vector<TypeId> params;
+        TypeId ret = kTypeNone;
 
         bool operator==(const FunctionSig &other) const
         {
@@ -96,7 +189,25 @@ namespace lucid
         LtString = 45,
         LeString = 46,
         GtString = 47,
-        GeString = 48
+        GeString = 48,
+
+        Dup = 49,
+        NewStruct = 50,
+        GetField = 51,
+        MakeEnum = 52,
+        EqValue = 53,
+        NeValue = 54,
+        MakeSome = 55,
+        MakeNone = 56,
+        IsNone = 57,
+        UnwrapOpt = 58,
+        MakeOk = 59,
+        MakeErr = 60,
+        IsOk = 61,
+        UnwrapOk = 62,
+        ReturnIfErr = 63,
+        MakeTuple = 64,
+        GetTuple = 65
     };
 
     const char *op_name(Op op);
@@ -118,11 +229,14 @@ namespace lucid
 
     struct ConstantValue
     {
-        TypeKind type = TypeKind::None;
+        TypeId type = kTypeNone;
         std::int64_t integer = 0;
         double floating = 0.0;
         bool boolean = false;
         std::string string;
+        std::uint16_t tag = 0;
+        std::vector<std::uint64_t> words;
+        std::vector<ConstantValue> items;
 
         static ConstantValue int_value(std::int64_t value);
         static ConstantValue float_value(double value);
@@ -134,7 +248,7 @@ namespace lucid
     struct StateField
     {
         std::string name;
-        TypeKind type = TypeKind::None;
+        TypeId type = kTypeNone;
         ConstantValue default_value;
         bool has_default = false;
         bool serializable = true;
@@ -158,7 +272,7 @@ namespace lucid
     {
         std::string name;
         FunctionSig signature;
-        std::vector<TypeKind> locals;
+        std::vector<TypeId> locals;
         std::uint32_t code_offset = 0;
         std::uint32_t code_count = 0;
         std::uint32_t max_stack = 0;
@@ -180,7 +294,16 @@ namespace lucid
         std::vector<Function> functions;
         std::vector<ConstantValue> constants;
         std::vector<Instruction> code;
+        std::vector<ModuleType> types;
     };
+
+    void init_primitive_types(Module &module);
+    bool type_index_valid(const Module &module, TypeId id);
+    TypeForm type_form(const Module &module, TypeId id);
+    std::string type_name(const Module &module, TypeId id);
+    bool is_abi_type(const Module &module, TypeId id);
+    bool is_abi_return(const Module &module, TypeId id);
+    bool is_serializable_type(const Module &module, TypeId id);
 
     struct Diagnostic
     {

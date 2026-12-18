@@ -46,6 +46,15 @@ namespace lucid
         return is_abi_type(type);
     }
 
+    const char *type_name(TypeId id)
+    {
+        if (!is_primitive(id))
+        {
+            return "<type>";
+        }
+        return type_name(primitive_kind(id));
+    }
+
     bool parse_type_name(const std::string &name, TypeKind &out_type)
     {
         if (name == "None")
@@ -178,6 +187,40 @@ namespace lucid
             return "GtString";
         case Op::GeString:
             return "GeString";
+        case Op::Dup:
+            return "Dup";
+        case Op::NewStruct:
+            return "NewStruct";
+        case Op::GetField:
+            return "GetField";
+        case Op::MakeEnum:
+            return "MakeEnum";
+        case Op::EqValue:
+            return "EqValue";
+        case Op::NeValue:
+            return "NeValue";
+        case Op::MakeSome:
+            return "MakeSome";
+        case Op::MakeNone:
+            return "MakeNone";
+        case Op::IsNone:
+            return "IsNone";
+        case Op::UnwrapOpt:
+            return "UnwrapOpt";
+        case Op::MakeOk:
+            return "MakeOk";
+        case Op::MakeErr:
+            return "MakeErr";
+        case Op::IsOk:
+            return "IsOk";
+        case Op::UnwrapOk:
+            return "UnwrapOk";
+        case Op::ReturnIfErr:
+            return "ReturnIfErr";
+        case Op::MakeTuple:
+            return "MakeTuple";
+        case Op::GetTuple:
+            return "GetTuple";
         }
         return "<invalid>";
     }
@@ -196,6 +239,22 @@ namespace lucid
         case Op::JumpIfTrue:
         case Op::Call:
         case Op::CallHost:
+        case Op::NewStruct:
+        case Op::GetField:
+        case Op::MakeEnum:
+        case Op::EqValue:
+        case Op::NeValue:
+        case Op::MakeSome:
+        case Op::MakeNone:
+        case Op::IsNone:
+        case Op::UnwrapOpt:
+        case Op::MakeOk:
+        case Op::MakeErr:
+        case Op::IsOk:
+        case Op::UnwrapOk:
+        case Op::ReturnIfErr:
+        case Op::MakeTuple:
+        case Op::GetTuple:
             return true;
         default:
             return false;
@@ -369,6 +428,140 @@ namespace lucid
             i += extra + 1;
         }
         return out;
+    }
+
+    void init_primitive_types(Module &module)
+    {
+        module.types.clear();
+        const TypeKind kinds[] = {TypeKind::None, TypeKind::Bool, TypeKind::Int,
+                                  TypeKind::Float, TypeKind::String};
+        for (TypeKind kind : kinds)
+        {
+            ModuleType desc;
+            desc.form = TypeForm::Primitive;
+            desc.primitive = kind;
+            desc.name = type_name(kind);
+            module.types.push_back(std::move(desc));
+        }
+    }
+
+    bool type_index_valid(const Module &module, TypeId id)
+    {
+        return id.value < module.types.size();
+    }
+
+    TypeForm type_form(const Module &module, TypeId id)
+    {
+        if (!type_index_valid(module, id))
+        {
+            return TypeForm::Primitive;
+        }
+        return module.types[id.value].form;
+    }
+
+    namespace
+    {
+        std::string display_type(const Module &module, TypeId id, int depth)
+        {
+            if (!type_index_valid(module, id) || depth > 32)
+            {
+                return "<invalid>";
+            }
+            const ModuleType &desc = module.types[id.value];
+            switch (desc.form)
+            {
+            case TypeForm::Primitive:
+                return type_name(desc.primitive);
+            case TypeForm::Optional:
+                if (desc.children.size() != 1)
+                {
+                    return "<invalid>?";
+                }
+                return display_type(module, desc.children[0], depth + 1) + "?";
+            case TypeForm::Result:
+                if (desc.children.size() != 2)
+                {
+                    return "Result<?, ?>";
+                }
+                return "Result<" + display_type(module, desc.children[0], depth + 1) + ", " +
+                       display_type(module, desc.children[1], depth + 1) + ">";
+            case TypeForm::Tuple:
+            {
+                std::string text = "(";
+                for (std::size_t i = 0; i < desc.children.size(); ++i)
+                {
+                    if (i > 0)
+                    {
+                        text += ", ";
+                    }
+                    text += display_type(module, desc.children[i], depth + 1);
+                    text.push_back(',');
+                }
+                text.push_back(')');
+                return text;
+            }
+            case TypeForm::Struct:
+            case TypeForm::Enum:
+                return desc.name.empty() ? std::string("<unnamed>") : desc.name;
+            }
+            return "<invalid>";
+        }
+
+        bool serializable_rec(const Module &module, TypeId id, int depth)
+        {
+            if (!type_index_valid(module, id) || depth > 32)
+            {
+                return false;
+            }
+            const ModuleType &desc = module.types[id.value];
+            switch (desc.form)
+            {
+            case TypeForm::Primitive:
+            case TypeForm::Struct:
+            case TypeForm::Enum:
+                return true;
+            case TypeForm::Optional:
+                return desc.children.size() == 1 &&
+                       serializable_rec(module, desc.children[0], depth + 1);
+            case TypeForm::Tuple:
+                for (TypeId child : desc.children)
+                {
+                    if (!serializable_rec(module, child, depth + 1))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            case TypeForm::Result:
+                return false;
+            }
+            return false;
+        }
+    } // namespace
+
+    std::string type_name(const Module &module, TypeId id)
+    {
+        return display_type(module, id, 0);
+    }
+
+    bool is_abi_type(const Module &module, TypeId id)
+    {
+        if (!type_index_valid(module, id))
+        {
+            return false;
+        }
+        TypeForm form = module.types[id.value].form;
+        return form == TypeForm::Primitive || form == TypeForm::Struct;
+    }
+
+    bool is_abi_return(const Module &module, TypeId id)
+    {
+        return is_abi_type(module, id);
+    }
+
+    bool is_serializable_type(const Module &module, TypeId id)
+    {
+        return serializable_rec(module, id, 0);
     }
 
 } // namespace lucid

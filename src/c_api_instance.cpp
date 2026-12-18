@@ -96,10 +96,10 @@ extern "C" lucid_status lucid_instance_create(lucid_runtime *runtime,
         instance->state.reserve(mod.states.size());
         for (const StateField &field : mod.states)
         {
-            Value value = Value::from_constant(field.default_value);
+            Value value = Value::from_constant(mod, field.default_value);
             if (value.type != field.type)
             {
-                value = Value::default_for(field.type);
+                value = Value::default_for(mod, field.type);
             }
             instance->state.push_back(std::move(value));
         }
@@ -290,7 +290,7 @@ extern "C" lucid_status lucid_instance_get_state(lucid_runtime *runtime,
     }
     else
     {
-        fill_value(value, nullptr, out_value);
+        fill_value(data->module.get(), value, nullptr, out_value);
     }
     return LUCID_OK;
 }
@@ -340,7 +340,7 @@ extern "C" lucid_status lucid_instance_set_state(lucid_runtime *runtime,
     Value converted;
     lucid_status status = LUCID_OK;
     std::string message;
-    if (!value_from_lucid(*value, field.type, converted, status, message))
+    if (!value_from_lucid(mod, *value, field.type, converted, status, message))
     {
         return fail(error, status, message);
     }

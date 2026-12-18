@@ -17,7 +17,10 @@ namespace lucid
         constexpr std::uint32_t kSectionCode = 7;
         constexpr std::uint32_t kSectionConstants = 8;
         constexpr std::uint32_t kSectionLines = 9;
+        constexpr std::uint32_t kSectionTypes = 10;
         constexpr std::uint32_t kSectionCount = 9;
+        constexpr std::uint32_t kMaxSectionId = 10;
+        constexpr int kMaxConstantDepth = 64;
 
         struct Writer
         {
@@ -66,30 +69,71 @@ namespace lucid
             void sig(const FunctionSig &signature)
             {
                 u32(static_cast<std::uint32_t>(signature.params.size()));
-                for (TypeKind type : signature.params)
+                for (TypeId type : signature.params)
                 {
-                    u8(static_cast<std::uint8_t>(type));
+                    u8(static_cast<std::uint8_t>(type.value));
                 }
-                u8(static_cast<std::uint8_t>(signature.ret));
+                u8(static_cast<std::uint8_t>(signature.ret.value));
             }
-            void constant(const ConstantValue &value)
+            void constant(const Module &module, const ConstantValue &value)
             {
-                u8(static_cast<std::uint8_t>(value.type));
-                switch (value.type)
+                u8(static_cast<std::uint8_t>(value.type.value));
+                if (is_primitive(value.type) || !type_index_valid(module, value.type))
                 {
-                case TypeKind::Int:
-                    i64(value.integer);
+                    switch (is_primitive(value.type) ? primitive_kind(value.type) : TypeKind::None)
+                    {
+                    case TypeKind::Int:
+                        i64(value.integer);
+                        break;
+                    case TypeKind::Float:
+                        f64(value.floating);
+                        break;
+                    case TypeKind::Bool:
+                        u8(value.boolean ? 1 : 0);
+                        break;
+                    case TypeKind::String:
+                        str(value.string);
+                        break;
+                    case TypeKind::None:
+                        break;
+                    }
+                    return;
+                }
+                const ModuleType &desc = module.types[value.type.value];
+                switch (desc.form)
+                {
+                case TypeForm::Enum:
+                    u16(value.tag);
                     break;
-                case TypeKind::Float:
-                    f64(value.floating);
+                case TypeForm::Struct:
+                    u8(static_cast<std::uint8_t>(value.words.size()));
+                    for (std::uint64_t word : value.words)
+                    {
+                        u64(word);
+                    }
                     break;
-                case TypeKind::Bool:
-                    u8(value.boolean ? 1 : 0);
+                case TypeForm::Optional:
+                    u8(value.tag == 0 ? 0 : 1);
+                    if (value.tag != 0 && !value.items.empty())
+                    {
+                        constant(module, value.items[0]);
+                    }
                     break;
-                case TypeKind::String:
-                    str(value.string);
+                case TypeForm::Result:
+                    u8(value.tag == 0 ? 0 : 1);
+                    if (!value.items.empty())
+                    {
+                        constant(module, value.items[0]);
+                    }
                     break;
-                case TypeKind::None:
+                case TypeForm::Tuple:
+                    u16(static_cast<std::uint16_t>(value.items.size()));
+                    for (const ConstantValue &item : value.items)
+                    {
+                        constant(module, item);
+                    }
+                    break;
+                case TypeForm::Primitive:
                     break;
                 }
             }
@@ -239,21 +283,26 @@ namespace lucid
                 }
                 return true;
             }
-            bool type(TypeKind &value)
+            bool type_id(const Module &module, bool has_type_section, TypeId &value)
             {
                 std::uint8_t raw = 0;
                 if (!u8(raw))
                 {
                     return false;
                 }
-                if (raw > static_cast<std::uint8_t>(TypeKind::String))
+                if (raw >= module.types.size())
                 {
-                    return fail("unknown type tag in module");
+                    if (raw > static_cast<std::uint8_t>(TypeKind::String) && !has_type_section)
+                    {
+                        return fail("module is missing type section");
+                    }
+                    return fail("unknown type index");
                 }
-                value = static_cast<TypeKind>(raw);
+                value = TypeId{raw};
                 return true;
             }
-            bool sig(FunctionSig &signature, const ModuleLimits &limits)
+            bool sig(FunctionSig &signature, const Module &module, bool has_type_section,
+                     const ModuleLimits &limits)
             {
                 std::uint32_t count = 0;
                 if (!u32(count))
@@ -272,61 +321,137 @@ namespace lucid
                 signature.params.reserve(count);
                 for (std::uint32_t i = 0; i < count; ++i)
                 {
-                    TypeKind type = TypeKind::None;
-                    if (!this->type(type))
+                    TypeId type = kTypeNone;
+                    if (!type_id(module, has_type_section, type))
                     {
                         return false;
-                    }
-                    if (!is_abi_type(type))
-                    {
-                        return fail("function parameter type is not boundary-compatible");
                     }
                     signature.params.push_back(type);
                 }
-                if (!type(signature.ret))
+                if (!type_id(module, has_type_section, signature.ret))
                 {
                     return false;
-                }
-                if (!is_abi_return(signature.ret))
-                {
-                    return fail("function return type is not boundary-compatible");
                 }
                 return true;
             }
-            bool constant(ConstantValue &value, const ModuleLimits &limits)
+            bool constant(ConstantValue &value, const Module &module, bool has_type_section,
+                          const ModuleLimits &limits, int depth)
             {
                 value = ConstantValue();
-                value.type = TypeKind::None;
-                if (!type(value.type))
+                if (depth > kMaxConstantDepth)
+                {
+                    return fail("constant nesting is too deep");
+                }
+                if (!type_id(module, has_type_section, value.type))
                 {
                     return false;
                 }
-                switch (value.type)
+                if (is_primitive(value.type))
                 {
-                case TypeKind::Int:
-                    return i64(value.integer);
-                case TypeKind::Float:
-                    return f64(value.floating);
-                case TypeKind::Bool:
+                    switch (primitive_kind(value.type))
+                    {
+                    case TypeKind::Int:
+                        return i64(value.integer);
+                    case TypeKind::Float:
+                        return f64(value.floating);
+                    case TypeKind::Bool:
+                    {
+                        std::uint8_t b = 0;
+                        if (!u8(b))
+                        {
+                            return false;
+                        }
+                        if (b > 1)
+                        {
+                            return fail("invalid Bool constant encoding");
+                        }
+                        value.boolean = b != 0;
+                        return true;
+                    }
+                    case TypeKind::String:
+                        return str(value.string, limits.max_string_bytes, true);
+                    case TypeKind::None:
+                        return true;
+                    }
+                    return fail("unknown type tag in module");
+                }
+                const ModuleType &desc = module.types[value.type.value];
+                switch (desc.form)
                 {
-                    std::uint8_t b = 0;
-                    if (!u8(b))
+                case TypeForm::Enum:
+                    return u16(value.tag);
+                case TypeForm::Struct:
+                {
+                    std::uint8_t count = 0;
+                    if (!u8(count))
                     {
                         return false;
                     }
-                    if (b > 1)
+                    if (count > kStructMaxWords)
                     {
-                        return fail("invalid Bool constant encoding");
+                        return fail("struct constant has too many words");
                     }
-                    value.boolean = b != 0;
+                    value.words.resize(count);
+                    for (std::uint8_t i = 0; i < count; ++i)
+                    {
+                        if (!u64(value.words[i]))
+                        {
+                            return false;
+                        }
+                    }
                     return true;
                 }
-                case TypeKind::String:
-                    return str(value.string, limits.max_string_bytes, true);
-                case TypeKind::None:
+                case TypeForm::Optional:
+                case TypeForm::Result:
+                {
+                    std::uint8_t tag = 0;
+                    if (!u8(tag))
+                    {
+                        return false;
+                    }
+                    if (tag > 1)
+                    {
+                        return fail("invalid sum-type constant tag");
+                    }
+                    value.tag = tag;
+                    if (desc.form == TypeForm::Optional && tag == 0)
+                    {
+                        return true;
+                    }
+                    ConstantValue nested;
+                    if (!constant(nested, module, has_type_section, limits, depth + 1))
+                    {
+                        return false;
+                    }
+                    value.items.push_back(std::move(nested));
                     return true;
                 }
-                return false;
+                case TypeForm::Tuple:
+                {
+                    std::uint16_t count = 0;
+                    if (!u16(count))
+                    {
+                        return false;
+                    }
+                    if (count > 256)
+                    {
+                        return fail("tuple constant is too large");
+                    }
+                    for (std::uint16_t i = 0; i < count; ++i)
+                    {
+                        ConstantValue nested;
+                        if (!constant(nested, module, has_type_section, limits, depth + 1))
+                        {
+                            return false;
+                        }
+                        value.items.push_back(std::move(nested));
+                    }
+                    return true;
+                }
+                case TypeForm::Primitive:
+                    return fail("unknown type tag in module");
+                }
+                return fail("unknown type form in constant");
             }
             bool finish()
             {
@@ -387,7 +512,7 @@ namespace lucid
             for (const StateField &field : module.states)
             {
                 states.str(field.name);
-                states.u8(static_cast<std::uint8_t>(field.type));
+                states.u8(static_cast<std::uint8_t>(field.type.value));
                 std::uint8_t flags = 0;
                 if (field.has_default)
                 {
@@ -407,7 +532,7 @@ namespace lucid
                 {
                     states.str(old_name);
                 }
-                states.constant(field.default_value);
+                states.constant(module, field.default_value);
             }
             write_section(sections, kSectionStates, states.bytes);
         }
@@ -439,9 +564,9 @@ namespace lucid
                 functions.str(fn.name);
                 functions.sig(fn.signature);
                 functions.u32(static_cast<std::uint32_t>(fn.locals.size()));
-                for (TypeKind type : fn.locals)
+                for (TypeId type : fn.locals)
                 {
-                    functions.u8(static_cast<std::uint8_t>(type));
+                    functions.u8(static_cast<std::uint8_t>(type.value));
                 }
                 functions.u32(fn.code_offset);
                 functions.u32(fn.code_count);
@@ -467,7 +592,7 @@ namespace lucid
             constants.u32(static_cast<std::uint32_t>(module.constants.size()));
             for (const ConstantValue &value : module.constants)
             {
-                constants.constant(value);
+                constants.constant(module, value);
             }
             write_section(sections, kSectionConstants, constants.bytes);
         }
@@ -485,6 +610,38 @@ namespace lucid
             }
             write_section(sections, kSectionLines, lines.bytes);
         }
+        const bool write_types = module.types.size() > kTypePrimitiveCount;
+        if (write_types)
+        {
+            Writer types;
+            types.u16(static_cast<std::uint16_t>(module.types.size() - kTypePrimitiveCount));
+            for (std::size_t index = kTypePrimitiveCount; index < module.types.size(); ++index)
+            {
+                const ModuleType &desc = module.types[index];
+                types.u8(static_cast<std::uint8_t>(desc.form));
+                types.str(desc.name);
+                types.u16(static_cast<std::uint16_t>(desc.children.size()));
+                for (TypeId child : desc.children)
+                {
+                    types.u8(static_cast<std::uint8_t>(child.value));
+                }
+                types.u16(static_cast<std::uint16_t>(desc.fields.size()));
+                for (const StructFieldDesc &field : desc.fields)
+                {
+                    types.str(field.name);
+                    types.u8(static_cast<std::uint8_t>(field.type.value));
+                    types.u16(field.word_offset);
+                    types.u16(field.word_count);
+                }
+                types.u16(static_cast<std::uint16_t>(desc.members.size()));
+                for (const std::string &member : desc.members)
+                {
+                    types.str(member);
+                }
+                types.u16(desc.word_count);
+            }
+            write_section(sections, kSectionTypes, types.bytes);
+        }
 
         Writer header;
         header.bytes.push_back('L');
@@ -494,7 +651,7 @@ namespace lucid
         header.u16(module.format_major);
         header.u16(module.format_minor);
         header.u32(module.flags);
-        header.u32(kSectionCount);
+        header.u32(write_types ? kMaxSectionId : kSectionCount);
         header.u64(static_cast<std::uint64_t>(32 + sections.size()));
         header.u64(0);
 
@@ -574,7 +731,7 @@ namespace lucid
             std::size_t size = 0;
             bool present = false;
         };
-        SectionRange ranges[kSectionCount + 1];
+        SectionRange ranges[kMaxSectionId + 1];
         for (std::uint32_t i = 0; i < section_count; ++i)
         {
             std::uint32_t id = 0;
@@ -584,7 +741,7 @@ namespace lucid
             {
                 return bad("module section header is truncated");
             }
-            if (id == 0 || id > kSectionCount)
+            if (id == 0 || id > kMaxSectionId)
             {
                 return bad("module contains unknown section id");
             }
@@ -638,6 +795,8 @@ namespace lucid
         module.format_major = major;
         module.format_minor = minor;
         module.flags = flags;
+        init_primitive_types(module);
+        const bool has_type_section = ranges[kSectionTypes].present;
 
         {
             Reader info = reader_for(kSectionInfo);
@@ -674,6 +833,113 @@ namespace lucid
             if (!sources.finish())
             {
                 return bad(sources.error);
+            }
+        }
+        if (has_type_section)
+        {
+            Reader types = reader_for(kSectionTypes);
+            std::uint16_t extra = 0;
+            if (!types.u16(extra))
+            {
+                return bad(types.error);
+            }
+            if (static_cast<std::uint32_t>(kTypePrimitiveCount) + extra > kMaxModuleTypes)
+            {
+                return bad("module type table exceeds 256 types");
+            }
+            const std::uint16_t final_count =
+                static_cast<std::uint16_t>(kTypePrimitiveCount + extra);
+            module.types.reserve(final_count);
+            for (std::uint16_t n = 0; n < extra; ++n)
+            {
+                ModuleType desc;
+                std::uint8_t form = 0;
+                std::uint16_t child_count = 0;
+                std::uint16_t field_count = 0;
+                std::uint16_t member_count = 0;
+                if (!types.u8(form) || !types.str(desc.name, limits.max_string_bytes, true) ||
+                    !types.u16(child_count))
+                {
+                    return bad(types.error.empty() ? "type section is truncated" : types.error);
+                }
+                if (form < static_cast<std::uint8_t>(TypeForm::Optional) ||
+                    form > static_cast<std::uint8_t>(TypeForm::Enum))
+                {
+                    return bad("type section has an unknown type form");
+                }
+                desc.form = static_cast<TypeForm>(form);
+                if (child_count > kMaxModuleTypes)
+                {
+                    return bad("type has too many children");
+                }
+                for (std::uint16_t c = 0; c < child_count; ++c)
+                {
+                    std::uint8_t child = 0;
+                    if (!types.u8(child))
+                    {
+                        return bad(types.error);
+                    }
+                    if (child >= final_count)
+                    {
+                        return bad("type references an unknown child index");
+                    }
+                    desc.children.push_back(TypeId{child});
+                }
+                if (!types.u16(field_count))
+                {
+                    return bad(types.error);
+                }
+                if (field_count > 64)
+                {
+                    return bad("struct has too many fields");
+                }
+                for (std::uint16_t f = 0; f < field_count; ++f)
+                {
+                    StructFieldDesc field;
+                    std::uint8_t field_type = 0;
+                    if (!types.str(field.name, limits.max_string_bytes, false) ||
+                        !types.u8(field_type) || !types.u16(field.word_offset) ||
+                        !types.u16(field.word_count))
+                    {
+                        return bad(types.error.empty() ? "type section is truncated" : types.error);
+                    }
+                    if (field_type >= final_count)
+                    {
+                        return bad("struct field references an unknown type");
+                    }
+                    field.type = TypeId{field_type};
+                    desc.fields.push_back(std::move(field));
+                }
+                if (!types.u16(member_count))
+                {
+                    return bad(types.error);
+                }
+                if (member_count > 4096)
+                {
+                    return bad("enum has too many members");
+                }
+                for (std::uint16_t m = 0; m < member_count; ++m)
+                {
+                    std::string member;
+                    if (!types.str(member, limits.max_string_bytes, false))
+                    {
+                        return bad(types.error);
+                    }
+                    desc.members.push_back(std::move(member));
+                }
+                if (!types.u16(desc.word_count))
+                {
+                    return bad(types.error);
+                }
+                if (desc.word_count > kStructMaxWords)
+                {
+                    return bad("struct word count exceeds 8");
+                }
+                module.types.push_back(std::move(desc));
+            }
+            if (!types.finish())
+            {
+                return bad(types.error);
             }
         }
         {
@@ -728,7 +994,7 @@ namespace lucid
             for (std::uint32_t i = 0; i < count; ++i)
             {
                 ConstantValue value;
-                if (!constants.constant(value, limits))
+                if (!constants.constant(value, module, has_type_section, limits, 0))
                 {
                     return bad(constants.error);
                 }
@@ -762,11 +1028,15 @@ namespace lucid
                 {
                     return bad(states.error);
                 }
-                if (type_raw > static_cast<std::uint8_t>(TypeKind::String))
+                if (type_raw >= module.types.size())
                 {
+                    if (type_raw > static_cast<std::uint8_t>(TypeKind::String) && !has_type_section)
+                    {
+                        return bad("module is missing type section");
+                    }
                     return bad("state field has unknown type");
                 }
-                field.type = static_cast<TypeKind>(type_raw);
+                field.type = TypeId{type_raw};
                 if ((state_flags & ~7u) != 0)
                 {
                     return bad("state field has unknown flags");
@@ -787,7 +1057,7 @@ namespace lucid
                     }
                     field.formerly.push_back(std::move(old_name));
                 }
-                if (!states.constant(field.default_value, limits))
+                if (!states.constant(field.default_value, module, has_type_section, limits, 0))
                 {
                     return bad(states.error);
                 }
@@ -817,7 +1087,7 @@ namespace lucid
             {
                 HostImport imp;
                 if (!imports.str(imp.name, limits.max_string_bytes, false) ||
-                    !imports.sig(imp.signature, limits))
+                    !imports.sig(imp.signature, module, has_type_section, limits))
                 {
                     return bad(imports.error);
                 }
@@ -844,7 +1114,8 @@ namespace lucid
                 Function fn;
                 std::uint32_t local_count = 0;
                 if (!functions.str(fn.name, limits.max_string_bytes, false) ||
-                    !functions.sig(fn.signature, limits) || !functions.u32(local_count))
+                    !functions.sig(fn.signature, module, has_type_section, limits) ||
+                    !functions.u32(local_count))
                 {
                     return bad(functions.error);
                 }
@@ -854,8 +1125,8 @@ namespace lucid
                 }
                 for (std::uint32_t j = 0; j < local_count; ++j)
                 {
-                    TypeKind type = TypeKind::None;
-                    if (!functions.type(type))
+                    TypeId type = kTypeNone;
+                    if (!functions.type_id(module, has_type_section, type))
                     {
                         return bad(functions.error);
                     }
@@ -977,6 +1248,373 @@ namespace lucid
         return result;
     }
 
+    namespace
+    {
+        bool struct_words_ok(const Module &module, TypeId id, const std::vector<std::uint64_t> &words,
+                             std::size_t base, std::string &error)
+        {
+            if (!type_index_valid(module, id) || type_form(module, id) != TypeForm::Struct)
+            {
+                error = "struct constant has an invalid type";
+                return false;
+            }
+            const ModuleType &desc = module.types[id.value];
+            if (base + desc.word_count > words.size())
+            {
+                error = "struct constant is missing words";
+                return false;
+            }
+            for (const StructFieldDesc &field : desc.fields)
+            {
+                if (!type_index_valid(module, field.type))
+                {
+                    error = "struct field type is invalid";
+                    return false;
+                }
+                if (static_cast<std::size_t>(field.word_offset) + field.word_count > desc.word_count)
+                {
+                    error = "struct field layout is out of range";
+                    return false;
+                }
+                TypeForm form = type_form(module, field.type);
+                if (form == TypeForm::Struct)
+                {
+                    if (!struct_words_ok(module, field.type, words, base + field.word_offset, error))
+                    {
+                        return false;
+                    }
+                }
+                else if (field.type == TypeKind::Bool)
+                {
+                    if (words[base + field.word_offset] > 1)
+                    {
+                        error = "struct Bool word is invalid";
+                        return false;
+                    }
+                }
+                else if (form == TypeForm::Enum)
+                {
+                    if (words[base + field.word_offset] >=
+                        module.types[field.type.value].members.size())
+                    {
+                        error = "struct enum ordinal is invalid";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool constant_ok(const Module &module, const ConstantValue &value, std::string &error, int depth)
+        {
+            if (depth > 64)
+            {
+                error = "constant nesting is too deep";
+                return false;
+            }
+            if (!type_index_valid(module, value.type))
+            {
+                error = "constant has an invalid type";
+                return false;
+            }
+            if (is_primitive(value.type))
+            {
+                if (value.type == TypeKind::String && !is_valid_utf8(value.string))
+                {
+                    error = "string constant is not valid UTF-8";
+                    return false;
+                }
+                return true;
+            }
+            const ModuleType &desc = module.types[value.type.value];
+            switch (desc.form)
+            {
+            case TypeForm::Enum:
+                if (value.tag >= desc.members.size())
+                {
+                    error = "enum constant ordinal is out of range";
+                    return false;
+                }
+                return true;
+            case TypeForm::Struct:
+                if (value.words.size() != desc.word_count)
+                {
+                    error = "struct constant word count does not match the type";
+                    return false;
+                }
+                return struct_words_ok(module, value.type, value.words, 0, error);
+            case TypeForm::Optional:
+                if (desc.children.size() != 1)
+                {
+                    error = "optional type is malformed";
+                    return false;
+                }
+                if (value.tag > 1)
+                {
+                    error = "optional constant tag is invalid";
+                    return false;
+                }
+                if (value.tag == 0)
+                {
+                    return value.items.empty();
+                }
+                if (value.items.size() != 1 || value.items[0].type != desc.children[0])
+                {
+                    error = "optional constant does not match its inner type";
+                    return false;
+                }
+                return constant_ok(module, value.items[0], error, depth + 1);
+            case TypeForm::Result:
+                if (desc.children.size() != 2 || value.tag > 1 || value.items.size() != 1)
+                {
+                    error = "result constant does not match its type";
+                    return false;
+                }
+                if (value.items[0].type != desc.children[value.tag == 1 ? 0 : 1])
+                {
+                    error = "result constant payload has the wrong type";
+                    return false;
+                }
+                return constant_ok(module, value.items[0], error, depth + 1);
+            case TypeForm::Tuple:
+                if (value.items.size() != desc.children.size())
+                {
+                    error = "tuple constant length does not match its type";
+                    return false;
+                }
+                for (std::size_t i = 0; i < value.items.size(); ++i)
+                {
+                    if (value.items[i].type != desc.children[i] ||
+                        !constant_ok(module, value.items[i], error, depth + 1))
+                    {
+                        if (error.empty())
+                        {
+                            error = "tuple constant element has the wrong type";
+                        }
+                        return false;
+                    }
+                }
+                return true;
+            case TypeForm::Primitive:
+                break;
+            }
+            error = "constant has an invalid type";
+            return false;
+        }
+
+        bool validate_type_table(const Module &module, std::string &error)
+        {
+            if (module.types.size() < kTypePrimitiveCount || module.types.size() > kMaxModuleTypes)
+            {
+                error = "module type table is missing its primitive types";
+                return false;
+            }
+            const TypeKind kinds[] = {TypeKind::None, TypeKind::Bool, TypeKind::Int, TypeKind::Float,
+                                      TypeKind::String};
+            for (std::uint16_t i = 0; i < kTypePrimitiveCount; ++i)
+            {
+                const ModuleType &desc = module.types[i];
+                if (desc.form != TypeForm::Primitive || desc.primitive != kinds[i] ||
+                    desc.name != type_name(kinds[i]) || !desc.children.empty() ||
+                    !desc.fields.empty() || !desc.members.empty() || desc.word_count != 0)
+                {
+                    error = "primitive type table is malformed";
+                    return false;
+                }
+            }
+            std::unordered_set<std::string> names;
+            for (std::uint16_t i = 0; i < kTypePrimitiveCount; ++i)
+            {
+                names.insert(module.types[i].name);
+            }
+            for (std::size_t index = kTypePrimitiveCount; index < module.types.size(); ++index)
+            {
+                const ModuleType &desc = module.types[index];
+                if (desc.word_count > kStructMaxWords)
+                {
+                    error = "struct word count exceeds 8";
+                    return false;
+                }
+                for (TypeId child : desc.children)
+                {
+                    if (!type_index_valid(module, child))
+                    {
+                        error = "type references an unknown child index";
+                        return false;
+                    }
+                }
+                if (!desc.name.empty())
+                {
+                    if (!is_valid_utf8(desc.name))
+                    {
+                        error = "type name is not valid UTF-8";
+                        return false;
+                    }
+                    if (!names.insert(desc.name).second)
+                    {
+                        error = "duplicate type name '" + desc.name + "'";
+                        return false;
+                    }
+                }
+                if (desc.form == TypeForm::Optional)
+                {
+                    if (desc.children.size() != 1 || !desc.fields.empty() || !desc.members.empty() ||
+                        desc.word_count != 0 || !desc.name.empty())
+                    {
+                        error = "optional type is malformed";
+                        return false;
+                    }
+                }
+                else if (desc.form == TypeForm::Result)
+                {
+                    if (desc.children.size() != 2 || !desc.fields.empty() || !desc.members.empty() ||
+                        desc.word_count != 0 || !desc.name.empty())
+                    {
+                        error = "result type is malformed";
+                        return false;
+                    }
+                }
+                else if (desc.form == TypeForm::Tuple)
+                {
+                    if (desc.children.empty() || !desc.fields.empty() || !desc.members.empty() ||
+                        desc.word_count != 0 || !desc.name.empty())
+                    {
+                        error = "tuple type is malformed";
+                        return false;
+                    }
+                }
+                else if (desc.form == TypeForm::Enum)
+                {
+                    if (desc.name.empty() || desc.members.empty() || !desc.children.empty() ||
+                        !desc.fields.empty() || desc.word_count != 1)
+                    {
+                        error = "enum type is malformed";
+                        return false;
+                    }
+                    std::unordered_set<std::string> members;
+                    for (const std::string &member : desc.members)
+                    {
+                        if (member.empty() || !is_valid_utf8(member) || !members.insert(member).second)
+                        {
+                            error = "enum '" + desc.name + "' has a duplicate or invalid member";
+                            return false;
+                        }
+                    }
+                }
+                else if (desc.form == TypeForm::Struct)
+                {
+                    if (desc.name.empty() || !desc.children.empty() || !desc.members.empty())
+                    {
+                        error = "struct type is malformed";
+                        return false;
+                    }
+                    std::unordered_set<std::string> fields;
+                    for (const StructFieldDesc &field : desc.fields)
+                    {
+                        if (field.name.empty() || !is_valid_utf8(field.name) ||
+                            !fields.insert(field.name).second)
+                        {
+                            error = "struct '" + desc.name + "' has a duplicate or invalid field";
+                            return false;
+                        }
+                        if (!type_index_valid(module, field.type))
+                        {
+                            error = "struct field references an unknown type";
+                            return false;
+                        }
+                    }
+                }
+                else
+                {
+                    error = "type section has an unknown type form";
+                    return false;
+                }
+            }
+
+            std::vector<char> color(module.types.size(), 0);
+            auto visit = [&](auto &&self, std::size_t index) -> bool {
+                if (color[index] == 1)
+                {
+                    error = "struct '" + module.types[index].name + "' contains a cycle";
+                    return false;
+                }
+                if (color[index] == 2)
+                {
+                    return true;
+                }
+                color[index] = 1;
+                if (module.types[index].form == TypeForm::Struct)
+                {
+                    for (const StructFieldDesc &field : module.types[index].fields)
+                    {
+                        if (type_form(module, field.type) == TypeForm::Struct)
+                        {
+                            if (!self(self, field.type.value))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                color[index] = 2;
+                return true;
+            };
+            for (std::size_t index = 0; index < module.types.size(); ++index)
+            {
+                if (!visit(visit, index))
+                {
+                    return false;
+                }
+            }
+
+            for (std::size_t index = kTypePrimitiveCount; index < module.types.size(); ++index)
+            {
+                const ModuleType &desc = module.types[index];
+                if (desc.form != TypeForm::Struct)
+                {
+                    continue;
+                }
+                std::uint16_t cursor = 0;
+                for (const StructFieldDesc &field : desc.fields)
+                {
+                    std::uint16_t words = 0;
+                    TypeForm form = type_form(module, field.type);
+                    if (field.type == TypeKind::Int || field.type == TypeKind::Float ||
+                        field.type == TypeKind::Bool || form == TypeForm::Enum)
+                    {
+                        words = 1;
+                    }
+                    else if (form == TypeForm::Struct)
+                    {
+                        words = module.types[field.type.value].word_count;
+                    }
+                    else
+                    {
+                        error = "struct '" + desc.name + "' has a field type that is not allowed";
+                        return false;
+                    }
+                    if (field.word_count != words || field.word_offset != cursor)
+                    {
+                        error = "struct '" + desc.name + "' has an inconsistent field layout";
+                        return false;
+                    }
+                    if (static_cast<std::uint32_t>(cursor) + words > kStructMaxWords)
+                    {
+                        error = "struct word count exceeds 8";
+                        return false;
+                    }
+                    cursor = static_cast<std::uint16_t>(cursor + words);
+                }
+                if (cursor != desc.word_count)
+                {
+                    error = "struct '" + desc.name + "' word count does not match its fields";
+                    return false;
+                }
+            }
+            return true;
+        }
+    } // namespace
+
     bool verify_module(const Module &module, const ModuleLimits &limits, std::string &error)
     {
         auto fail = [&](const std::string &message) {
@@ -984,6 +1622,10 @@ namespace lucid
             return false;
         };
 
+        if (!validate_type_table(module, error))
+        {
+            return false;
+        }
         if (module.name.empty() || !is_valid_utf8(module.name))
         {
             return fail("invalid module name");
@@ -1011,9 +1653,13 @@ namespace lucid
             {
                 return fail("duplicate state name");
             }
-            if (field.type > TypeKind::String || field.default_value.type != field.type)
+            if (!type_index_valid(module, field.type) || field.default_value.type != field.type)
             {
                 return fail("state default does not match field type");
+            }
+            if (!constant_ok(module, field.default_value, error, 0))
+            {
+                return false;
             }
         }
         names.clear();
@@ -1027,14 +1673,14 @@ namespace lucid
             {
                 return fail("duplicate import name");
             }
-            for (TypeKind type : imp.signature.params)
+            for (TypeId type : imp.signature.params)
             {
-                if (!is_abi_type(type))
+                if (!is_abi_type(module, type))
                 {
                     return fail("invalid import parameter type");
                 }
             }
-            if (!is_abi_return(imp.signature.ret))
+            if (!is_abi_return(module, imp.signature.ret))
             {
                 return fail("invalid import return type");
             }
@@ -1068,16 +1714,23 @@ namespace lucid
                     return fail("function parameter types do not match locals");
                 }
             }
-            for (TypeKind type : fn.signature.params)
+            for (TypeId type : fn.signature.params)
             {
-                if (!is_abi_type(type))
+                if (!type_index_valid(module, type))
                 {
                     return fail("invalid function parameter type");
                 }
             }
-            if (!is_abi_return(fn.signature.ret))
+            if (!type_index_valid(module, fn.signature.ret))
             {
                 return fail("invalid function return type");
+            }
+            for (TypeId type : fn.locals)
+            {
+                if (!type_index_valid(module, type))
+                {
+                    return fail("invalid function local type");
+                }
             }
             if (fn.flags != 0)
             {
@@ -1099,16 +1752,24 @@ namespace lucid
             {
                 return fail("export references an invalid function");
             }
+            const Function &fn = module.functions[ex.function];
+            for (TypeId type : fn.signature.params)
+            {
+                if (!is_abi_type(module, type))
+                {
+                    return fail("export parameter type is not boundary-compatible");
+                }
+            }
+            if (!is_abi_return(module, fn.signature.ret))
+            {
+                return fail("export return type is not boundary-compatible");
+            }
         }
         for (const ConstantValue &value : module.constants)
         {
-            if (value.type > TypeKind::String)
+            if (!constant_ok(module, value, error, 0))
             {
-                return fail("constant has an invalid type");
-            }
-            if (value.type == TypeKind::String && !is_valid_utf8(value.string))
-            {
-                return fail("string constant is not valid UTF-8");
+                return false;
             }
         }
 
@@ -1144,12 +1805,12 @@ namespace lucid
             const std::uint32_t count = fn.code_count;
             const std::uint32_t offset = fn.code_offset;
             std::vector<char> visited(count, 0);
-            std::vector<std::vector<TypeKind>> stacks(count);
+            std::vector<std::vector<TypeId>> stacks(count);
             std::vector<std::uint32_t> worklist;
             visited[0] = 1;
             worklist.push_back(0);
 
-            auto enqueue = [&](std::uint32_t rel, const std::vector<TypeKind> &stack) -> bool {
+            auto enqueue = [&](std::uint32_t rel, const std::vector<TypeId> &stack) -> bool {
                 if (rel >= count)
                 {
                     return fail("control flow falls past the end of a function");
@@ -1172,13 +1833,13 @@ namespace lucid
             {
                 std::uint32_t rel = worklist.back();
                 worklist.pop_back();
-                std::vector<TypeKind> stack = stacks[rel];
+                std::vector<TypeId> stack = stacks[rel];
                 const Instruction &ins = module.code[offset + rel];
                 if (ins.flags != 0)
                 {
                     return fail("instruction has nonzero reserved flags");
                 }
-                auto push = [&](TypeKind type) -> bool {
+                auto push = [&](TypeId type) -> bool {
                     stack.push_back(type);
                     if (stack.size() > fn.max_stack || stack.size() > limits.max_stack)
                     {
@@ -1186,12 +1847,12 @@ namespace lucid
                     }
                     return true;
                 };
-                auto pop = [&](TypeKind expected) -> bool {
+                auto pop = [&](TypeId expected) -> bool {
                     if (stack.empty())
                     {
                         return fail("operand stack underflow");
                     }
-                    TypeKind actual = stack.back();
+                    TypeId actual = stack.back();
                     stack.pop_back();
                     if (actual != expected)
                     {
@@ -1456,6 +2117,220 @@ namespace lucid
                         return fail("operand stack is not empty at return");
                     }
                     falls_through = false;
+                    break;
+                }
+                case Op::Dup:
+                {
+                    if (ins.a != 0 || ins.b != 0)
+                    {
+                        return fail("Dup has a reserved operand");
+                    }
+                    if (stack.empty())
+                    {
+                        return fail("operand stack underflow");
+                    }
+                    if (!push(stack.back()))
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                case Op::NewStruct:
+                case Op::GetField:
+                case Op::MakeEnum:
+                case Op::EqValue:
+                case Op::NeValue:
+                case Op::MakeSome:
+                case Op::MakeNone:
+                case Op::IsNone:
+                case Op::UnwrapOpt:
+                case Op::MakeOk:
+                case Op::MakeErr:
+                case Op::IsOk:
+                case Op::UnwrapOk:
+                case Op::ReturnIfErr:
+                case Op::MakeTuple:
+                case Op::GetTuple:
+                {
+                    if (ins.b >= module.types.size())
+                    {
+                        return fail("type index out of range");
+                    }
+                    TypeId type{static_cast<std::uint16_t>(ins.b)};
+                    const ModuleType &desc = module.types[type.value];
+                    auto take = [&](TypeId &out) -> bool {
+                        if (stack.empty())
+                        {
+                            return fail("operand stack underflow");
+                        }
+                        out = stack.back();
+                        stack.pop_back();
+                        return true;
+                    };
+                    if (ins.op == Op::NewStruct)
+                    {
+                        if (desc.form != TypeForm::Struct)
+                        {
+                            return fail("NewStruct type is not a struct");
+                        }
+                        for (auto it = desc.fields.rbegin(); it != desc.fields.rend(); ++it)
+                        {
+                            if (!pop(it->type))
+                            {
+                                return false;
+                            }
+                        }
+                        if (!push(type))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (ins.op == Op::GetField)
+                    {
+                        if (desc.form != TypeForm::Struct || ins.a >= desc.fields.size())
+                        {
+                            return fail("GetField is invalid");
+                        }
+                        if (!pop(type) || !push(desc.fields[ins.a].type))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (ins.op == Op::MakeEnum)
+                    {
+                        if (desc.form != TypeForm::Enum || ins.a >= desc.members.size())
+                        {
+                            return fail("MakeEnum is invalid");
+                        }
+                        if (!push(type))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (ins.op == Op::EqValue || ins.op == Op::NeValue)
+                    {
+                        TypeId right;
+                        TypeId left;
+                        if (!take(right) || !take(left))
+                        {
+                            return false;
+                        }
+                        if (left != right)
+                        {
+                            return fail("equality operands have different types");
+                        }
+                        if (!push(TypeKind::Bool))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (ins.op == Op::MakeSome)
+                    {
+                        if (desc.form != TypeForm::Optional || desc.children.size() != 1 ||
+                            !pop(desc.children[0]) || !push(type))
+                        {
+                            return fail(desc.form == TypeForm::Optional ? "operand stack type mismatch"
+                                                                        : "MakeSome type is not optional");
+                        }
+                    }
+                    else if (ins.op == Op::MakeNone)
+                    {
+                        if (desc.form != TypeForm::Optional || ins.a != 0 || !push(type))
+                        {
+                            return fail("MakeNone type is not optional");
+                        }
+                    }
+                    else if (ins.op == Op::IsNone)
+                    {
+                        if (desc.form != TypeForm::Optional || !pop(type) || !push(TypeKind::Bool))
+                        {
+                            return fail("IsNone operand is not optional");
+                        }
+                    }
+                    else if (ins.op == Op::UnwrapOpt)
+                    {
+                        if (desc.form != TypeForm::Optional || desc.children.size() != 1 ||
+                            !pop(type) || !push(desc.children[0]))
+                        {
+                            return fail("UnwrapOpt operand is not optional");
+                        }
+                    }
+                    else if (ins.op == Op::MakeOk || ins.op == Op::MakeErr)
+                    {
+                        TypeId payload = desc.children.size() == 2
+                                             ? desc.children[ins.op == Op::MakeOk ? 0 : 1]
+                                             : TypeId{};
+                        if (desc.form != TypeForm::Result || desc.children.size() != 2 ||
+                            !pop(payload) || !push(type))
+                        {
+                            return fail("result constructor is invalid");
+                        }
+                    }
+                    else if (ins.op == Op::IsOk)
+                    {
+                        if (desc.form != TypeForm::Result || !pop(type) || !push(TypeKind::Bool))
+                        {
+                            return fail("IsOk operand is not a result");
+                        }
+                    }
+                    else if (ins.op == Op::UnwrapOk)
+                    {
+                        if (desc.form != TypeForm::Result || desc.children.size() != 2 ||
+                            !pop(type) || !push(desc.children[0]))
+                        {
+                            return fail("UnwrapOk operand is not a result");
+                        }
+                    }
+                    else if (ins.op == Op::ReturnIfErr)
+                    {
+                        if (desc.form != TypeForm::Result || desc.children.size() != 2 ||
+                            fn.signature.ret != type)
+                        {
+                            return fail("ReturnIfErr type does not match the function result");
+                        }
+                        TypeId inner;
+                        if (!take(inner))
+                        {
+                            return false;
+                        }
+                        if (!type_index_valid(module, inner) ||
+                            type_form(module, inner) != TypeForm::Result ||
+                            module.types[inner.value].children.size() != 2 ||
+                            module.types[inner.value].children[1] != desc.children[1])
+                        {
+                            return fail("ReturnIfErr error type does not match");
+                        }
+                        if (!push(module.types[inner.value].children[0]))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (ins.op == Op::MakeTuple)
+                    {
+                        if (desc.form != TypeForm::Tuple || ins.a != desc.children.size())
+                        {
+                            return fail("MakeTuple type does not match its elements");
+                        }
+                        for (auto it = desc.children.rbegin(); it != desc.children.rend(); ++it)
+                        {
+                            if (!pop(*it))
+                            {
+                                return false;
+                            }
+                        }
+                        if (!push(type))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (ins.op == Op::GetTuple)
+                    {
+                        if (desc.form != TypeForm::Tuple || ins.a >= desc.children.size() ||
+                            !pop(type) || !push(desc.children[ins.a]))
+                        {
+                            return fail("GetTuple is invalid");
+                        }
+                    }
                     break;
                 }
                 default:

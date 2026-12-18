@@ -114,15 +114,86 @@ namespace lucid
             return primitive_lucid[index];
         }
 
-        lucid_type Runtime::function_type(const FunctionSig &sig)
+        void Runtime::bind_module_types(ModuleData &data)
         {
-            std::string key = "f:";
-            for (TypeKind type : sig.params)
+            const Module &module = data.module;
+            data.type_descs.assign(module.types.size(), nullptr);
+            data.types_by_name.clear();
+            for (std::size_t i = 0; i < module.types.size() && i < 5; ++i)
             {
-                key.push_back(static_cast<char>('0' + static_cast<int>(type)));
+                data.type_descs[i] = primitive_desc[i];
             }
-            key.push_back('-');
-            key.push_back(static_cast<char>('0' + static_cast<int>(sig.ret)));
+            for (std::size_t i = 0; i < module.types.size(); ++i)
+            {
+                const ModuleType &desc = module.types[i];
+                if (desc.form != TypeForm::Struct && desc.form != TypeForm::Enum)
+                {
+                    continue;
+                }
+                auto type = std::make_shared<TypeDesc>();
+                type->kind = desc.form == TypeForm::Struct ? LUCID_TYPE_STRUCT : LUCID_TYPE_ENUM;
+                type->name = module.name + "." + desc.name;
+                type->word_count = desc.word_count;
+                type->members = desc.members;
+                make_type(type);
+                data.type_descs[i] = type;
+                data.types_by_name[type->name] = type;
+            }
+            for (std::size_t i = 0; i < module.types.size(); ++i)
+            {
+                const ModuleType &desc = module.types[i];
+                if (desc.form != TypeForm::Struct || !data.type_descs[i])
+                {
+                    continue;
+                }
+                for (const StructFieldDesc &field : desc.fields)
+                {
+                    TypeField info;
+                    info.name = field.name;
+                    info.word_offset = field.word_offset;
+                    info.word_count = field.word_count;
+                    if (field.type.value < data.type_descs.size())
+                    {
+                        info.type = data.type_descs[field.type.value];
+                    }
+                    data.type_descs[i]->fields.push_back(std::move(info));
+                }
+            }
+        }
+
+        lucid_type Runtime::function_type(const ModuleData &data, const FunctionSig &sig)
+        {
+            auto resolve = [&](TypeId id) -> std::shared_ptr<TypeDesc> {
+                if (id.value < data.type_descs.size() && data.type_descs[id.value])
+                {
+                    return data.type_descs[id.value];
+                }
+                if (is_primitive(id) && id.value < 5)
+                {
+                    return primitive_desc[id.value];
+                }
+                return nullptr;
+            };
+            std::vector<std::shared_ptr<TypeDesc>> parts;
+            std::string key = "f:";
+            for (TypeId type : sig.params)
+            {
+                auto part = resolve(type);
+                if (!part)
+                {
+                    return lucid_type{0};
+                }
+                parts.push_back(part);
+                key += std::to_string(part->token);
+                key.push_back(',');
+            }
+            auto ret = resolve(sig.ret);
+            if (!ret)
+            {
+                return lucid_type{0};
+            }
+            key.push_back('>');
+            key += std::to_string(ret->token);
             std::lock_guard<std::mutex> lock(mutex);
             auto it = function_types.find(key);
             if (it != function_types.end())
@@ -132,21 +203,8 @@ namespace lucid
             auto desc = std::make_shared<TypeDesc>();
             desc->kind = LUCID_TYPE_FUNCTION;
             desc->param_count = static_cast<std::uint32_t>(sig.params.size());
-            for (TypeKind type : sig.params)
-            {
-                int index = static_cast<int>(type);
-                if (index < 0 || index > 4)
-                {
-                    return lucid_type{0};
-                }
-                desc->children.push_back(primitive_desc[index]);
-            }
-            int ret_index = static_cast<int>(sig.ret);
-            if (ret_index < 0 || ret_index > 4)
-            {
-                return lucid_type{0};
-            }
-            desc->children.push_back(primitive_desc[ret_index]);
+            desc->children = std::move(parts);
+            desc->children.push_back(ret);
             lucid_type token = make_type(desc);
             function_types.emplace(std::move(key), token);
             return token;
@@ -297,7 +355,11 @@ namespace lucid
                 return;
             }
             *out = lucid_value_none();
-            switch (value.type)
+            if (!is_primitive(value.type))
+            {
+                return;
+            }
+            switch (primitive_kind(value.type))
             {
             case TypeKind::None:
                 out->kind = LUCID_VALUE_NONE;
@@ -322,6 +384,34 @@ namespace lucid
             }
         }
 
+        void fill_value(const ModuleData *module_data, const Value &value,
+                        const std::string *borrowed_string, lucid_value *out)
+        {
+            if (out && module_data && type_index_valid(module_data->module, value.type) &&
+                module_data->module.types[value.type.value].form == TypeForm::Struct)
+            {
+                *out = lucid_value_none();
+                lucid_struct_value structure{};
+                if (value.type.value < module_data->type_descs.size() &&
+                    module_data->type_descs[value.type.value])
+                {
+                    structure.type.token = module_data->type_descs[value.type.value]->token;
+                }
+                structure.word_count = value.word_count;
+                if (structure.word_count > LUCID_STRUCT_MAX_WORDS)
+                {
+                    structure.word_count = LUCID_STRUCT_MAX_WORDS;
+                }
+                for (std::uint32_t i = 0; i < structure.word_count; ++i)
+                {
+                    structure.words[i] = value.words[i];
+                }
+                *out = lucid_value_struct(structure);
+                return;
+            }
+            fill_value(value, borrowed_string, out);
+        }
+
         lucid_type type_token_for(Runtime &runtime, TypeKind type)
         {
             return runtime.primitive(type);
@@ -341,10 +431,93 @@ namespace lucid
             return std::string(text.data, text.length);
         }
 
-        bool value_from_lucid(const lucid_value &input, TypeKind expected, Value &out,
-                              lucid_status &status, std::string &message)
+        bool value_from_lucid(const Module &module, const lucid_value &input, TypeId expected,
+                              Value &out, lucid_status &status, std::string &message)
         {
-            switch (expected)
+            if (type_index_valid(module, expected) &&
+                module.types[expected.value].form == TypeForm::Struct)
+            {
+                if (input.kind != LUCID_VALUE_STRUCT)
+                {
+                    status = LUCID_ERR_TYPE_MISMATCH;
+                    message = "expected a struct value";
+                    return false;
+                }
+                const ModuleType &desc = module.types[expected.value];
+                if (input.as.structure.word_count != desc.word_count)
+                {
+                    status = LUCID_ERR_TYPE_MISMATCH;
+                    message = "struct word count does not match";
+                    return false;
+                }
+                auto word_ok = [&](TypeId type, std::uint32_t offset, auto &&self) -> bool {
+                    if (!type_index_valid(module, type))
+                    {
+                        status = LUCID_ERR_TYPE_MISMATCH;
+                        message = "struct field type is invalid";
+                        return false;
+                    }
+                    const ModuleType &field_type = module.types[type.value];
+                    if (field_type.form == TypeForm::Primitive &&
+                        field_type.primitive == TypeKind::Bool)
+                    {
+                        if (offset >= LUCID_STRUCT_MAX_WORDS ||
+                            input.as.structure.words[offset] > 1)
+                        {
+                            status = LUCID_ERR_TYPE_MISMATCH;
+                            message = "struct Bool field is invalid";
+                            return false;
+                        }
+                    }
+                    else if (field_type.form == TypeForm::Enum)
+                    {
+                        if (offset >= LUCID_STRUCT_MAX_WORDS ||
+                            input.as.structure.words[offset] >= field_type.members.size())
+                        {
+                            status = LUCID_ERR_TYPE_MISMATCH;
+                            message = "struct enum field is out of range";
+                            return false;
+                        }
+                    }
+                    else if (field_type.form == TypeForm::Struct)
+                    {
+                        std::uint32_t cursor = offset;
+                        for (const StructFieldDesc &nested : field_type.fields)
+                        {
+                            if (!self(nested.type, cursor, self))
+                            {
+                                return false;
+                            }
+                            cursor = static_cast<std::uint32_t>(cursor + nested.word_count);
+                        }
+                    }
+                    return true;
+                };
+                std::uint32_t cursor = 0;
+                for (const StructFieldDesc &field : desc.fields)
+                {
+                    if (!word_ok(field.type, cursor, word_ok))
+                    {
+                        return false;
+                    }
+                    cursor = static_cast<std::uint32_t>(cursor + field.word_count);
+                }
+                out = Value::none();
+                out.type = expected;
+                out.word_count = desc.word_count;
+                for (std::uint32_t i = 0; i < desc.word_count && i < LUCID_STRUCT_MAX_WORDS; ++i)
+                {
+                    out.words[i] = input.as.structure.words[i];
+                }
+                return true;
+            }
+            if (!is_primitive(expected))
+            {
+                status = LUCID_ERR_UNSUPPORTED_TYPE;
+                message = "unsupported parameter type";
+                return false;
+            }
+            switch (primitive_kind(expected))
             {
             case TypeKind::None:
                 if (input.kind != LUCID_VALUE_NONE)
@@ -540,7 +713,11 @@ namespace lucid
             }
             std::memset(out, 0, sizeof(*out));
             out->type = type;
-            switch (value.type)
+            if (!is_primitive(value.type))
+            {
+                return;
+            }
+            switch (primitive_kind(value.type))
             {
             case TypeKind::None:
                 out->kind = LUCID_DATA_NONE;
@@ -605,7 +782,12 @@ namespace lucid
             std::vector<lucid_value> cargs(arg_count);
             for (std::uint32_t i = 0; i < arg_count; ++i)
             {
-                switch (args[i].type)
+                if (!is_primitive(args[i].type))
+                {
+                    cargs[i] = lucid_value_none();
+                    continue;
+                }
+                switch (primitive_kind(args[i].type))
                 {
                 case TypeKind::None:
                     cargs[i] = lucid_value_none();
@@ -643,7 +825,12 @@ namespace lucid
                 }
                 return LUCID_ERR_HOST;
             }
-            switch (imp.signature.ret)
+            if (!is_primitive(imp.signature.ret))
+            {
+                message = "host function has an unsupported return type";
+                return LUCID_ERR_HOST;
+            }
+            switch (primitive_kind(imp.signature.ret))
             {
             case TypeKind::None:
                 if (callback_result.kind != LUCID_VALUE_NONE)
@@ -702,6 +889,262 @@ namespace lucid
             }
             message = "host function has an unsupported return type";
             return LUCID_ERR_HOST;
+        }
+
+        bool build_snap_node(const Module &module, TypeId type, const Value &value, SnapNode &node)
+        {
+            if (!type_index_valid(module, type))
+            {
+                return false;
+            }
+            const ModuleType &desc = module.types[type.value];
+            node = SnapNode{};
+            node.value = value;
+            node.value.type = type;
+            if (desc.form == TypeForm::Primitive)
+            {
+                node.tag = static_cast<std::uint8_t>(desc.primitive);
+                return true;
+            }
+            if (desc.form == TypeForm::Optional)
+            {
+                node.tag = 5;
+                if (value.tag != 0)
+                {
+                    if (value.items.empty() || desc.children.empty())
+                    {
+                        return false;
+                    }
+                    SnapNode child;
+                    if (!build_snap_node(module, desc.children[0], value.items[0], child))
+                    {
+                        return false;
+                    }
+                    node.children.push_back(std::move(child));
+                }
+                return true;
+            }
+            if (desc.form == TypeForm::Tuple)
+            {
+                node.tag = 6;
+                if (value.items.size() != desc.children.size())
+                {
+                    return false;
+                }
+                for (std::size_t i = 0; i < desc.children.size(); ++i)
+                {
+                    SnapNode child;
+                    if (!build_snap_node(module, desc.children[i], value.items[i], child))
+                    {
+                        return false;
+                    }
+                    node.children.push_back(std::move(child));
+                }
+                return true;
+            }
+            if (desc.form == TypeForm::Enum)
+            {
+                node.tag = 8;
+                node.type_name = module.name + "." + desc.name;
+                std::size_t ordinal = value.tag;
+                if (ordinal >= desc.members.size())
+                {
+                    return false;
+                }
+                node.member_name = desc.members[ordinal];
+                return true;
+            }
+            if (desc.form == TypeForm::Struct)
+            {
+                node.tag = 7;
+                node.type_name = module.name + "." + desc.name;
+                std::uint32_t offset = 0;
+                for (const StructFieldDesc &field : desc.fields)
+                {
+                    Value part = Value::none();
+                    part.type = field.type;
+                    if (!type_index_valid(module, field.type))
+                    {
+                        return false;
+                    }
+                    const ModuleType &field_type = module.types[field.type.value];
+                    if (field_type.form == TypeForm::Struct)
+                    {
+                        part.word_count = field.word_count;
+                        for (std::uint32_t i = 0; i < field.word_count && offset < value.word_count; ++i)
+                        {
+                            part.words[i] = value.words[offset++];
+                        }
+                    }
+                    else if (field_type.form == TypeForm::Enum)
+                    {
+                        std::uint64_t bits = offset < value.word_count ? value.words[offset++] : 0;
+                        part.tag = static_cast<std::uint16_t>(bits);
+                        part.word_count = 1;
+                        part.words[0] = bits;
+                    }
+                    else if (field_type.form == TypeForm::Primitive &&
+                             field_type.primitive == TypeKind::Float)
+                    {
+                        std::uint64_t bits = offset < value.word_count ? value.words[offset++] : 0;
+                        std::memcpy(&part.floating, &bits, 8);
+                        part.word_count = 1;
+                        part.words[0] = bits;
+                    }
+                    else if (field_type.form == TypeForm::Primitive &&
+                             field_type.primitive == TypeKind::Bool)
+                    {
+                        std::uint64_t bits = offset < value.word_count ? value.words[offset++] : 0;
+                        part.boolean = bits != 0;
+                        part.word_count = 1;
+                        part.words[0] = bits != 0 ? 1 : 0;
+                    }
+                    else
+                    {
+                        std::uint64_t bits = offset < value.word_count ? value.words[offset++] : 0;
+                        std::memcpy(&part.integer, &bits, 8);
+                        part.word_count = 1;
+                        part.words[0] = bits;
+                    }
+                    SnapNode child;
+                    if (!build_snap_node(module, field.type, part, child))
+                    {
+                        return false;
+                    }
+                    node.field_names.push_back(field.name);
+                    node.children.push_back(std::move(child));
+                }
+                return true;
+            }
+            return false;
+        }
+
+        bool value_from_snap(const Module &module, TypeId expected, const SnapNode &node, Value &out,
+                             std::string &message)
+        {
+            if (!type_index_valid(module, expected))
+            {
+                message = "snapshot field type does not match the module field type";
+                return false;
+            }
+            const ModuleType &desc = module.types[expected.value];
+            if (desc.form == TypeForm::Primitive)
+            {
+                if (node.tag != static_cast<std::uint8_t>(desc.primitive))
+                {
+                    message = "snapshot field type does not match the module field type";
+                    return false;
+                }
+                out = node.value;
+                out.type = expected;
+                return true;
+            }
+            if (desc.form == TypeForm::Optional)
+            {
+                if (node.tag != 5 || desc.children.empty())
+                {
+                    message = "snapshot field type does not match the module field type";
+                    return false;
+                }
+                out = Value::none();
+                out.type = expected;
+                if (node.children.empty())
+                {
+                    out.tag = 0;
+                    return true;
+                }
+                Value inner;
+                if (!value_from_snap(module, desc.children[0], node.children[0], inner, message))
+                {
+                    return false;
+                }
+                out.tag = 1;
+                out.items.push_back(std::move(inner));
+                return true;
+            }
+            if (desc.form == TypeForm::Tuple)
+            {
+                if (node.tag != 6 || node.children.size() != desc.children.size())
+                {
+                    message = "snapshot field type does not match the module field type";
+                    return false;
+                }
+                out = Value::none();
+                out.type = expected;
+                for (std::size_t i = 0; i < desc.children.size(); ++i)
+                {
+                    Value inner;
+                    if (!value_from_snap(module, desc.children[i], node.children[i], inner, message))
+                    {
+                        return false;
+                    }
+                    out.items.push_back(std::move(inner));
+                }
+                return true;
+            }
+            if (desc.form == TypeForm::Enum)
+            {
+                if (node.tag != 8 || node.type_name != module.name + "." + desc.name)
+                {
+                    message = "snapshot field type does not match the module field type";
+                    return false;
+                }
+                std::size_t ordinal = desc.members.size();
+                for (std::size_t i = 0; i < desc.members.size(); ++i)
+                {
+                    if (desc.members[i] == node.member_name)
+                    {
+                        ordinal = i;
+                        break;
+                    }
+                }
+                if (ordinal >= desc.members.size())
+                {
+                    message = "snapshot enum member was not found";
+                    return false;
+                }
+                out = Value::none();
+                out.type = expected;
+                out.tag = static_cast<std::uint16_t>(ordinal);
+                out.word_count = 1;
+                out.words[0] = ordinal;
+                return true;
+            }
+            if (desc.form == TypeForm::Struct)
+            {
+                if (node.tag != 7 || node.type_name != module.name + "." + desc.name ||
+                    node.children.size() != desc.fields.size() ||
+                    node.field_names.size() != desc.fields.size())
+                {
+                    message = "snapshot field type does not match the module field type";
+                    return false;
+                }
+                out = Value::none();
+                out.type = expected;
+                out.word_count = desc.word_count;
+                std::uint32_t offset = 0;
+                for (std::size_t i = 0; i < desc.fields.size(); ++i)
+                {
+                    if (node.field_names[i] != desc.fields[i].name)
+                    {
+                        message = "snapshot struct field does not match";
+                        return false;
+                    }
+                    Value part;
+                    if (!value_from_snap(module, desc.fields[i].type, node.children[i], part, message))
+                    {
+                        return false;
+                    }
+                    std::uint32_t count = desc.fields[i].word_count;
+                    for (std::uint32_t w = 0; w < count && w < 8 && offset < kStructMaxWords; ++w)
+                    {
+                        out.words[offset++] = part.words[w];
+                    }
+                }
+                return true;
+            }
+            message = "snapshot field type does not match the module field type";
+            return false;
         }
 
     } // namespace rt

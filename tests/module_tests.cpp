@@ -277,6 +277,115 @@ export def describe(flag: Bool) -> String:
         }
     }
 
+    lucid::Module bare_module()
+    {
+        lucid::Module module;
+        lucid::init_primitive_types(module);
+        module.name = "main";
+        module.source_hash = "sha256:" + std::string(64, 'a');
+        module.sources.push_back("main.luc");
+        return module;
+    }
+
+    void test_type_section_roundtrip()
+    {
+        std::vector<std::uint8_t> primitive = test::compile_bytes(
+            "export Int Id(Int x)\n    return x\nend\n");
+        CHECK_EQ(primitive[12], 9);
+        lucid::Module primitive_loaded = test::load_ok(primitive);
+        CHECK_EQ(primitive_loaded.types.size(), 5u);
+        CHECK(lucid::write_module(primitive_loaded) == primitive);
+
+        lucid::Module module = bare_module();
+        lucid::ModuleType point;
+        point.form = lucid::TypeForm::Struct;
+        point.name = "Point";
+        point.word_count = 2;
+        lucid::StructFieldDesc x;
+        x.name = "x";
+        x.type = lucid::TypeKind::Int;
+        x.word_offset = 0;
+        x.word_count = 1;
+        lucid::StructFieldDesc y = x;
+        y.name = "y";
+        y.word_offset = 1;
+        point.fields.push_back(x);
+        point.fields.push_back(y);
+        module.types.push_back(point);
+
+        lucid::ModuleType mode;
+        mode.form = lucid::TypeForm::Enum;
+        mode.name = "Mode";
+        mode.word_count = 1;
+        mode.members = {"Idle", "Running", "Waiting"};
+        module.types.push_back(mode);
+
+        std::vector<std::uint8_t> bytes = lucid::write_module(module);
+        CHECK_EQ(bytes[12], 10);
+        lucid::Module loaded = test::load_ok(bytes);
+        CHECK_EQ(loaded.types.size(), 7u);
+        CHECK(loaded.types[5].form == lucid::TypeForm::Struct);
+        CHECK_EQ(loaded.types[5].name, std::string("Point"));
+        CHECK_EQ(loaded.types[5].word_count, 2);
+        CHECK_EQ(loaded.types[5].fields.size(), 2u);
+        CHECK_EQ(loaded.types[5].fields[0].name, std::string("x"));
+        CHECK(loaded.types[5].fields[0].type == lucid::TypeKind::Int);
+        CHECK_EQ(loaded.types[5].fields[0].word_offset, 0);
+        CHECK_EQ(loaded.types[5].fields[0].word_count, 1);
+        CHECK_EQ(loaded.types[5].fields[1].word_offset, 1);
+        CHECK(loaded.types[6].form == lucid::TypeForm::Enum);
+        CHECK_EQ(loaded.types[6].members.size(), 3u);
+        CHECK_EQ(loaded.types[6].members[2], std::string("Waiting"));
+        CHECK(lucid::write_module(loaded) == bytes);
+
+        lucid::Module dup = bare_module();
+        dup.types.push_back(point);
+        dup.types.push_back(point);
+        std::string error;
+        CHECK(!lucid::verify_module(dup, lucid::ModuleLimits{}, error));
+
+        lucid::Module wide = bare_module();
+        lucid::ModuleType wide_struct = point;
+        wide_struct.name = "Wide";
+        wide_struct.word_count = 9;
+        wide.types.push_back(wide_struct);
+        CHECK(!lucid::verify_module(wide, lucid::ModuleLimits{}, error));
+
+        lucid::Module cycle = bare_module();
+        lucid::ModuleType loop;
+        loop.form = lucid::TypeForm::Struct;
+        loop.name = "Loop";
+        loop.word_count = 1;
+        lucid::StructFieldDesc self;
+        self.name = "inner";
+        self.type = lucid::TypeId{5};
+        self.word_offset = 0;
+        self.word_count = 1;
+        loop.fields.push_back(self);
+        cycle.types.push_back(loop);
+        CHECK(!lucid::verify_module(cycle, lucid::ModuleLimits{}, error));
+
+        lucid::Module bad_ordinal = module;
+        lucid::ConstantValue ordinal;
+        ordinal.type = lucid::TypeId{6};
+        ordinal.tag = 9;
+        bad_ordinal.constants.push_back(ordinal);
+        CHECK(!lucid::verify_module(bad_ordinal, lucid::ModuleLimits{}, error));
+
+        lucid::Module missing = module;
+        missing.types.resize(5);
+        lucid::StateField field;
+        field.name = "point";
+        field.type = lucid::TypeId{5};
+        field.default_value.type = lucid::TypeId{5};
+        missing.states.push_back(field);
+        std::vector<std::uint8_t> missing_bytes = lucid::write_module(missing);
+        lucid::ModuleLoadResult missing_loaded =
+            lucid::load_module(missing_bytes.data(), missing_bytes.size());
+        CHECK(missing_loaded.status == lucid::LoadStatus::BadModule);
+        CHECK(missing_loaded.message.find("type section") != std::string::npos);
+    }
+
     void test_limits()
     {
         std::vector<std::uint8_t> bytes = test::compile_bytes(kSource);
@@ -297,6 +406,7 @@ int main()
     test_truncations();
     test_header_mutations();
     test_verifier_rejections();
+    test_type_section_roundtrip();
     test_limits();
     test_loader_fuzz_deterministic();
     test_random_garbage();
