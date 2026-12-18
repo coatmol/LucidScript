@@ -1250,11 +1250,31 @@ namespace lucid
                     return stmt;
                 }
 
-                // Expression statement.
+                // Expression statement, or an index assignment `a[i] = value`.
                 ExprPtr expr = parse_expr();
                 if (!expr)
                 {
                     return nullptr;
+                }
+                if (expr->kind == ExprKind::Index && match(TokenKind::Assign))
+                {
+                    auto stmt = std::make_unique<Stmt>();
+                    stmt->kind = StmtKind::Assign;
+                    stmt->line = expr->line;
+                    stmt->column = expr->column;
+                    stmt->start = expr->start;
+                    stmt->target = std::move(expr);
+                    stmt->expr = parse_expr();
+                    if (!stmt->expr)
+                    {
+                        return nullptr;
+                    }
+                    if (!expect_newline())
+                    {
+                        return nullptr;
+                    }
+                    stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                    return stmt;
                 }
                 if (!expect_newline())
                 {

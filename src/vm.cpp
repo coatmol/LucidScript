@@ -498,6 +498,44 @@ namespace lucid
                     }
                 }
                 return true;
+            case TypeForm::Array:
+                if (!left.heap || !right.heap ||
+                    left.heap->elements.size() != right.heap->elements.size())
+                {
+                    return false;
+                }
+                for (std::size_t i = 0; i < left.heap->elements.size(); ++i)
+                {
+                    if (!values_equal(module, left.heap->elements[i], right.heap->elements[i],
+                                      visits))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            case TypeForm::Map:
+                if (!left.heap || !right.heap ||
+                    left.heap->entries.size() != right.heap->entries.size())
+                {
+                    return false;
+                }
+                for (const auto &entry : left.heap->entries)
+                {
+                    bool found = false;
+                    for (const auto &other : right.heap->entries)
+                    {
+                        if (values_equal(module, entry.first, other.first, visits))
+                        {
+                            found = values_equal(module, entry.second, other.second, visits);
+                            break;
+                        }
+                    }
+                    if (!found)
+                    {
+                        return false;
+                    }
+                }
+                return true;
             case TypeForm::Primitive:
                 return true;
             }
@@ -645,6 +683,10 @@ namespace lucid
                 value.items.push_back(default_for(module, child));
             }
             break;
+        case TypeForm::Array:
+        case TypeForm::Map:
+            value.heap = std::make_shared<HeapObject>();
+            break;
         case TypeForm::Primitive:
             break;
         }
@@ -693,6 +735,21 @@ namespace lucid
             for (const ConstantValue &item : constant.items)
             {
                 value.items.push_back(from_constant(module, item));
+            }
+            break;
+        case TypeForm::Array:
+            value.heap = std::make_shared<HeapObject>();
+            for (const ConstantValue &item : constant.items)
+            {
+                value.heap->elements.push_back(from_constant(module, item));
+            }
+            break;
+        case TypeForm::Map:
+            value.heap = std::make_shared<HeapObject>();
+            for (std::size_t i = 0; i + 1 < constant.items.size(); i += 2)
+            {
+                value.heap->entries.emplace_back(from_constant(module, constant.items[i]),
+                                                 from_constant(module, constant.items[i + 1]));
             }
             break;
         case TypeForm::Primitive:
@@ -1571,6 +1628,304 @@ namespace lucid
                 {
                     return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
                                 "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::NewArray:
+            case Op::ArrayGet:
+            case Op::ArraySet:
+            case Op::ArrayPush:
+            case Op::ArrayLen:
+            case Op::NewMap:
+            case Op::MapGet:
+            case Op::MapSet:
+            case Op::MapGetOpt:
+            case Op::MapLen:
+            case Op::MapKeyAt:
+            case Op::MapValueAt:
+            {
+                auto charge_one = [&](const Value &element) -> bool {
+                    std::uint64_t bytes = sizeof(Value) + value_heap_bytes(element);
+                    if (!execution.budget.charge(bytes))
+                    {
+                        return false;
+                    }
+                    frame.charged += bytes;
+                    return true;
+                };
+                auto spend = [&](std::uint64_t extra) -> lucid_status {
+                    if (fuel == kUnlimitedFuel || extra == 0)
+                    {
+                        return LUCID_OK;
+                    }
+                    if (extra > fuel)
+                    {
+                        return LUCID_ERR_LIMIT_FUEL;
+                    }
+                    fuel -= extra;
+                    return LUCID_OK;
+                };
+                if (ins.op == Op::NewArray)
+                {
+                    if (frame.stack.size() < ins.a)
+                    {
+                        return trap(context, execution, LUCID_ERR_INTERNAL, "operand stack underflow",
+                                    error);
+                    }
+                    auto heap = std::make_shared<HeapObject>();
+                    heap->elements.resize(ins.a);
+                    for (std::uint16_t i = 0; i < ins.a; ++i)
+                    {
+                        heap->elements[ins.a - 1 - i] = pop_value(frame);
+                    }
+                    Value created;
+                    created.type = TypeId{static_cast<std::uint16_t>(ins.b)};
+                    created.heap = heap;
+                    std::uint64_t bytes = static_cast<std::uint64_t>(ins.a) * sizeof(Value);
+                    for (const Value &element : heap->elements)
+                    {
+                        bytes += value_heap_bytes(element);
+                    }
+                    if (bytes != 0 && !execution.budget.charge(bytes))
+                    {
+                        return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                    "instance memory limit exceeded", error);
+                    }
+                    frame.charged += bytes;
+                    if (!push_value(execution, frame, std::move(created)))
+                    {
+                        return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                    "instance memory limit exceeded", error);
+                    }
+                }
+                else if (ins.op == Op::NewMap)
+                {
+                    Value created;
+                    created.type = TypeId{static_cast<std::uint16_t>(ins.b)};
+                    created.heap = std::make_shared<HeapObject>();
+                    if (!push_value(execution, frame, std::move(created)))
+                    {
+                        return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                    "instance memory limit exceeded", error);
+                    }
+                }
+                else if (ins.op == Op::ArrayLen || ins.op == Op::MapLen)
+                {
+                    Value collection = pop_value(frame);
+                    std::int64_t length = 0;
+                    if (ins.op == Op::ArrayLen)
+                    {
+                        length = collection.heap
+                                     ? static_cast<std::int64_t>(collection.heap->elements.size())
+                                     : 0;
+                    }
+                    else
+                    {
+                        length = collection.heap
+                                     ? static_cast<std::int64_t>(collection.heap->entries.size())
+                                     : 0;
+                    }
+                    if (!push_value(execution, frame, Value::int_value(length)))
+                    {
+                        return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                    "instance memory limit exceeded", error);
+                    }
+                }
+                else if (ins.op == Op::ArrayGet || ins.op == Op::ArraySet || ins.op == Op::ArrayPush)
+                {
+                    if (ins.op == Op::ArrayPush)
+                    {
+                        if (frame.stack.size() < 2)
+                        {
+                            return trap(context, execution, LUCID_ERR_INTERNAL,
+                                        "operand stack underflow", error);
+                        }
+                        const Value &element = frame.stack[frame.stack.size() - 1];
+                        if (!charge_one(element))
+                        {
+                            return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                        "instance memory limit exceeded", error);
+                        }
+                        Value pushed = pop_value(frame);
+                        Value array = pop_value(frame);
+                        if (!array.heap)
+                        {
+                            return trap(context, execution, LUCID_ERR_INTERNAL, "array is missing",
+                                        error);
+                        }
+                        array.heap->elements.push_back(std::move(pushed));
+                    }
+                    else if (ins.op == Op::ArraySet)
+                    {
+                        Value element = pop_value(frame);
+                        Value index = pop_value(frame);
+                        Value array = pop_value(frame);
+                        if (index.type != TypeKind::Int || index.integer < 0 || !array.heap ||
+                            static_cast<std::uint64_t>(index.integer) >= array.heap->elements.size())
+                        {
+                            return trap(context, execution, LUCID_ERR_TRAP_INDEX,
+                                        "index out of range", error);
+                        }
+                        if (!charge_one(element))
+                        {
+                            return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                        "instance memory limit exceeded", error);
+                        }
+                        array.heap->elements[static_cast<std::size_t>(index.integer)] =
+                            std::move(element);
+                    }
+                    else
+                    {
+                        Value index = pop_value(frame);
+                        Value array = pop_value(frame);
+                        if (index.type != TypeKind::Int || index.integer < 0 || !array.heap ||
+                            static_cast<std::uint64_t>(index.integer) >= array.heap->elements.size())
+                        {
+                            return trap(context, execution, LUCID_ERR_TRAP_INDEX,
+                                        "index out of range", error);
+                        }
+                        if (!push_copied(execution, frame,
+                                         array.heap->elements[static_cast<std::size_t>(index.integer)]))
+                        {
+                            return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                        "instance memory limit exceeded", error);
+                        }
+                    }
+                }
+                else
+                {
+                    Value key_or_index;
+                    Value collection;
+                    if (ins.op == Op::MapSet)
+                    {
+                        if (frame.stack.size() < 3)
+                        {
+                            return trap(context, execution, LUCID_ERR_INTERNAL,
+                                        "operand stack underflow", error);
+                        }
+                    }
+                    if (ins.op == Op::MapKeyAt || ins.op == Op::MapValueAt)
+                    {
+                        Value index = pop_value(frame);
+                        collection = pop_value(frame);
+                        if (index.type != TypeKind::Int || index.integer < 0 || !collection.heap ||
+                            static_cast<std::uint64_t>(index.integer) >= collection.heap->entries.size())
+                        {
+                            return trap(context, execution, LUCID_ERR_TRAP_INDEX,
+                                        "index out of range", error);
+                        }
+                        const auto &entry =
+                            collection.heap->entries[static_cast<std::size_t>(index.integer)];
+                        const Value &picked = ins.op == Op::MapKeyAt ? entry.first : entry.second;
+                        if (!push_copied(execution, frame, picked))
+                        {
+                            return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                        "instance memory limit exceeded", error);
+                        }
+                    }
+                    else if (ins.op == Op::MapSet)
+                    {
+                        Value mapped = pop_value(frame);
+                        Value key = pop_value(frame);
+                        collection = pop_value(frame);
+                        if (!collection.heap)
+                        {
+                            return trap(context, execution, LUCID_ERR_INTERNAL, "map is missing",
+                                        error);
+                        }
+                        std::uint64_t visits = 0;
+                        int found = -1;
+                        for (std::size_t i = 0; i < collection.heap->entries.size(); ++i)
+                        {
+                            if (values_equal(*context.module, collection.heap->entries[i].first, key,
+                                             visits))
+                            {
+                                found = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                        if (spend(collection.heap->entries.size()) != LUCID_OK)
+                        {
+                            return trap(context, execution, LUCID_ERR_LIMIT_FUEL,
+                                        "instruction fuel exhausted", error);
+                        }
+                        if (!charge_one(mapped))
+                        {
+                            return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                        "instance memory limit exceeded", error);
+                        }
+                        if (found >= 0)
+                        {
+                            collection.heap->entries[static_cast<std::size_t>(found)].second =
+                                std::move(mapped);
+                        }
+                        else
+                        {
+                            collection.heap->entries.emplace_back(std::move(key), std::move(mapped));
+                        }
+                    }
+                    else
+                    {
+                        Value key = pop_value(frame);
+                        collection = pop_value(frame);
+                        if (!collection.heap)
+                        {
+                            return trap(context, execution, LUCID_ERR_INTERNAL, "map is missing",
+                                        error);
+                        }
+                        std::uint64_t visits = 0;
+                        int found = -1;
+                        for (std::size_t i = 0; i < collection.heap->entries.size(); ++i)
+                        {
+                            if (values_equal(*context.module, collection.heap->entries[i].first, key,
+                                             visits))
+                            {
+                                found = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                        if (spend(collection.heap->entries.size()) != LUCID_OK)
+                        {
+                            return trap(context, execution, LUCID_ERR_LIMIT_FUEL,
+                                        "instruction fuel exhausted", error);
+                        }
+                        if (ins.op == Op::MapGet)
+                        {
+                            if (found < 0)
+                            {
+                                return trap(context, execution, LUCID_ERR_TRAP_MISSING_KEY,
+                                            "missing map key", error);
+                            }
+                            if (!push_copied(execution, frame,
+                                             collection.heap->entries[static_cast<std::size_t>(found)]
+                                                 .second))
+                            {
+                                return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                            "instance memory limit exceeded", error);
+                            }
+                        }
+                        else
+                        {
+                            Value optional;
+                            optional.type = TypeId{static_cast<std::uint16_t>(ins.a)};
+                            if (found < 0)
+                            {
+                                optional.tag = 0;
+                            }
+                            else
+                            {
+                                optional.tag = 1;
+                                optional.items.push_back(
+                                    collection.heap->entries[static_cast<std::size_t>(found)].second);
+                            }
+                            if (!push_copied(execution, frame, optional))
+                            {
+                                return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                            "instance memory limit exceeded", error);
+                            }
+                        }
+                    }
                 }
                 ++frame.ip;
                 break;

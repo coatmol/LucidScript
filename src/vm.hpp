@@ -5,11 +5,15 @@
 #include <lucid/lucid.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lucid
 {
+
+    struct HeapObject;
 
     struct Value
     {
@@ -18,6 +22,7 @@ namespace lucid
         std::uint64_t words[8]{};
         std::uint8_t word_count = 0;
         std::vector<Value> items;
+        std::shared_ptr<HeapObject> heap;
         bool boolean = false;
         std::int64_t integer = 0;
         double floating = 0.0;
@@ -30,6 +35,12 @@ namespace lucid
         static Value string_value(std::string value);
         static Value default_for(const Module &module, TypeId type);
         static Value from_constant(const Module &module, const ConstantValue &constant);
+    };
+
+    struct HeapObject
+    {
+        std::vector<Value> elements;
+        std::vector<std::pair<Value, Value>> entries;
     };
 
     struct VmTraceFrame

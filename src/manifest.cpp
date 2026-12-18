@@ -113,6 +113,17 @@ namespace lucid
                            type_json(module, desc.children[0]) + ",\"error\":" +
                            type_json(module, desc.children[1]) + "}";
                 }
+                if (desc.form == TypeForm::Array && !desc.children.empty())
+                {
+                    return std::string("{\"kind\":\"array\",\"of\":") +
+                           type_json(module, desc.children[0]) + "}";
+                }
+                if (desc.form == TypeForm::Map && desc.children.size() >= 2)
+                {
+                    return std::string("{\"kind\":\"map\",\"key\":") +
+                           type_json(module, desc.children[0]) + ",\"value\":" +
+                           type_json(module, desc.children[1]) + "}";
+                }
                 if (desc.form == TypeForm::Struct)
                 {
                     return std::string("{\"kind\":\"struct\",\"name\":") +

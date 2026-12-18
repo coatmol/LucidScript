@@ -127,7 +127,15 @@ namespace lucid
                     }
                     break;
                 case TypeForm::Tuple:
+                case TypeForm::Array:
                     u16(static_cast<std::uint16_t>(value.items.size()));
+                    for (const ConstantValue &item : value.items)
+                    {
+                        constant(module, item);
+                    }
+                    break;
+                case TypeForm::Map:
+                    u16(static_cast<std::uint16_t>(value.items.size() / 2));
                     for (const ConstantValue &item : value.items)
                     {
                         constant(module, item);
@@ -427,15 +435,26 @@ namespace lucid
                     return true;
                 }
                 case TypeForm::Tuple:
+                case TypeForm::Array:
+                case TypeForm::Map:
                 {
                     std::uint16_t count = 0;
                     if (!u16(count))
                     {
                         return false;
                     }
-                    if (count > 256)
+                    if (desc.form == TypeForm::Map)
                     {
-                        return fail("tuple constant is too large");
+                        if (count > 256)
+                        {
+                            return fail("map constant is too large");
+                        }
+                        count = static_cast<std::uint16_t>(count * 2);
+                    }
+                    else if (count > 256)
+                    {
+                        return fail(desc.form == TypeForm::Tuple ? "tuple constant is too large"
+                                                                 : "array constant is too large");
                     }
                     for (std::uint16_t i = 0; i < count; ++i)
                     {
@@ -863,7 +882,7 @@ namespace lucid
                     return bad(types.error.empty() ? "type section is truncated" : types.error);
                 }
                 if (form < static_cast<std::uint8_t>(TypeForm::Optional) ||
-                    form > static_cast<std::uint8_t>(TypeForm::Enum))
+                    form > static_cast<std::uint8_t>(TypeForm::Map))
                 {
                     return bad("type section has an unknown type form");
                 }
@@ -1395,6 +1414,46 @@ namespace lucid
                     }
                 }
                 return true;
+            case TypeForm::Array:
+                if (desc.children.size() != 1)
+                {
+                    error = "array constant does not match its type";
+                    return false;
+                }
+                for (const ConstantValue &item : value.items)
+                {
+                    if (item.type != desc.children[0] ||
+                        !constant_ok(module, item, error, depth + 1))
+                    {
+                        if (error.empty())
+                        {
+                            error = "array constant element has the wrong type";
+                        }
+                        return false;
+                    }
+                }
+                return true;
+            case TypeForm::Map:
+                if (desc.children.size() != 2 || (value.items.size() % 2) != 0)
+                {
+                    error = "map constant does not match its type";
+                    return false;
+                }
+                for (std::size_t i = 0; i < value.items.size(); i += 2)
+                {
+                    if (value.items[i].type != desc.children[0] ||
+                        value.items[i + 1].type != desc.children[1] ||
+                        !constant_ok(module, value.items[i], error, depth + 1) ||
+                        !constant_ok(module, value.items[i + 1], error, depth + 1))
+                    {
+                        if (error.empty())
+                        {
+                            error = "map constant entry has the wrong type";
+                        }
+                        return false;
+                    }
+                }
+                return true;
             case TypeForm::Primitive:
                 break;
             }
@@ -1480,6 +1539,37 @@ namespace lucid
                         desc.word_count != 0 || !desc.name.empty())
                     {
                         error = "tuple type is malformed";
+                        return false;
+                    }
+                }
+                else if (desc.form == TypeForm::Array)
+                {
+                    if (desc.children.size() != 1 || !desc.fields.empty() || !desc.members.empty() ||
+                        desc.word_count != 0 || !desc.name.empty())
+                    {
+                        error = "array type is malformed";
+                        return false;
+                    }
+                }
+                else if (desc.form == TypeForm::Map)
+                {
+                    if (desc.children.size() != 2 || !desc.fields.empty() || !desc.members.empty() ||
+                        desc.word_count != 0 || !desc.name.empty())
+                    {
+                        error = "map type is malformed";
+                        return false;
+                    }
+                    TypeId key = desc.children[0];
+                    bool key_ok = is_primitive(key) && (key == TypeKind::Int || key == TypeKind::Bool ||
+                                                        key == TypeKind::String);
+                    if (!key_ok && type_index_valid(module, key) &&
+                        module.types[key.value].form == TypeForm::Enum)
+                    {
+                        key_ok = true;
+                    }
+                    if (!key_ok)
+                    {
+                        error = "map keys must be Int, Bool, String, or an enum";
                         return false;
                     }
                 }
@@ -2329,6 +2419,152 @@ namespace lucid
                             !pop(type) || !push(desc.children[ins.a]))
                         {
                             return fail("GetTuple is invalid");
+                        }
+                    }
+                    break;
+                }
+                case Op::NewArray:
+                case Op::ArrayGet:
+                case Op::ArraySet:
+                case Op::ArrayPush:
+                case Op::ArrayLen:
+                case Op::NewMap:
+                case Op::MapGet:
+                case Op::MapSet:
+                case Op::MapGetOpt:
+                case Op::MapLen:
+                case Op::MapKeyAt:
+                case Op::MapValueAt:
+                {
+                    if (ins.b >= module.types.size())
+                    {
+                        return fail("type index out of range");
+                    }
+                    TypeId type{static_cast<std::uint16_t>(ins.b)};
+                    const ModuleType &desc = module.types[type.value];
+                    auto take = [&](TypeId &out) -> bool {
+                        if (stack.empty())
+                        {
+                            return fail("operand stack underflow");
+                        }
+                        out = stack.back();
+                        stack.pop_back();
+                        return true;
+                    };
+                    if (ins.op == Op::NewArray)
+                    {
+                        if (desc.form != TypeForm::Array || desc.children.size() != 1)
+                        {
+                            return fail("NewArray type is not an array");
+                        }
+                        for (std::uint16_t i = 0; i < ins.a; ++i)
+                        {
+                            if (!pop(desc.children[0]))
+                            {
+                                return false;
+                            }
+                        }
+                        if (!push(type))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (ins.op == Op::NewMap)
+                    {
+                        if (desc.form != TypeForm::Map || ins.a != 0)
+                        {
+                            return fail("NewMap type is not a map");
+                        }
+                        if (!push(type))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (ins.op == Op::ArrayLen || ins.op == Op::MapLen)
+                    {
+                        TypeForm want = ins.op == Op::ArrayLen ? TypeForm::Array : TypeForm::Map;
+                        if (desc.form != want || !pop(type) || !push(TypeKind::Int))
+                        {
+                            return fail("collection length is invalid");
+                        }
+                    }
+                    else if (ins.op == Op::ArrayGet || ins.op == Op::ArraySet || ins.op == Op::ArrayPush)
+                    {
+                        if (desc.form != TypeForm::Array || desc.children.empty())
+                        {
+                            return fail("array operation type is not an array");
+                        }
+                        if (ins.op == Op::ArrayPush)
+                        {
+                            if (!pop(desc.children[0]) || !pop(type))
+                            {
+                                return false;
+                            }
+                        }
+                        else if (ins.op == Op::ArrayGet)
+                        {
+                            if (!pop(TypeKind::Int) || !pop(type) || !push(desc.children[0]))
+                            {
+                                return false;
+                            }
+                        }
+                        else if (!pop(desc.children[0]) || !pop(TypeKind::Int) || !pop(type))
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        if (desc.form != TypeForm::Map || desc.children.size() != 2)
+                        {
+                            return fail("map operation type is not a map");
+                        }
+                        TypeId key = desc.children[0];
+                        TypeId mapped = desc.children[1];
+                        if (ins.op == Op::MapGet)
+                        {
+                            if (!pop(key) || !pop(type) || !push(mapped))
+                            {
+                                return false;
+                            }
+                        }
+                        else if (ins.op == Op::MapGetOpt)
+                        {
+                            TypeId optional = TypeKind::None;
+                            bool found_optional = false;
+                            for (std::size_t i = 0; i < module.types.size(); ++i)
+                            {
+                                const ModuleType &candidate = module.types[i];
+                                if (candidate.form == TypeForm::Optional &&
+                                    candidate.children.size() == 1 && candidate.children[0] == mapped)
+                                {
+                                    optional = TypeId{static_cast<std::uint16_t>(i)};
+                                    found_optional = true;
+                                    break;
+                                }
+                            }
+                            if (!found_optional || !pop(key) || !pop(type) || !push(optional))
+                            {
+                                return fail("MapGetOpt optional type is missing");
+                            }
+                        }
+                        else if (ins.op == Op::MapSet)
+                        {
+                            if (!pop(mapped) || !pop(key) || !pop(type))
+                            {
+                                return false;
+                            }
+                        }
+                        else if (ins.op == Op::MapKeyAt)
+                        {
+                            if (!pop(TypeKind::Int) || !pop(type) || !push(key))
+                            {
+                                return false;
+                            }
+                        }
+                        else if (!pop(TypeKind::Int) || !pop(type) || !push(mapped))
+                        {
+                            return false;
                         }
                     }
                     break;

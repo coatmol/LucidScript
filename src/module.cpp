@@ -221,6 +221,30 @@ namespace lucid
             return "MakeTuple";
         case Op::GetTuple:
             return "GetTuple";
+        case Op::NewArray:
+            return "NewArray";
+        case Op::ArrayGet:
+            return "ArrayGet";
+        case Op::ArraySet:
+            return "ArraySet";
+        case Op::ArrayPush:
+            return "ArrayPush";
+        case Op::ArrayLen:
+            return "ArrayLen";
+        case Op::NewMap:
+            return "NewMap";
+        case Op::MapGet:
+            return "MapGet";
+        case Op::MapSet:
+            return "MapSet";
+        case Op::MapGetOpt:
+            return "MapGetOpt";
+        case Op::MapLen:
+            return "MapLen";
+        case Op::MapKeyAt:
+            return "MapKeyAt";
+        case Op::MapValueAt:
+            return "MapValueAt";
         }
         return "<invalid>";
     }
@@ -255,6 +279,18 @@ namespace lucid
         case Op::ReturnIfErr:
         case Op::MakeTuple:
         case Op::GetTuple:
+        case Op::NewArray:
+        case Op::ArrayGet:
+        case Op::ArraySet:
+        case Op::ArrayPush:
+        case Op::ArrayLen:
+        case Op::NewMap:
+        case Op::MapGet:
+        case Op::MapSet:
+        case Op::MapGetOpt:
+        case Op::MapLen:
+        case Op::MapKeyAt:
+        case Op::MapValueAt:
             return true;
         default:
             return false;
@@ -503,6 +539,19 @@ namespace lucid
             case TypeForm::Struct:
             case TypeForm::Enum:
                 return desc.name.empty() ? std::string("<unnamed>") : desc.name;
+            case TypeForm::Array:
+                if (desc.children.size() != 1)
+                {
+                    return "Array<?>";
+                }
+                return "Array<" + display_type(module, desc.children[0], depth + 1) + ">";
+            case TypeForm::Map:
+                if (desc.children.size() != 2)
+                {
+                    return "Map<?, ?>";
+                }
+                return "Map<" + display_type(module, desc.children[0], depth + 1) + ", " +
+                       display_type(module, desc.children[1], depth + 1) + ">";
             }
             return "<invalid>";
         }
@@ -534,6 +583,13 @@ namespace lucid
                 return true;
             case TypeForm::Result:
                 return false;
+            case TypeForm::Array:
+                return desc.children.size() == 1 &&
+                       serializable_rec(module, desc.children[0], depth + 1);
+            case TypeForm::Map:
+                return desc.children.size() == 2 &&
+                       serializable_rec(module, desc.children[0], depth + 1) &&
+                       serializable_rec(module, desc.children[1], depth + 1);
             }
             return false;
         }

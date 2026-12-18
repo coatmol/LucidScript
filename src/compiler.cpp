@@ -58,6 +58,8 @@ namespace lucid
             std::unordered_map<std::string, TypeId> tuple_types;
             std::unordered_map<std::string, TypeId> optional_types;
             std::unordered_map<std::string, TypeId> result_types;
+            std::unordered_map<std::string, TypeId> array_types;
+            std::unordered_map<std::string, TypeId> map_types;
 
             struct NarrowInfo
             {
@@ -71,6 +73,7 @@ namespace lucid
             {
                 std::uint32_t continue_target = 0;
                 std::vector<std::uint32_t> break_patches;
+                std::vector<std::uint32_t> continue_patches;
             };
             std::vector<LoopContext> loops;
 
@@ -306,6 +309,95 @@ namespace lucid
                 return true;
             }
 
+            bool intern_array(TypeId element, TypeId &out, std::uint32_t line, std::uint32_t column)
+            {
+                std::string key;
+                key.push_back(static_cast<char>(element.value & 0xFF));
+                key.push_back(static_cast<char>((element.value >> 8) & 0xFF));
+                auto found = array_types.find(key);
+                if (found != array_types.end())
+                {
+                    out = found->second;
+                    return true;
+                }
+                if (module.types.size() >= kMaxModuleTypes)
+                {
+                    return error(line, column, "module exceeds 256 types");
+                }
+                ModuleType desc;
+                desc.form = TypeForm::Array;
+                desc.children.push_back(element);
+                out = TypeId{static_cast<std::uint16_t>(module.types.size())};
+                module.types.push_back(std::move(desc));
+                array_types.emplace(std::move(key), out);
+                return true;
+            }
+
+            bool intern_map(TypeId key_type, TypeId value_type, TypeId &out, std::uint32_t line,
+                            std::uint32_t column)
+            {
+                bool key_ok = key_type == TypeKind::Int || key_type == TypeKind::Bool ||
+                              key_type == TypeKind::String ||
+                              (type_index_valid(module, key_type) &&
+                               module.types[key_type.value].form == TypeForm::Enum);
+                if (!key_ok)
+                {
+                    return error(line, column, "map keys must be Int, Bool, String, or an enum");
+                }
+                std::string key;
+                TypeId parts[2] = {key_type, value_type};
+                for (TypeId part : parts)
+                {
+                    key.push_back(static_cast<char>(part.value & 0xFF));
+                    key.push_back(static_cast<char>((part.value >> 8) & 0xFF));
+                }
+                auto found = map_types.find(key);
+                if (found != map_types.end())
+                {
+                    out = found->second;
+                    return true;
+                }
+                if (module.types.size() >= kMaxModuleTypes)
+                {
+                    return error(line, column, "module exceeds 256 types");
+                }
+                ModuleType desc;
+                desc.form = TypeForm::Map;
+                desc.children.push_back(key_type);
+                desc.children.push_back(value_type);
+                out = TypeId{static_cast<std::uint16_t>(module.types.size())};
+                module.types.push_back(std::move(desc));
+                map_types.emplace(std::move(key), out);
+                return true;
+            }
+
+            bool is_array_type(TypeId type) const
+            {
+                return type_index_valid(module, type) &&
+                       module.types[type.value].form == TypeForm::Array;
+            }
+
+            bool is_map_type(TypeId type) const
+            {
+                return type_index_valid(module, type) &&
+                       module.types[type.value].form == TypeForm::Map;
+            }
+
+            TypeId array_element(TypeId type) const
+            {
+                return module.types[type.value].children[0];
+            }
+
+            TypeId map_key(TypeId type) const
+            {
+                return module.types[type.value].children[0];
+            }
+
+            TypeId map_value(TypeId type) const
+            {
+                return module.types[type.value].children[1];
+            }
+
             bool parse_result_type(const std::string &name, TypeId &out, std::uint32_t line,
                                    std::uint32_t column)
             {
@@ -483,9 +575,52 @@ namespace lucid
                 TypeKind primitive = TypeKind::None;
                 if (!lucid::parse_type_name(name, primitive))
                 {
-                    if (name.rfind("Array<", 0) == 0 || name.rfind("Map<", 0) == 0)
+                    if (name.rfind("Array<", 0) == 0 && !name.empty() && name.back() == '>')
                     {
-                        return error(line, column, "collection types arrive in milestone 2b");
+                        TypeId element = TypeKind::None;
+                        if (!parse_type_name(name.substr(6, name.size() - 7), element, line, column))
+                        {
+                            return false;
+                        }
+                        return intern_array(element, out, line, column);
+                    }
+                    if (name.rfind("Map<", 0) == 0 && !name.empty() && name.back() == '>')
+                    {
+                        const std::string inner = name.substr(4, name.size() - 5);
+                        std::string piece;
+                        int depth = 0;
+                        std::vector<std::string> args;
+                        for (char c : inner)
+                        {
+                            if (c == '(' || c == '<')
+                            {
+                                ++depth;
+                            }
+                            else if ((c == ')' || c == '>') && depth > 0)
+                            {
+                                --depth;
+                            }
+                            if (c == ',' && depth == 0)
+                            {
+                                args.push_back(trim_copy(piece));
+                                piece.clear();
+                                continue;
+                            }
+                            piece.push_back(c);
+                        }
+                        args.push_back(trim_copy(piece));
+                        if (args.size() != 2 || args[0].empty() || args[1].empty())
+                        {
+                            return error(line, column, "Map expects two type arguments");
+                        }
+                        TypeId key_type = TypeKind::None;
+                        TypeId value_type = TypeKind::None;
+                        if (!parse_type_name(args[0], key_type, line, column) ||
+                            !parse_type_name(args[1], value_type, line, column))
+                        {
+                            return false;
+                        }
+                        return intern_map(key_type, value_type, out, line, column);
                     }
                     if (!name.empty() && name.back() == '?')
                     {
@@ -986,13 +1121,91 @@ namespace lucid
                 case ExprKind::TupleLiteral:
                     return infer_tuple(expr);
                 case ExprKind::ArrayLiteral:
-                    error_expr(expr, "array literals arrive in milestone 2b");
-                    return TypeKind::None;
+                {
+                    if (expr.children.empty())
+                    {
+                        if (!has_expected || !is_array_type(expected))
+                        {
+                            error_expr(expr, "empty array literal needs an expected array type");
+                            return TypeKind::None;
+                        }
+                        return expected;
+                    }
+                    TypeId element = TypeKind::None;
+                    if (has_expected && is_array_type(expected))
+                    {
+                        element = array_element(expected);
+                    }
+                    TypeId first = infer_expr(*expr.children[0], element != TypeKind::None, element);
+                    if (failed)
+                    {
+                        return TypeKind::None;
+                    }
+                    if (element == TypeKind::None)
+                    {
+                        element = first;
+                    }
+                    for (std::size_t i = 0; i < expr.children.size(); ++i)
+                    {
+                        TypeId actual = i == 0 ? first
+                                               : infer_expr(*expr.children[i], true, element);
+                        if (failed)
+                        {
+                            return TypeKind::None;
+                        }
+                        if (!check_assignable(actual, element, *expr.children[i]))
+                        {
+                            return TypeKind::None;
+                        }
+                    }
+                    TypeId array = TypeKind::None;
+                    if (!intern_array(element, array, expr.line, expr.column))
+                    {
+                        return TypeKind::None;
+                    }
+                    if (has_expected && expected != array &&
+                        !check_assignable(array, expected, expr))
+                    {
+                        return TypeKind::None;
+                    }
+                    return array;
+                }
                 case ExprKind::Member:
                     return infer_member(expr);
                 case ExprKind::Index:
-                    error_expr(expr, "indexing arrives in milestone 2b");
+                {
+                    if (expr.children.size() != 2)
+                    {
+                        error_expr(expr, "indexing requires a collection and an index");
+                        return TypeKind::None;
+                    }
+                    TypeId base = infer_expr(*expr.children[0]);
+                    if (failed)
+                    {
+                        return TypeKind::None;
+                    }
+                    if (is_array_type(base))
+                    {
+                        TypeId index = infer_expr(*expr.children[1], true, TypeKind::Int);
+                        if (failed || !check_assignable(index, TypeKind::Int, *expr.children[1]))
+                        {
+                            return TypeKind::None;
+                        }
+                        return array_element(base);
+                    }
+                    if (is_map_type(base))
+                    {
+                        TypeId key = map_key(base);
+                        TypeId actual = infer_expr(*expr.children[1], true, key);
+                        if (failed || !check_assignable(actual, key, *expr.children[1]))
+                        {
+                            return TypeKind::None;
+                        }
+                        return map_value(base);
+                    }
+                    error_expr(expr, "indexing requires an array or map");
                     return TypeKind::None;
+                }
                 case ExprKind::PostfixUnary:
                 {
                     if (expr.text == "!")
@@ -1087,8 +1300,12 @@ namespace lucid
                     }
                     if (expr.text == "#")
                     {
-                        error_expr(expr, "the '#' length operator arrives in milestone 2b");
-                        return TypeKind::None;
+                        if (!is_array_type(operand) && !is_map_type(operand))
+                        {
+                            error_expr(expr, "'#' requires an array or map");
+                            return TypeKind::None;
+                        }
+                        return TypeKind::Int;
                     }
                     error_expr(expr, "unknown unary operator");
                     return TypeKind::None;
@@ -1289,6 +1506,62 @@ namespace lucid
                 }
                 case ExprKind::Call:
                 {
+                    if (expr.text.empty() && !expr.children.empty() &&
+                        expr.children[0]->kind == ExprKind::Member)
+                    {
+                        const Expr &member = *expr.children[0];
+                        TypeId receiver = infer_expr(*member.children[0]);
+                        if (failed)
+                        {
+                            return TypeKind::None;
+                        }
+                        if (member.text == "len" && expr.children.size() == 1 &&
+                            (is_array_type(receiver) || is_map_type(receiver)))
+                        {
+                            return TypeKind::Int;
+                        }
+                        if (member.text == "push" && is_array_type(receiver) &&
+                            expr.children.size() == 2)
+                        {
+                            TypeId element = array_element(receiver);
+                            TypeId actual = infer_expr(*expr.children[1], true, element);
+                            if (failed || !check_assignable(actual, element, *expr.children[1]))
+                            {
+                                return TypeKind::None;
+                            }
+                            return TypeKind::None;
+                        }
+                        if (member.text == "get" && is_map_type(receiver) && expr.children.size() == 2)
+                        {
+                            TypeId key = map_key(receiver);
+                            TypeId actual = infer_expr(*expr.children[1], true, key);
+                            if (failed || !check_assignable(actual, key, *expr.children[1]))
+                            {
+                                return TypeKind::None;
+                            }
+                            TypeId optional = TypeKind::None;
+                            if (!intern_optional(map_value(receiver), optional, expr.line, expr.column))
+                            {
+                                return TypeKind::None;
+                            }
+                            return optional;
+                        }
+                        error_expr(expr, "unknown collection method '" + member.text + "'");
+                        return TypeKind::None;
+                    }
+                    if ((expr.text == "Array" || expr.text == "Map") && expr.children.empty())
+                    {
+                        if (expr.text == "Array" && has_expected && is_array_type(expected))
+                        {
+                            return expected;
+                        }
+                        if (expr.text == "Map" && has_expected && is_map_type(expected))
+                        {
+                            return expected;
+                        }
+                        error_expr(expr, expr.text + "() needs an expected collection type");
+                        return TypeKind::None;
+                    }
                     if (expr.text == "Some" || expr.text == "Ok" || expr.text == "Err")
                     {
                         return infer_constructor(expr, has_expected, expected);
@@ -1458,8 +1731,41 @@ namespace lucid
                     return;
                 }
                 case ExprKind::ArrayLiteral:
-                case ExprKind::Index:
+                {
+                    TypeId array = infer_expr(expr, has_expected, expected);
+                    if (failed || !is_array_type(array))
+                    {
+                        return;
+                    }
+                    TypeId element = array_element(array);
+                    for (const ExprPtr &child : expr.children)
+                    {
+                        compile_expr(*child, true, element);
+                    }
+                    emit(Op::NewArray, 0, static_cast<std::uint16_t>(expr.children.size()),
+                         array.value, expr.line, expr.column);
                     return;
+                }
+                case ExprKind::Index:
+                {
+                    TypeId base = infer_expr(*expr.children[0]);
+                    if (failed)
+                    {
+                        return;
+                    }
+                    compile_expr(*expr.children[0], true, base);
+                    if (is_array_type(base))
+                    {
+                        compile_expr(*expr.children[1], true, TypeKind::Int);
+                        emit(Op::ArrayGet, 0, 0, base.value, expr.line, expr.column);
+                    }
+                    else if (is_map_type(base))
+                    {
+                        compile_expr(*expr.children[1], true, map_key(base));
+                        emit(Op::MapGet, 0, 0, base.value, expr.line, expr.column);
+                    }
+                    return;
+                }
                 case ExprKind::PostfixUnary:
                 {
                     TypeId operand = infer_expr(*expr.children[0]);
@@ -1538,6 +1844,14 @@ namespace lucid
                     {
                         compile_expr(*expr.children[0], true, TypeKind::Bool);
                         emit(Op::NotBool, 0, 0, 0, expr.line, expr.column);
+                        return;
+                    }
+                    if (expr.text == "#")
+                    {
+                        TypeId operand = infer_expr(*expr.children[0]);
+                        compile_expr(*expr.children[0], true, operand);
+                        emit(is_array_type(operand) ? Op::ArrayLen : Op::MapLen, 0, 0, operand.value,
+                             expr.line, expr.column);
                         return;
                     }
                     return;
@@ -1720,6 +2034,47 @@ namespace lucid
                 }
                 case ExprKind::Call:
                 {
+                    if (expr.text.empty() && !expr.children.empty() &&
+                        expr.children[0]->kind == ExprKind::Member)
+                    {
+                        const Expr &member = *expr.children[0];
+                        TypeId receiver = infer_expr(*member.children[0]);
+                        compile_expr(*member.children[0], true, receiver);
+                        if (member.text == "len")
+                        {
+                            emit(is_array_type(receiver) ? Op::ArrayLen : Op::MapLen, 0, 0,
+                                 receiver.value, expr.line, expr.column);
+                            return;
+                        }
+                        if (member.text == "push")
+                        {
+                            compile_expr(*expr.children[1], true, array_element(receiver));
+                            emit(Op::ArrayPush, 0, 0, receiver.value, expr.line, expr.column);
+                            std::uint32_t none_const = add_constant(ConstantValue::none_value());
+                            emit(Op::PushConst, 0, 0, none_const, expr.line, expr.column);
+                            return;
+                        }
+                        if (member.text == "get")
+                        {
+                            TypeId optional = TypeKind::None;
+                            intern_optional(map_value(receiver), optional, expr.line, expr.column);
+                            compile_expr(*expr.children[1], true, map_key(receiver));
+                            emit(Op::MapGetOpt, 0, static_cast<std::uint16_t>(optional.value),
+                                 receiver.value, expr.line, expr.column);
+                            return;
+                        }
+                        return;
+                    }
+                    if (expr.text == "Array" && has_expected && is_array_type(expected))
+                    {
+                        emit(Op::NewArray, 0, 0, expected.value, expr.line, expr.column);
+                        return;
+                    }
+                    if (expr.text == "Map" && has_expected && is_map_type(expected))
+                    {
+                        emit(Op::NewMap, 0, 0, expected.value, expr.line, expr.column);
+                        return;
+                    }
                     if (expr.text == "Some" && has_expected && is_optional_type(expected))
                     {
                         compile_expr(*expr.children[0], true, optional_inner(expected));
@@ -1818,7 +2173,8 @@ namespace lucid
                     {
                         return error_stmt(stmt, "'continue' outside loop");
                     }
-                    emit(Op::Jump, 0, 0, loops.back().continue_target, stmt.line, stmt.column);
+                    std::uint32_t at = emit(Op::Jump, 0, 0, 0, stmt.line, stmt.column);
+                    loops.back().continue_patches.push_back(at);
                     return false;
                 }
                 case StmtKind::Return:
@@ -1854,6 +2210,30 @@ namespace lucid
                 }
                 case StmtKind::Assign:
                 {
+                    if (stmt.target && stmt.target->kind == ExprKind::Index)
+                    {
+                        TypeId base = infer_expr(*stmt.target->children[0]);
+                        if (failed)
+                        {
+                            return false;
+                        }
+                        compile_expr(*stmt.target->children[0], true, base);
+                        if (is_array_type(base))
+                        {
+                            compile_expr(*stmt.target->children[1], true, TypeKind::Int);
+                            compile_expr(*stmt.expr, true, array_element(base));
+                            emit(Op::ArraySet, 0, 0, base.value, stmt.line, stmt.column);
+                            return true;
+                        }
+                        if (is_map_type(base))
+                        {
+                            compile_expr(*stmt.target->children[1], true, map_key(base));
+                            compile_expr(*stmt.expr, true, map_value(base));
+                            emit(Op::MapSet, 0, 0, base.value, stmt.line, stmt.column);
+                            return true;
+                        }
+                        return error_stmt(stmt, "index assignment requires an array or map");
+                    }
                     if (stmt.names.size() > 1)
                     {
                         if (!stmt.expr)
@@ -2087,6 +2467,10 @@ namespace lucid
                     }
                     compile_block(stmt.body);
                     narrowed = saved_narrow;
+                    for (std::uint32_t patch_at : loops.back().continue_patches)
+                    {
+                        patch(patch_at, loop_start);
+                    }
                     emit(Op::Jump, 0, 0, loop_start, stmt.line, stmt.column);
                     std::uint32_t loop_end = static_cast<std::uint32_t>(module.code.size());
                     patch(jump_false, loop_end);
@@ -2098,7 +2482,152 @@ namespace lucid
                     return true;
                 }
                 case StmtKind::For:
-                    return error_stmt(stmt, "for loops arrive in milestone 2b");
+                {
+                    if (!stmt.expr || stmt.names.empty() || stmt.names.size() > 2)
+                    {
+                        return error_stmt(stmt, "for loop requires one or two names");
+                    }
+                    TypeId collection = infer_expr(*stmt.expr);
+                    if (failed)
+                    {
+                        return false;
+                    }
+                    if (!is_array_type(collection) && !is_map_type(collection))
+                    {
+                        return error_stmt(stmt, "for loops iterate arrays and maps");
+                    }
+                    if (current->locals.size() + 2 > 0xFFFF)
+                    {
+                        return error_stmt(stmt, "too many locals in function");
+                    }
+                    std::uint32_t collection_slot =
+                        static_cast<std::uint32_t>(current->locals.size());
+                    current->locals.push_back(collection);
+                    std::uint32_t index_slot = static_cast<std::uint32_t>(current->locals.size());
+                    current->locals.push_back(TypeKind::Int);
+                    compile_expr(*stmt.expr, true, collection);
+                    emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(collection_slot), 0, stmt.line,
+                         stmt.column);
+                    std::uint32_t zero = add_constant(ConstantValue::int_value(0));
+                    std::uint32_t one = add_constant(ConstantValue::int_value(1));
+                    emit(Op::PushConst, 0, 0, zero, stmt.line, stmt.column);
+                    emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                         stmt.column);
+                    std::uint32_t loop_start = static_cast<std::uint32_t>(module.code.size());
+                    emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                         stmt.column);
+                    emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(collection_slot), 0, stmt.line,
+                         stmt.column);
+                    emit(is_array_type(collection) ? Op::ArrayLen : Op::MapLen, 0, 0,
+                         collection.value, stmt.line, stmt.column);
+                    emit(Op::LtInt, 0, 0, 0, stmt.line, stmt.column);
+                    std::uint32_t jump_end = emit(Op::JumpIfFalse, 0, 0, 0, stmt.line, stmt.column);
+                    auto saved_locals = locals;
+                    TypeId element = is_array_type(collection) ? array_element(collection)
+                                                               : map_key(collection);
+                    TypeId second = is_map_type(collection) ? map_value(collection) : TypeKind::Int;
+                    if (stmt.names.size() == 1)
+                    {
+                        locals[stmt.names[0]] = LocalSlot{0, element};
+                    }
+                    else if (is_array_type(collection))
+                    {
+                        locals[stmt.names[0]] = LocalSlot{0, TypeKind::Int};
+                        locals[stmt.names[1]] = LocalSlot{0, element};
+                    }
+                    else
+                    {
+                        locals[stmt.names[0]] = LocalSlot{0, element};
+                        locals[stmt.names[1]] = LocalSlot{0, second};
+                    }
+                    auto bind = [&](const std::string &name, TypeId type, std::uint32_t slot) {
+                        locals[name] = LocalSlot{slot, type};
+                    };
+                    if (current->locals.size() + stmt.names.size() > 0xFFFF)
+                    {
+                        return error_stmt(stmt, "too many locals in function");
+                    }
+                    std::vector<std::uint32_t> name_slots;
+                    for (std::size_t i = 0; i < stmt.names.size(); ++i)
+                    {
+                        std::uint32_t slot = static_cast<std::uint32_t>(current->locals.size());
+                        TypeId bound = TypeKind::None;
+                        if (stmt.names.size() == 1)
+                        {
+                            bound = element;
+                        }
+                        else if (is_array_type(collection))
+                        {
+                            bound = i == 0 ? TypeKind::Int : element;
+                        }
+                        else
+                        {
+                            bound = i == 0 ? element : second;
+                        }
+                        current->locals.push_back(bound);
+                        name_slots.push_back(slot);
+                        bind(stmt.names[i], bound, slot);
+                    }
+                    emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(collection_slot), 0, stmt.line,
+                         stmt.column);
+                    emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                         stmt.column);
+                    if (is_array_type(collection))
+                    {
+                        if (stmt.names.size() == 2)
+                        {
+                            emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0,
+                                 stmt.line, stmt.column);
+                            emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(name_slots[0]), 0,
+                                 stmt.line, stmt.column);
+                        }
+                        emit(Op::ArrayGet, 0, 0, collection.value, stmt.line, stmt.column);
+                        std::uint32_t element_slot =
+                            stmt.names.size() == 2 ? name_slots[1] : name_slots[0];
+                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(element_slot), 0,
+                             stmt.line, stmt.column);
+                    }
+                    else
+                    {
+                        emit(Op::MapKeyAt, 0, 0, collection.value, stmt.line, stmt.column);
+                        emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(name_slots[0]), 0,
+                             stmt.line, stmt.column);
+                        if (stmt.names.size() == 2)
+                        {
+                            emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(collection_slot), 0,
+                                 stmt.line, stmt.column);
+                            emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0,
+                                 stmt.line, stmt.column);
+                            emit(Op::MapValueAt, 0, 0, collection.value, stmt.line, stmt.column);
+                            emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(name_slots[1]), 0,
+                                 stmt.line, stmt.column);
+                        }
+                    }
+                    LoopContext ctx;
+                    loops.push_back(std::move(ctx));
+                    compile_block(stmt.body);
+                    locals = saved_locals;
+                    std::uint32_t step = static_cast<std::uint32_t>(module.code.size());
+                    for (std::uint32_t patch_at : loops.back().continue_patches)
+                    {
+                        patch(patch_at, step);
+                    }
+                    emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                         stmt.column);
+                    emit(Op::PushConst, 0, 0, one, stmt.line, stmt.column);
+                    emit(Op::AddInt, 0, 0, 0, stmt.line, stmt.column);
+                    emit(Op::StoreLocal, 0, static_cast<std::uint16_t>(index_slot), 0, stmt.line,
+                         stmt.column);
+                    emit(Op::Jump, 0, 0, loop_start, stmt.line, stmt.column);
+                    std::uint32_t loop_end = static_cast<std::uint32_t>(module.code.size());
+                    patch(jump_end, loop_end);
+                    for (std::uint32_t patch_at : loops.back().break_patches)
+                    {
+                        patch(patch_at, loop_end);
+                    }
+                    loops.pop_back();
+                    return true;
+                }
                 case StmtKind::StructDef:
                 case StmtKind::EnumDef:
                     return error_stmt(stmt, "declaration is not allowed inside a function");
@@ -2541,6 +3070,12 @@ namespace lucid
                         value.words.assign(desc.word_count, 0);
                         return value;
                     }
+                    if (desc.form == TypeForm::Array || desc.form == TypeForm::Map)
+                    {
+                        ConstantValue value;
+                        value.type = type;
+                        return value;
+                    }
                     if (desc.form == TypeForm::Optional)
                     {
                         ConstantValue value;
@@ -2722,6 +3257,30 @@ namespace lucid
                         value.items.push_back(std::move(part));
                     }
                     out = std::move(value);
+                    return true;
+                }
+                if (expr.kind == ExprKind::ArrayLiteral && is_array_type(expected))
+                {
+                    ConstantValue value;
+                    value.type = expected;
+                    TypeId element = array_element(expected);
+                    for (const ExprPtr &child : expr.children)
+                    {
+                        ConstantValue part;
+                        if (!eval_constant(*child, element, part))
+                        {
+                            return false;
+                        }
+                        value.items.push_back(std::move(part));
+                    }
+                    out = std::move(value);
+                    return true;
+                }
+                if (expr.kind == ExprKind::Call && expr.children.empty() &&
+                    ((expr.text == "Array" && is_array_type(expected)) ||
+                     (expr.text == "Map" && is_map_type(expected))))
+                {
+                    out.type = expected;
                     return true;
                 }
                 if (expr.kind == ExprKind::Call && type_index_valid(module, expected) &&

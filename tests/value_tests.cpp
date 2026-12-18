@@ -209,6 +209,7 @@ namespace
     void test_compiled_optionals();
     void test_compiled_results();
     void test_abi_manifest_snapshot();
+    void test_collections();
 
 } // namespace
 
@@ -290,6 +291,7 @@ int main()
     test_compiled_optionals();
     test_compiled_results();
     test_abi_manifest_snapshot();
+    test_collections();
     std::printf("value_tests passed\n");
     return 0;
 }
@@ -893,5 +895,132 @@ namespace
         CHECK(lucid_instance_destroy(runtime, instance, nullptr) == LUCID_OK);
         CHECK(lucid_module_release(runtime, loaded, nullptr) == LUCID_OK);
         lucid_runtime_destroy(runtime);
+    }
+
+    void test_collections()
+    {
+        lucid::Diagnostic bad_export = test::compile_fail(
+            "export Array<Int> Bad()\n    return [1]\nend\n");
+        CHECK(bad_export.message.find("boundary") != std::string::npos);
+        lucid::Diagnostic bad_key = test::compile_fail(
+            "Map<Array<Int>, Int> bad()\n    return Map()\nend\n");
+        CHECK(bad_key.message.find("map keys") != std::string::npos);
+
+        lucid::Module module = test::compile_ok(
+            "Int shared()\n"
+            "    Array<Int> a = [1]\n"
+            "    Array<Int> b = a\n"
+            "    b.push(2)\n"
+            "    return a[1]\n"
+            "end\n"
+            "Int total()\n"
+            "    Array<Int> xs = [1, 2, 3]\n"
+            "    Int sum = 0\n"
+            "    for x in xs do\n"
+            "        sum = sum + x\n"
+            "    end\n"
+            "    return sum\n"
+            "end\n"
+            "Int replaced()\n"
+            "    Array<Int> xs = [4, 5]\n"
+            "    xs[0] = 9\n"
+            "    return xs[0] + #xs\n"
+            "end\n"
+            "Int boom()\n"
+            "    Array<Int> xs = [1]\n"
+            "    return xs[3]\n"
+            "end\n"
+            "Int present()\n"
+            "    Map<String, Int> values = Map()\n"
+            "    values[\"a\"] = 3\n"
+            "    return values[\"a\"]\n"
+            "end\n"
+            "Int missing()\n"
+            "    Map<String, Int> values = Map()\n"
+            "    return values[\"nope\"]\n"
+            "end\n"
+            "Int absent()\n"
+            "    Map<String, Int> values = Map()\n"
+            "    Int? value = values.get(\"a\")\n"
+            "    if value is None\n"
+            "        return 1\n"
+            "    end\n"
+            "    return 0\n"
+            "end\n"
+            "Int grow()\n"
+            "    Array<Int> xs = []\n"
+            "    Int i = 0\n"
+            "    while i < 100 do\n"
+            "        xs.push(i)\n"
+            "        i = i + 1\n"
+            "    end\n"
+            "    return #xs\n"
+            "end\n"
+            "Bool same()\n"
+            "    return [1, 2] == [1, 2]\n"
+            "end\n");
+        std::string verify_error;
+        CHECK(lucid::verify_module(module, lucid::ModuleLimits{}, verify_error));
+        auto run = [&](const char *name) {
+            lucid::VmContext context;
+            context.module = &module;
+            context.max_stack_depth = 8;
+            context.memory_limit = 1u << 20;
+            lucid::VmExecution execution;
+            lucid::VmError error;
+            CHECK(lucid::vm_start(context, test::find_function(module, name), {}, execution,
+                                  error) == LUCID_OK);
+            CHECK(lucid::vm_run(context, execution, 100000, error) == LUCID_OK);
+            return execution.result.integer;
+        };
+        CHECK_EQ(run("shared"), 2);
+        CHECK_EQ(run("total"), 6);
+        CHECK_EQ(run("replaced"), 11);
+        CHECK_EQ(run("present"), 3);
+        CHECK_EQ(run("absent"), 1);
+        {
+            lucid::VmContext context;
+            context.module = &module;
+            context.max_stack_depth = 8;
+            context.memory_limit = 1u << 20;
+            lucid::VmExecution execution;
+            lucid::VmError error;
+            CHECK(lucid::vm_start(context, test::find_function(module, "same"), {}, execution,
+                                  error) == LUCID_OK);
+            CHECK(lucid::vm_run(context, execution, 100000, error) == LUCID_OK);
+            CHECK(execution.result.boolean);
+        }
+
+        lucid::VmContext context;
+        context.module = &module;
+        context.max_stack_depth = 8;
+        context.memory_limit = 1u << 20;
+        lucid::VmExecution execution;
+        lucid::VmError error;
+        CHECK(lucid::vm_start(context, test::find_function(module, "boom"), {}, execution, error) ==
+              LUCID_OK);
+        CHECK(lucid::vm_run(context, execution, 10000, error) == LUCID_ERR_TRAP_INDEX);
+        execution = lucid::VmExecution{};
+        error = lucid::VmError{};
+        CHECK(lucid::vm_start(context, test::find_function(module, "missing"), {}, execution,
+                              error) == LUCID_OK);
+        CHECK(lucid::vm_run(context, execution, 10000, error) == LUCID_ERR_TRAP_MISSING_KEY);
+
+        const lucid::Function &grow = module.functions[test::find_function(module, "grow")];
+        std::uint64_t frame = 64 + static_cast<std::uint64_t>(grow.locals.size()) * sizeof(lucid::Value) +
+                              8 * sizeof(lucid::Value);
+        context.memory_limit = frame;
+        execution = lucid::VmExecution{};
+        error = lucid::VmError{};
+        lucid_status started =
+            lucid::vm_start(context, test::find_function(module, "grow"), {}, execution, error);
+        if (started == LUCID_OK)
+        {
+            CHECK(lucid::vm_run(context, execution, 100000, error) == LUCID_ERR_LIMIT_MEMORY);
+        }
+        else
+        {
+            CHECK(started == LUCID_ERR_LIMIT_MEMORY);
+        }
     }
 }

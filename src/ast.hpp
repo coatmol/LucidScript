@@ -90,6 +90,7 @@ namespace lucid
         bool is_const = false;
 
         ExprPtr expr;
+        ExprPtr target;
         std::vector<Param> params; // function params or struct fields
         std::vector<std::string> names; // for-loop vars, enum members, destructuring
         std::vector<StmtPtr> body;

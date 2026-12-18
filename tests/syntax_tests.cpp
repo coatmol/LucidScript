@@ -302,13 +302,11 @@ end
 
     void test_unsupported_features_report_clear_diagnostics()
     {
-        lucid::Diagnostic array = test::compile_fail(
-            "export Int F()\n    Int[] xs = [1, 2]\n    return 0\nend\n");
-        CHECK(array.message.find("2b") != std::string::npos);
-
-        lucid::Diagnostic loop = test::compile_fail(
-            "export Int F()\n    for x in xs do\n        pass\n    end\n    return 0\nend\n");
-        CHECK(loop.message.find("2b") != std::string::npos);
+        test::compile_ok(
+            "export Int F()\n    Array<Int> xs = [1, 2]\n    return #xs\nend\n");
+        test::compile_ok(
+            "export Int F()\n    Array<Int> xs = [1]\n    for x in xs do\n        pass\n    end\n"
+            "    return 0\nend\n");
 
         test::compile_ok("struct Vec2\n    Float x\n    Float y\nend\n");
     }

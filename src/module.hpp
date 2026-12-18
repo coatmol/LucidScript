@@ -93,7 +93,9 @@ namespace lucid
         Result = 2,
         Tuple = 3,
         Struct = 4,
-        Enum = 5
+        Enum = 5,
+        Array = 6,
+        Map = 7
     };
 
     struct StructFieldDesc
@@ -207,7 +209,19 @@ namespace lucid
         UnwrapOk = 62,
         ReturnIfErr = 63,
         MakeTuple = 64,
-        GetTuple = 65
+        GetTuple = 65,
+        NewArray = 66,
+        ArrayGet = 67,
+        ArraySet = 68,
+        ArrayPush = 69,
+        ArrayLen = 70,
+        NewMap = 71,
+        MapGet = 72,
+        MapSet = 73,
+        MapGetOpt = 74,
+        MapLen = 75,
+        MapKeyAt = 76,
+        MapValueAt = 77
     };
 
     const char *op_name(Op op);

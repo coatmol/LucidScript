@@ -550,7 +550,7 @@ extern "C" lucid_status lucid_type_get_info(lucid_runtime *runtime, lucid_type t
         return fail(error, LUCID_ERR_INVALID_ARGUMENT, "invalid type info arguments");
     }
     Runtime *self = reinterpret_cast<Runtime *>(runtime);
-    std::shared_ptr<TypeDesc> desc;
+    std::shared_ptr<lucid::rt::TypeDesc> desc;
     {
         std::lock_guard<std::mutex> lock(self->mutex);
         desc = self->types.get(type.token);
@@ -580,7 +580,7 @@ extern "C" lucid_status lucid_type_get_child(lucid_runtime *runtime, lucid_type 
     }
     out_child->token = 0;
     Runtime *self = reinterpret_cast<Runtime *>(runtime);
-    std::shared_ptr<TypeDesc> desc;
+    std::shared_ptr<lucid::rt::TypeDesc> desc;
     {
         std::lock_guard<std::mutex> lock(self->mutex);
         desc = self->types.get(type.token);
@@ -607,7 +607,7 @@ extern "C" lucid_status lucid_type_get_struct_layout(lucid_runtime *runtime, luc
         return fail(error, LUCID_ERR_INVALID_ARGUMENT, "invalid struct layout arguments");
     }
     Runtime *self = reinterpret_cast<Runtime *>(runtime);
-    std::shared_ptr<TypeDesc> desc;
+    std::shared_ptr<lucid::rt::TypeDesc> desc;
     {
         std::lock_guard<std::mutex> lock(self->mutex);
         desc = self->types.get(type.token);
@@ -637,7 +637,7 @@ extern "C" lucid_status lucid_type_get_struct_field(lucid_runtime *runtime, luci
         return fail(error, LUCID_ERR_INVALID_ARGUMENT, "invalid struct field arguments");
     }
     Runtime *self = reinterpret_cast<Runtime *>(runtime);
-    std::shared_ptr<TypeDesc> desc;
+    std::shared_ptr<lucid::rt::TypeDesc> desc;
     {
         std::lock_guard<std::mutex> lock(self->mutex);
         desc = self->types.get(type.token);
