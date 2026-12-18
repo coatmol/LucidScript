@@ -18,8 +18,9 @@ namespace lucid
         constexpr std::uint32_t kSectionConstants = 8;
         constexpr std::uint32_t kSectionLines = 9;
         constexpr std::uint32_t kSectionTypes = 10;
+        constexpr std::uint32_t kSectionAttributes = 11;
         constexpr std::uint32_t kSectionCount = 9;
-        constexpr std::uint32_t kMaxSectionId = 10;
+        constexpr std::uint32_t kMaxSectionId = 11;
         constexpr int kMaxConstantDepth = 64;
 
         struct Writer
@@ -713,6 +714,89 @@ namespace lucid
             }
             write_section(sections, kSectionTypes, types.bytes);
         }
+        const bool write_attributes = !module.attribute_types.empty();
+        if (write_attributes)
+        {
+            Writer attrs;
+            auto write_values = [&](const std::vector<AttributeValue> &values) {
+                attrs.u16(static_cast<std::uint16_t>(values.size()));
+                for (const AttributeValue &value : values)
+                {
+                    attrs.u32(value.type_index);
+                    attrs.u16(static_cast<std::uint16_t>(value.args.size()));
+                    for (const AttributeArgValue &arg : value.args)
+                    {
+                        attrs.str(arg.name);
+                        attrs.constant(module, arg.value);
+                    }
+                }
+            };
+            auto write_params = [&](const std::vector<ParamRecord> &params) {
+                attrs.u16(static_cast<std::uint16_t>(params.size()));
+                for (const ParamRecord &param : params)
+                {
+                    attrs.str(param.name);
+                    attrs.u8(param.has_default ? 1 : 0);
+                    if (param.has_default)
+                    {
+                        attrs.constant(module, param.default_value);
+                    }
+                    write_values(param.attributes);
+                }
+            };
+            attrs.u32(static_cast<std::uint32_t>(module.attribute_types.size()));
+            for (const AttributeTypeDecl &decl : module.attribute_types)
+            {
+                attrs.str(decl.name);
+                attrs.u16(static_cast<std::uint16_t>(decl.param_names.size()));
+                for (std::size_t i = 0; i < decl.param_names.size(); ++i)
+                {
+                    attrs.str(decl.param_names[i]);
+                    attrs.u8(static_cast<std::uint8_t>(decl.param_types[i].value));
+                }
+            }
+            attrs.u32(static_cast<std::uint32_t>(module.states.size()));
+            for (const StateField &field : module.states)
+            {
+                write_values(field.attributes);
+            }
+            attrs.u32(static_cast<std::uint32_t>(module.types.size()));
+            for (const ModuleType &desc : module.types)
+            {
+                write_values(desc.attributes);
+                attrs.u8(desc.exported ? 1 : 0);
+                attrs.u16(static_cast<std::uint16_t>(desc.fields.size()));
+                for (const StructFieldDesc &field : desc.fields)
+                {
+                    write_values(field.attributes);
+                }
+                attrs.u16(static_cast<std::uint16_t>(desc.members.size()));
+                for (std::size_t i = 0; i < desc.members.size(); ++i)
+                {
+                    if (i < desc.member_attributes.size())
+                    {
+                        write_values(desc.member_attributes[i]);
+                    }
+                    else
+                    {
+                        attrs.u16(0);
+                    }
+                }
+            }
+            attrs.u32(static_cast<std::uint32_t>(module.functions.size()));
+            for (const Function &fn : module.functions)
+            {
+                write_values(fn.attributes);
+                write_params(fn.parameters);
+            }
+            attrs.u32(static_cast<std::uint32_t>(module.imports.size()));
+            for (const HostImport &imp : module.imports)
+            {
+                write_values(imp.attributes);
+                write_params(imp.parameters);
+            }
+            write_section(sections, kSectionAttributes, attrs.bytes);
+        }
 
         Writer header;
         header.bytes.push_back('L');
@@ -722,7 +806,16 @@ namespace lucid
         header.u16(module.format_major);
         header.u16(module.format_minor);
         header.u32(module.flags);
-        header.u32(write_types ? kMaxSectionId : kSectionCount);
+        std::uint32_t section_count = kSectionCount;
+        if (write_types)
+        {
+            ++section_count;
+        }
+        if (write_attributes)
+        {
+            ++section_count;
+        }
+        header.u32(section_count);
         header.u64(static_cast<std::uint64_t>(32 + sections.size()));
         header.u64(0);
 
@@ -1376,6 +1469,218 @@ namespace lucid
             if (!lines.finish())
             {
                 return bad(lines.error);
+            }
+        }
+
+        if (ranges[kSectionAttributes].present)
+        {
+            Reader attrs = reader_for(kSectionAttributes);
+            auto read_values = [&](std::vector<AttributeValue> &values) -> bool {
+                std::uint16_t count = 0;
+                if (!attrs.u16(count))
+                {
+                    return false;
+                }
+                values.resize(count);
+                for (AttributeValue &value : values)
+                {
+                    std::uint16_t arg_count = 0;
+                    if (!attrs.u32(value.type_index) || !attrs.u16(arg_count))
+                    {
+                        return false;
+                    }
+                    if (value.type_index >= module.attribute_types.size())
+                    {
+                        attrs.error = "attribute type index is out of range";
+                        return false;
+                    }
+                    const AttributeTypeDecl &decl = module.attribute_types[value.type_index];
+                    if (arg_count != decl.param_names.size())
+                    {
+                        attrs.error = "attribute argument count does not match its type";
+                        return false;
+                    }
+                    value.args.resize(arg_count);
+                    for (std::size_t i = 0; i < value.args.size(); ++i)
+                    {
+                        if (!attrs.str(value.args[i].name, limits.max_string_bytes, true) ||
+                            !attrs.constant(value.args[i].value, module, has_type_section, limits,
+                                            0))
+                        {
+                            return false;
+                        }
+                        if (value.args[i].name != decl.param_names[i] ||
+                            value.args[i].value.type != decl.param_types[i])
+                        {
+                            attrs.error = "attribute argument does not match its type";
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            };
+            auto read_params = [&](std::vector<ParamRecord> &params) -> bool {
+                std::uint16_t count = 0;
+                if (!attrs.u16(count))
+                {
+                    return false;
+                }
+                params.resize(count);
+                for (ParamRecord &param : params)
+                {
+                    std::uint8_t has_default = 0;
+                    if (!attrs.str(param.name, limits.max_string_bytes, false) || !attrs.u8(has_default))
+                    {
+                        return false;
+                    }
+                    param.has_default = has_default != 0;
+                    if (param.has_default &&
+                        !attrs.constant(param.default_value, module, has_type_section, limits, 0))
+                    {
+                        return false;
+                    }
+                    if (!read_values(param.attributes))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            auto remember_formerly = [&](const std::vector<AttributeValue> &values,
+                                         std::vector<std::string> &formerly) {
+                for (const AttributeValue &value : values)
+                {
+                    const std::string &name = module.attribute_types[value.type_index].name;
+                    if (name == "formerly" ||
+                        (name.size() >= 9 && name.compare(name.size() - 9, 9, ".formerly") == 0))
+                    {
+                        if (!value.args.empty())
+                        {
+                            formerly.push_back(value.args[0].value.string);
+                        }
+                    }
+                }
+            };
+            std::uint32_t type_count = 0;
+            if (!attrs.u32(type_count) || type_count > limits.max_functions)
+            {
+                return bad(attrs.error.empty() ? "attribute section is truncated" : attrs.error);
+            }
+            module.attribute_types.resize(type_count);
+            for (AttributeTypeDecl &decl : module.attribute_types)
+            {
+                std::uint16_t param_count = 0;
+                if (!attrs.str(decl.name, limits.max_string_bytes, false) || !attrs.u16(param_count))
+                {
+                    return bad(attrs.error);
+                }
+                decl.param_names.resize(param_count);
+                decl.param_types.resize(param_count);
+                for (std::size_t i = 0; i < param_count; ++i)
+                {
+                    std::uint8_t type_raw = 0;
+                    if (!attrs.str(decl.param_names[i], limits.max_string_bytes, false) || !attrs.u8(type_raw))
+                    {
+                        return bad(attrs.error);
+                    }
+                    decl.param_types[i] = TypeId{type_raw};
+                    if (!type_index_valid(module, decl.param_types[i]))
+                    {
+                        return bad("attribute parameter type is invalid");
+                    }
+                }
+            }
+            std::uint32_t state_count = 0;
+            if (!attrs.u32(state_count) || state_count != module.states.size())
+            {
+                return bad("attribute section state count does not match");
+            }
+            for (StateField &field : module.states)
+            {
+                if (!read_values(field.attributes))
+                {
+                    return bad(attrs.error);
+                }
+            }
+            std::uint32_t described = 0;
+            if (!attrs.u32(described) || described != module.types.size())
+            {
+                return bad("attribute section type count does not match");
+            }
+            for (ModuleType &desc : module.types)
+            {
+                if (!read_values(desc.attributes))
+                {
+                    return bad(attrs.error);
+                }
+                remember_formerly(desc.attributes, desc.formerly);
+                std::uint8_t exported = 0;
+                if (!attrs.u8(exported))
+                {
+                    return bad(attrs.error);
+                }
+                desc.exported = exported != 0;
+                std::uint16_t field_count = 0;
+                if (!attrs.u16(field_count) || field_count != desc.fields.size())
+                {
+                    return bad("attribute section field count does not match");
+                }
+                for (StructFieldDesc &field : desc.fields)
+                {
+                    if (!read_values(field.attributes))
+                    {
+                        return bad(attrs.error);
+                    }
+                    remember_formerly(field.attributes, field.formerly);
+                }
+                std::uint16_t member_count = 0;
+                if (!attrs.u16(member_count) || member_count != desc.members.size())
+                {
+                    return bad("attribute section member count does not match");
+                }
+                desc.member_attributes.resize(member_count);
+                desc.member_formerly.resize(member_count);
+                for (std::size_t i = 0; i < member_count; ++i)
+                {
+                    if (!read_values(desc.member_attributes[i]))
+                    {
+                        return bad(attrs.error);
+                    }
+                    remember_formerly(desc.member_attributes[i], desc.member_formerly[i]);
+                }
+            }
+            std::uint32_t function_count = 0;
+            if (!attrs.u32(function_count) || function_count != module.functions.size())
+            {
+                return bad("attribute section function count does not match");
+            }
+            for (Function &fn : module.functions)
+            {
+                if (!read_values(fn.attributes))
+                {
+                    return bad(attrs.error);
+                }
+                remember_formerly(fn.attributes, fn.formerly);
+                if (!read_params(fn.parameters))
+                {
+                    return bad(attrs.error);
+                }
+            }
+            std::uint32_t import_count = 0;
+            if (!attrs.u32(import_count) || import_count != module.imports.size())
+            {
+                return bad("attribute section import count does not match");
+            }
+            for (HostImport &imp : module.imports)
+            {
+                if (!read_values(imp.attributes) || !read_params(imp.parameters))
+                {
+                    return bad(attrs.error);
+                }
+            }
+            if (!attrs.finish())
+            {
+                return bad(attrs.error);
             }
         }
 

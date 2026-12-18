@@ -821,6 +821,110 @@ namespace lucid
                 return nullptr;
             }
 
+            std::vector<AttrUse> lead_attributes;
+
+            bool parse_attr_use(AttrUse &use)
+            {
+                if (!expect(TokenKind::At, "'@'"))
+                {
+                    return false;
+                }
+                if (!check(TokenKind::Identifier))
+                {
+                    return fail("expected an attribute name");
+                }
+                const Token name = advance();
+                use.name = name.text;
+                use.line = name.line;
+                use.column = name.column;
+                use.start = static_cast<std::uint32_t>(name.start);
+                while (match(TokenKind::Dot))
+                {
+                    if (!check(TokenKind::Identifier))
+                    {
+                        return fail("expected an attribute name");
+                    }
+                    const Token part = advance();
+                    use.name.push_back('.');
+                    use.name += part.text;
+                    use.end = static_cast<std::uint32_t>(part.end);
+                }
+                if (!expect(TokenKind::LParen, "'('"))
+                {
+                    return false;
+                }
+                if (!check(TokenKind::RParen))
+                {
+                    bool saw_named = false;
+                    while (true)
+                    {
+                        AttrArg arg;
+                        if (check(TokenKind::Identifier) && check(TokenKind::Colon, 1))
+                        {
+                            arg.name = advance().text;
+                            advance();
+                            saw_named = true;
+                        }
+                        else if (saw_named)
+                        {
+                            return fail("positional argument follows a named argument");
+                        }
+                        arg.expr = parse_expr();
+                        if (!arg.expr)
+                        {
+                            return false;
+                        }
+                        use.args.push_back(std::move(arg));
+                        if (!match(TokenKind::Comma))
+                        {
+                            break;
+                        }
+                        if (check(TokenKind::RParen))
+                        {
+                            break;
+                        }
+                    }
+                }
+                if (!expect(TokenKind::RParen, "')'"))
+                {
+                    return false;
+                }
+                use.end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                return true;
+            }
+
+            bool parse_attr_list(std::vector<AttrUse> &out)
+            {
+                skip_layout();
+                while (check(TokenKind::At))
+                {
+                    AttrUse use;
+                    if (!parse_attr_use(use))
+                    {
+                        return false;
+                    }
+                    if (check(TokenKind::Newline))
+                    {
+                        advance();
+                    }
+                    out.push_back(std::move(use));
+                    skip_layout();
+                }
+                return true;
+            }
+
+            void give(Stmt &stmt)
+            {
+                if (lead_attributes.empty())
+                {
+                    return;
+                }
+                stmt.attributes.insert(stmt.attributes.end(),
+                                       std::make_move_iterator(lead_attributes.begin()),
+                                       std::make_move_iterator(lead_attributes.end()));
+                lead_attributes.clear();
+            }
+
             bool parse_params(std::vector<Param> &params)
             {
                 if (!expect(TokenKind::LParen, "'('"))
@@ -833,6 +937,10 @@ namespace lucid
                     while (true)
                     {
                         Param param;
+                        if (!parse_attr_list(param.attributes))
+                        {
+                            return false;
+                        }
                         if (legacy)
                         {
                             if (!check(TokenKind::Identifier))
@@ -1680,6 +1788,11 @@ namespace lucid
                 skip_layout();
                 while (!check(TokenKind::KwEnd) && !check(TokenKind::EndOfFile))
                 {
+                    std::vector<AttrUse> member_attributes;
+                    if (!parse_attr_list(member_attributes))
+                    {
+                        return nullptr;
+                    }
                     std::string type_name;
                     if (!parse_type(type_name))
                     {
@@ -1701,6 +1814,7 @@ namespace lucid
                         method->name = member.text;
                         method->type_name = type_name;
                         method->has_type = true;
+                        method->attributes = std::move(member_attributes);
                         if (!parse_params(method->params))
                         {
                             return nullptr;
@@ -1730,6 +1844,7 @@ namespace lucid
                         field->name = member.text;
                         field->type_name = type_name;
                         field->has_type = true;
+                        field->attributes = std::move(member_attributes);
                         if (!expect(TokenKind::Assign, "'='"))
                         {
                             return nullptr;
@@ -1783,6 +1898,10 @@ namespace lucid
                 while (!check(TokenKind::KwEnd) && !check(TokenKind::EndOfFile))
                 {
                     Param field;
+                    if (!parse_attr_list(field.attributes))
+                    {
+                        return nullptr;
+                    }
                     if (!parse_type(field.type_name))
                     {
                         return nullptr;
@@ -1837,12 +1956,18 @@ namespace lucid
                 skip_layout();
                 while (!check(TokenKind::KwEnd) && !check(TokenKind::EndOfFile))
                 {
+                    std::vector<AttrUse> member_attributes;
+                    if (!parse_attr_list(member_attributes))
+                    {
+                        return nullptr;
+                    }
                     if (!check(TokenKind::Identifier))
                     {
                         fail("expected an enum member name");
                         return nullptr;
                     }
                     stmt->names.push_back(advance().text);
+                    stmt->member_attributes.push_back(std::move(member_attributes));
                     (void)match(TokenKind::Comma);
                     if (!expect_newline())
                     {
@@ -1894,7 +2019,70 @@ namespace lucid
                 skip_layout();
                 while (!check(TokenKind::EndOfFile))
                 {
+                    if (!parse_attr_list(lead_attributes))
+                    {
+                        return false;
+                    }
+                    if (check(TokenKind::EndOfFile))
+                    {
+                        if (!lead_attributes.empty())
+                        {
+                            return fail("attribute is not attached to a declaration");
+                        }
+                        break;
+                    }
                     const Token &token = peek();
+                    if (token.kind == TokenKind::KwAttribute ||
+                        (token.kind == TokenKind::KwExport && check(TokenKind::KwAttribute, 1)))
+                    {
+                        bool exported = token.kind == TokenKind::KwExport;
+                        if (exported)
+                        {
+                            advance();
+                        }
+                        if (!lead_attributes.empty())
+                        {
+                            return fail("an attribute declaration cannot have attributes");
+                        }
+                        const Token start = peek();
+                        advance();
+                        if (!check(TokenKind::Identifier))
+                        {
+                            return fail("expected an attribute name");
+                        }
+                        const Token name = advance();
+                        auto stmt = std::make_unique<Stmt>();
+                        stmt->kind = StmtKind::AttributeDef;
+                        stmt->line = start.line;
+                        stmt->column = start.column;
+                        stmt->start = static_cast<std::uint32_t>(start.start);
+                        stmt->name = name.text;
+                        stmt->exported = exported;
+                        if (!parse_params(stmt->params))
+                        {
+                            return false;
+                        }
+                        for (const Param &param : stmt->params)
+                        {
+                            if (param.default_value)
+                            {
+                                return fail("attribute parameters cannot have defaults");
+                            }
+                            if (!param.attributes.empty())
+                            {
+                                return fail("attribute parameters cannot have attributes");
+                            }
+                        }
+                        if (!expect_newline())
+                        {
+                            return false;
+                        }
+                        stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        give(*stmt);
+                        module.items.push_back(std::move(stmt));
+                        skip_layout();
+                        continue;
+                    }
                     if (token.kind == TokenKind::KwImport)
                     {
                         advance();
@@ -1914,6 +2102,7 @@ namespace lucid
                             return false;
                         }
                         stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        give(*stmt);
                         module.items.push_back(std::move(stmt));
                         skip_layout();
                         continue;
@@ -1954,6 +2143,7 @@ namespace lucid
                             return false;
                         }
                         stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        give(*stmt);
                         module.items.push_back(std::move(stmt));
                         skip_layout();
                         continue;
@@ -1994,6 +2184,7 @@ namespace lucid
                             return false;
                         }
                         stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        give(*stmt);
                         module.items.push_back(std::move(stmt));
                         skip_layout();
                         continue;
@@ -2008,7 +2199,8 @@ namespace lucid
                             {
                                 return false;
                             }
-                            module.items.push_back(std::move(stmt));
+                            give(*stmt);
+                        module.items.push_back(std::move(stmt));
                             skip_layout();
                             continue;
                         }
@@ -2023,6 +2215,7 @@ namespace lucid
                         {
                             return false;
                         }
+                        give(*stmt);
                         module.items.push_back(std::move(stmt));
                         skip_layout();
                         continue;
@@ -2040,7 +2233,8 @@ namespace lucid
                                 {
                                     return false;
                                 }
-                                module.items.push_back(std::move(stmt));
+                                give(*stmt);
+                        module.items.push_back(std::move(stmt));
                                 skip_layout();
                                 continue;
                             }
@@ -2053,7 +2247,8 @@ namespace lucid
                             {
                                 return false;
                             }
-                            module.items.push_back(std::move(stmt));
+                            give(*stmt);
+                        module.items.push_back(std::move(stmt));
                             skip_layout();
                             continue;
                         }
@@ -2082,6 +2277,7 @@ namespace lucid
                         {
                             return false;
                         }
+                        give(*stmt);
                         module.items.push_back(std::move(stmt));
                         skip_layout();
                         continue;
@@ -2093,6 +2289,7 @@ namespace lucid
                         {
                             return false;
                         }
+                        give(*stmt);
                         module.items.push_back(std::move(stmt));
                         skip_layout();
                         continue;
@@ -2105,6 +2302,7 @@ namespace lucid
                         {
                             return false;
                         }
+                        give(*stmt);
                         module.items.push_back(std::move(stmt));
                         skip_layout();
                         continue;
@@ -2117,6 +2315,7 @@ namespace lucid
                         {
                             return false;
                         }
+                        give(*stmt);
                         module.items.push_back(std::move(stmt));
                         skip_layout();
                         continue;
@@ -2129,6 +2328,7 @@ namespace lucid
                         {
                             return false;
                         }
+                        give(*stmt);
                         module.items.push_back(std::move(stmt));
                         skip_layout();
                         continue;
@@ -2141,6 +2341,7 @@ namespace lucid
                         {
                             return false;
                         }
+                        give(*stmt);
                         module.items.push_back(std::move(stmt));
                         skip_layout();
                         continue;
@@ -2153,6 +2354,7 @@ namespace lucid
                         {
                             return false;
                         }
+                        give(*stmt);
                         module.items.push_back(std::move(stmt));
                         skip_layout();
                         continue;

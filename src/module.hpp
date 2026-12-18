@@ -102,12 +102,59 @@ namespace lucid
         Handle = 10
     };
 
+    struct ConstantValue
+    {
+        TypeId type = kTypeNone;
+        std::int64_t integer = 0;
+        double floating = 0.0;
+        bool boolean = false;
+        std::string string;
+        std::uint16_t tag = 0;
+        std::vector<std::uint64_t> words;
+        std::vector<ConstantValue> items;
+
+        static ConstantValue int_value(std::int64_t value);
+        static ConstantValue float_value(double value);
+        static ConstantValue bool_value(bool value);
+        static ConstantValue string_value(std::string value);
+        static ConstantValue none_value();
+    };
+
+    struct AttributeArgValue
+    {
+        std::string name;
+        ConstantValue value;
+    };
+
+    struct AttributeValue
+    {
+        std::uint32_t type_index = 0;
+        std::vector<AttributeArgValue> args;
+    };
+
+    struct AttributeTypeDecl
+    {
+        std::string name;
+        std::vector<std::string> param_names;
+        std::vector<TypeId> param_types;
+    };
+
+    struct ParamRecord
+    {
+        std::string name;
+        bool has_default = false;
+        ConstantValue default_value;
+        std::vector<AttributeValue> attributes;
+    };
+
     struct StructFieldDesc
     {
         std::string name;
         TypeId type = kTypeNone;
         std::uint16_t word_offset = 0;
         std::uint16_t word_count = 0;
+        std::vector<AttributeValue> attributes;
+        std::vector<std::string> formerly;
     };
 
     struct ModuleType
@@ -121,6 +168,11 @@ namespace lucid
         std::uint16_t word_count = 0;
         std::uint16_t base = 0xFFFF;
         std::vector<std::uint16_t> methods;
+        std::vector<AttributeValue> attributes;
+        std::vector<std::string> formerly;
+        std::vector<std::vector<AttributeValue>> member_attributes;
+        std::vector<std::vector<std::string>> member_formerly;
+        bool exported = false;
     };
 
     struct FunctionSig
@@ -260,24 +312,6 @@ namespace lucid
         std::uint32_t column = 0;
     };
 
-    struct ConstantValue
-    {
-        TypeId type = kTypeNone;
-        std::int64_t integer = 0;
-        double floating = 0.0;
-        bool boolean = false;
-        std::string string;
-        std::uint16_t tag = 0;
-        std::vector<std::uint64_t> words;
-        std::vector<ConstantValue> items;
-
-        static ConstantValue int_value(std::int64_t value);
-        static ConstantValue float_value(double value);
-        static ConstantValue bool_value(bool value);
-        static ConstantValue string_value(std::string value);
-        static ConstantValue none_value();
-    };
-
     struct StateField
     {
         std::string name;
@@ -287,12 +321,15 @@ namespace lucid
         bool serializable = true;
         bool abi_compatible = true;
         std::vector<std::string> formerly;
+        std::vector<AttributeValue> attributes;
     };
 
     struct HostImport
     {
         std::string name;
         FunctionSig signature;
+        std::vector<ParamRecord> parameters;
+        std::vector<AttributeValue> attributes;
     };
 
     struct Export
@@ -314,6 +351,9 @@ namespace lucid
         std::vector<std::uint16_t> cell_slots;
         std::vector<std::uint16_t> capture_slots;
         std::vector<std::uint16_t> capture_from;
+        std::vector<AttributeValue> attributes;
+        std::vector<std::string> formerly;
+        std::vector<ParamRecord> parameters;
     };
 
     struct Module
@@ -331,6 +371,7 @@ namespace lucid
         std::vector<ConstantValue> constants;
         std::vector<Instruction> code;
         std::vector<ModuleType> types;
+        std::vector<AttributeTypeDecl> attribute_types;
     };
 
     void init_primitive_types(Module &module);

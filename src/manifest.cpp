@@ -127,18 +127,38 @@ namespace lucid
                 if (desc.form == TypeForm::Struct)
                 {
                     return std::string("{\"kind\":\"struct\",\"name\":") +
-                           json_escape(module.name + "." + desc.name) + "}";
+                           json_escape(metadata_name(module.name, desc.name)) + "}";
                 }
                 if (desc.form == TypeForm::Enum)
                 {
                     return std::string("{\"kind\":\"enum\",\"name\":") +
-                           json_escape(module.name + "." + desc.name) + "}";
+                           json_escape(metadata_name(module.name, desc.name)) + "}";
+                }
+                if (desc.form == TypeForm::Class)
+                {
+                    return std::string("{\"kind\":\"class\",\"name\":") +
+                           json_escape(metadata_name(module.name, desc.name)) + "}";
+                }
+                if (desc.form == TypeForm::Handle)
+                {
+                    return std::string("{\"kind\":\"handle\",\"name\":") +
+                           json_escape(metadata_name(module.name, desc.name)) + "}";
+                }
+                if (desc.form == TypeForm::Function)
+                {
+                    return "{\"kind\":\"function\"}";
                 }
                 return "{\"kind\":\"none\"}";
             }
 
-            std::string signature_json(const Module &module, const FunctionSig &sig)
+            std::string constant_json(const Module &module, const ConstantValue &value);
+            std::string attributes_json(const Module &module, const std::vector<AttributeValue> &values);
+
+            std::string signature_json(const Module &module, const FunctionSig &sig,
+                                       const std::vector<ParamRecord> *parameters)
             {
+                const bool detailed =
+                    parameters != nullptr && parameters->size() == sig.params.size();
                 std::string out = "{\"params\":[";
                 for (std::size_t i = 0; i < sig.params.size(); ++i)
                 {
@@ -146,12 +166,34 @@ namespace lucid
                     {
                         out.push_back(',');
                     }
+                    if (!detailed)
+                    {
+                        out += type_json(module, sig.params[i]);
+                        continue;
+                    }
+                    const ParamRecord &param = (*parameters)[i];
+                    out += "{\"name\":";
+                    out += json_escape(param.name);
+                    out += ",\"type\":";
                     out += type_json(module, sig.params[i]);
+                    out += ",\"attributes\":";
+                    out += attributes_json(module, param.attributes);
+                    if (param.has_default)
+                    {
+                        out += ",\"default\":";
+                        out += constant_json(module, param.default_value);
+                    }
+                    out.push_back('}');
                 }
                 out += "],\"returns\":";
                 out += type_json(module, sig.ret);
                 out.push_back('}');
                 return out;
+            }
+
+            std::string signature_json(const Module &module, const FunctionSig &sig)
+            {
+                return signature_json(module, sig, nullptr);
             }
 
             std::string constant_json(const Module &module, const ConstantValue &value);
@@ -314,6 +356,40 @@ namespace lucid
             }
             return "null";
             }
+
+            std::string attributes_json(const Module &module, const std::vector<AttributeValue> &values)
+            {
+                std::string out = "[";
+                for (std::size_t i = 0; i < values.size(); ++i)
+                {
+                    if (i > 0)
+                    {
+                        out.push_back(',');
+                    }
+                    const AttributeValue &value = values[i];
+                    const std::string type_name =
+                        value.type_index < module.attribute_types.size()
+                            ? metadata_name(module.name, module.attribute_types[value.type_index].name)
+                            : std::string();
+                    out += "{\"type\":";
+                    out += json_escape(type_name);
+                    out += ",\"args\":{";
+                    for (std::size_t a = 0; a < value.args.size(); ++a)
+                    {
+                        if (a > 0)
+                        {
+                            out.push_back(',');
+                        }
+                        out += json_escape(value.args[a].name);
+                        out.push_back(':');
+                        out += constant_json(module, value.args[a].value);
+                    }
+                    out += "}}";
+                }
+                out.push_back(']');
+                return out;
+            }
+
         } // namespace
 
         std::string manifest_json(const ModuleData &data)
@@ -343,7 +419,32 @@ namespace lucid
                 out += json_escape(module.sources[i]);
                 out.push_back('}');
             }
-            out += "],\"attribute_types\":[],\"states\":[";
+            out += "],\"attribute_types\":[";
+            for (std::size_t i = 0; i < module.attribute_types.size(); ++i)
+            {
+                const AttributeTypeDecl &decl = module.attribute_types[i];
+                if (i > 0)
+                {
+                    out.push_back(',');
+                }
+                out += "{\"name\":";
+                out += json_escape(metadata_name(module.name, decl.name));
+                out += ",\"parameters\":[";
+                for (std::size_t p = 0; p < decl.param_names.size(); ++p)
+                {
+                    if (p > 0)
+                    {
+                        out.push_back(',');
+                    }
+                    out += "{\"name\":";
+                    out += json_escape(decl.param_names[p]);
+                    out += ",\"type\":";
+                    out += type_json(module, decl.param_types[p]);
+                    out.push_back('}');
+                }
+                out += "]}";
+            }
+            out += "],\"states\":[";
             for (std::size_t i = 0; i < module.states.size(); ++i)
             {
                 const StateField &field = module.states[i];
@@ -361,7 +462,8 @@ namespace lucid
                 out += field.serializable ? "true" : "false";
                 out += ",\"abi_compatible\":";
                 out += field.abi_compatible ? "true" : "false";
-                out += ",\"attributes\":[]";
+                out += ",\"attributes\":";
+                out += attributes_json(module, field.attributes);
                 if (!field.formerly.empty())
                 {
                     out += ",\"formerly\":[";
@@ -391,7 +493,7 @@ namespace lucid
                 }
                 first_struct = false;
                 out += "{\"name\":";
-                out += json_escape(module.name + "." + type.name);
+                out += json_escape(metadata_name(module.name, type.name));
                 out += ",\"word_count\":";
                 out += std::to_string(type.word_count);
                 out += ",\"fields\":[";
@@ -407,9 +509,39 @@ namespace lucid
                     out += type_json(module, type.fields[i].type);
                     out += ",\"word\":";
                     out += std::to_string(type.fields[i].word_offset);
+                    out += ",\"attributes\":";
+                    out += attributes_json(module, type.fields[i].attributes);
+                    if (!type.fields[i].formerly.empty())
+                    {
+                        out += ",\"formerly\":[";
+                        for (std::size_t j = 0; j < type.fields[i].formerly.size(); ++j)
+                        {
+                            if (j > 0)
+                            {
+                                out.push_back(',');
+                            }
+                            out += json_escape(type.fields[i].formerly[j]);
+                        }
+                        out.push_back(']');
+                    }
                     out.push_back('}');
                 }
-                out += "],\"attributes\":[]}";
+                out += "],\"attributes\":";
+                out += attributes_json(module, type.attributes);
+                if (!type.formerly.empty())
+                {
+                    out += ",\"formerly\":[";
+                    for (std::size_t j = 0; j < type.formerly.size(); ++j)
+                    {
+                        if (j > 0)
+                        {
+                            out.push_back(',');
+                        }
+                        out += json_escape(type.formerly[j]);
+                    }
+                    out.push_back(']');
+                }
+                out.push_back('}');
             }
             out += "],\"enums\":[";
             bool first_enum = true;
@@ -425,7 +557,7 @@ namespace lucid
                 }
                 first_enum = false;
                 out += "{\"name\":";
-                out += json_escape(module.name + "." + type.name);
+                out += json_escape(metadata_name(module.name, type.name));
                 out += ",\"members\":[";
                 for (std::size_t i = 0; i < type.members.size(); ++i)
                 {
@@ -437,11 +569,164 @@ namespace lucid
                     out += json_escape(type.members[i]);
                     out += ",\"ordinal\":";
                     out += std::to_string(i);
-                    out += ",\"attributes\":[]}";
+                    out += ",\"attributes\":";
+                    const std::vector<AttributeValue> *member_attributes =
+                        i < type.member_attributes.size() ? &type.member_attributes[i] : nullptr;
+                    out += attributes_json(module, member_attributes ? *member_attributes
+                                                                    : std::vector<AttributeValue>{});
+                    if (i < type.member_formerly.size() && !type.member_formerly[i].empty())
+                    {
+                        out += ",\"formerly\":[";
+                        for (std::size_t j = 0; j < type.member_formerly[i].size(); ++j)
+                        {
+                            if (j > 0)
+                            {
+                                out.push_back(',');
+                            }
+                            out += json_escape(type.member_formerly[i][j]);
+                        }
+                        out.push_back(']');
+                    }
+                    out.push_back('}');
                 }
-                out += "],\"attributes\":[]}";
+                out += "],\"attributes\":";
+                out += attributes_json(module, type.attributes);
+                if (!type.formerly.empty())
+                {
+                    out += ",\"formerly\":[";
+                    for (std::size_t j = 0; j < type.formerly.size(); ++j)
+                    {
+                        if (j > 0)
+                        {
+                            out.push_back(',');
+                        }
+                        out += json_escape(type.formerly[j]);
+                    }
+                    out.push_back(']');
+                }
+                out.push_back('}');
             }
-            out += "],\"classes\":[],\"externs\":[";
+            out += "],\"classes\":[";
+            bool first_class = true;
+            for (const ModuleType &type : module.types)
+            {
+                if (type.form != TypeForm::Class)
+                {
+                    continue;
+                }
+                if (!first_class)
+                {
+                    out.push_back(',');
+                }
+                first_class = false;
+                const std::size_t inherited =
+                    type.base != 0xFFFF && type.base < module.types.size()
+                        ? module.types[type.base].fields.size()
+                        : 0;
+                out += "{\"name\":";
+                out += json_escape(metadata_name(module.name, type.name));
+                out += ",\"exported\":";
+                out += type.exported ? "true" : "false";
+                out += ",\"fields\":[";
+                bool first_field = true;
+                for (std::size_t i = inherited; i < type.fields.size(); ++i)
+                {
+                    if (!first_field)
+                    {
+                        out.push_back(',');
+                    }
+                    first_field = false;
+                    out += "{\"name\":";
+                    out += json_escape(type.fields[i].name);
+                    out += ",\"type\":";
+                    out += type_json(module, type.fields[i].type);
+                    out += ",\"attributes\":";
+                    out += attributes_json(module, type.fields[i].attributes);
+                    if (!type.fields[i].formerly.empty())
+                    {
+                        out += ",\"formerly\":[";
+                        for (std::size_t j = 0; j < type.fields[i].formerly.size(); ++j)
+                        {
+                            if (j > 0)
+                            {
+                                out.push_back(',');
+                            }
+                            out += json_escape(type.fields[i].formerly[j]);
+                        }
+                        out.push_back(']');
+                    }
+                    out.push_back('}');
+                }
+                out += "],\"methods\":[";
+                const std::string method_prefix = type.name + ".";
+                bool first_method = true;
+                for (std::size_t i = 0; i < module.functions.size(); ++i)
+                {
+                    const Function &fn = module.functions[i];
+                    if (fn.name.compare(0, method_prefix.size(), method_prefix) != 0)
+                    {
+                        continue;
+                    }
+                    if (!first_method)
+                    {
+                        out.push_back(',');
+                    }
+                    first_method = false;
+                    const std::string method_name = fn.name.substr(method_prefix.size());
+                    bool overrides = false;
+                    if (type.base != 0xFFFF && type.base < module.types.size())
+                    {
+                        const ModuleType &base = module.types[type.base];
+                        for (const std::string &member : base.members)
+                        {
+                            if (member == method_name)
+                            {
+                                overrides = true;
+                                break;
+                            }
+                        }
+                    }
+                    out += "{\"name\":";
+                    out += json_escape(method_name);
+                    out += ",\"signature\":";
+                    out += signature_json(module, fn.signature, &fn.parameters);
+                    out += ",\"override\":";
+                    out += overrides ? "true" : "false";
+                    out += ",\"attributes\":";
+                    out += attributes_json(module, fn.attributes);
+                    if (!fn.formerly.empty())
+                    {
+                        out += ",\"formerly\":[";
+                        for (std::size_t j = 0; j < fn.formerly.size(); ++j)
+                        {
+                            if (j > 0)
+                            {
+                                out.push_back(',');
+                            }
+                            out += json_escape(fn.formerly[j]);
+                        }
+                        out.push_back(']');
+                    }
+                    out.push_back('}');
+                }
+                out += "],\"attributes\":";
+                out += attributes_json(module, type.attributes);
+                if (!type.formerly.empty())
+                {
+                    out += ",\"formerly\":[";
+                    for (std::size_t j = 0; j < type.formerly.size(); ++j)
+                    {
+                        if (j > 0)
+                        {
+                            out.push_back(',');
+                        }
+                        out += json_escape(type.formerly[j]);
+                    }
+                    out.push_back(']');
+                }
+                out.push_back('}');
+            }
+            out += "],\"externs\":[";
             for (std::size_t i = 0; i < module.imports.size(); ++i)
             {
                 const HostImport &imp = module.imports[i];
@@ -452,7 +737,7 @@ namespace lucid
                 out += "{\"kind\":\"function\",\"name\":";
                 out += json_escape(data.qualified_imports[i]);
                 out += ",\"signature\":";
-                out += signature_json(module, imp.signature);
+                out += signature_json(module, imp.signature, &imp.parameters);
                 out.push_back('}');
             }
             out += "],\"functions\":[";
@@ -473,8 +758,23 @@ namespace lucid
                 out += ",\"exported\":";
                 out += exported_functions.count(static_cast<std::uint32_t>(i)) ? "true" : "false";
                 out += ",\"signature\":";
-                out += signature_json(module, fn.signature);
-                out += ",\"attributes\":[],\"may_suspend\":false}";
+                out += signature_json(module, fn.signature, &fn.parameters);
+                out += ",\"attributes\":";
+                out += attributes_json(module, fn.attributes);
+                if (!fn.formerly.empty())
+                {
+                    out += ",\"formerly\":[";
+                    for (std::size_t j = 0; j < fn.formerly.size(); ++j)
+                    {
+                        if (j > 0)
+                        {
+                            out.push_back(',');
+                        }
+                        out += json_escape(fn.formerly[j]);
+                    }
+                    out.push_back(']');
+                }
+                out += ",\"may_suspend\":false}";
             }
             out += "],\"exports\":[";
             for (std::size_t i = 0; i < module.exports.size(); ++i)
@@ -487,7 +787,8 @@ namespace lucid
                 out += "{\"name\":";
                 out += json_escape(data.qualified_exports[i]);
                 out += ",\"signature\":";
-                out += signature_json(module, module.functions[ex.function].signature);
+                out += signature_json(module, module.functions[ex.function].signature,
+                                      &module.functions[ex.function].parameters);
                 out.push_back('}');
             }
             out += "],\"imports\":[";
@@ -501,7 +802,7 @@ namespace lucid
                 out += "{\"name\":";
                 out += json_escape(data.qualified_imports[i]);
                 out += ",\"signature\":";
-                out += signature_json(module, imp.signature);
+                out += signature_json(module, imp.signature, &imp.parameters);
                 out.push_back('}');
             }
             out += "]}";

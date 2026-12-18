@@ -84,6 +84,14 @@ A function type is `(T1, T2) -> R`, or `() -> R` when there are no parameters. `
 
 `class Name` and `class Name(Base)` declare a class. The body is fields (`Type name = constant`) and methods (`Type name(...)` ... `end`). `self` is the receiver. `super().init(...)` and `super().method(...)` are the base initializer and a base method. A trailing parameter default is a constant: `Int start = 0`.
 
+## Attributes
+
+`attribute range(Int min, Int max)` declares an attribute type. `export attribute` publishes it to other files compiled into the same module. Arguments are compile-time constants, written positionally or by name: `@range(0, 100)` and `@range(min: 0, max: 100)`. The attribute is attached to the next declaration: a class, field, method, enum, enum member, state field, struct, or struct field. A parameter carries its attributes inline, before the type: `@range(0, 10) Int value`.
+
+`@formerly("old_name")` is built in. The argument is a non-empty string constant, different from the current name. It is allowed on state fields, class fields, classes, methods, enums, enum members, structs, and struct fields. Repeated `@formerly` attributes stay in source order. A program cannot declare an attribute named `formerly`.
+
+No module code runs to evaluate an attribute. An argument that is not a constant is a compile error.
+
 ## Expressions
 
 Integer, float, string, and `true` / `false` / `None` literals. `//` and `%` are integer division and remainder with floor semantics. `/` requires floats. Arithmetic on `Int` traps on overflow, division by zero, and `INT64_MIN // -1`.

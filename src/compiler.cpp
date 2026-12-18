@@ -82,11 +82,14 @@ namespace lucid
                 std::unordered_map<std::string, TypeId> types;
                 std::unordered_map<std::string, StateInfo> states;
                 std::unordered_map<std::string, ClassInfo> classes;
+                std::unordered_map<std::string, std::uint32_t> attributes;
             };
             std::unordered_map<std::string, UnitExports> unit_exports;
             std::unordered_map<std::uint32_t, FunctionInfo> function_info;
             std::unordered_set<std::string> visible_modules;
             std::unordered_set<std::string> exported_types;
+            std::unordered_map<std::string, std::uint32_t> unit_attributes;
+            std::unordered_set<std::string> exported_attributes;
             std::string unit_name;
             bool unit_is_root = true;
 
@@ -3850,6 +3853,7 @@ namespace lucid
                 }
                 case StmtKind::StructDef:
                 case StmtKind::EnumDef:
+                case StmtKind::AttributeDef:
                     return error_stmt(stmt, "declaration is not allowed inside a function");
                 default:
                     return error_stmt(stmt, "declaration is not allowed inside a function");
@@ -3918,6 +3922,289 @@ namespace lucid
                     return true;
                 }
                 return false;
+            }
+
+            bool bind_attribute(const AttrUse &use, AttributeValue &out)
+            {
+                std::uint32_t index = 0;
+                if (use.name == "formerly")
+                {
+                    auto existing = unit_attributes.find("formerly");
+                    if (existing == unit_attributes.end())
+                    {
+                        AttributeTypeDecl decl;
+                        decl.name = qualify("formerly");
+                        decl.param_names.push_back("old_name");
+                        decl.param_types.push_back(TypeKind::String);
+                        index = static_cast<std::uint32_t>(module.attribute_types.size());
+                        const std::string stored = decl.name;
+                        module.attribute_types.push_back(std::move(decl));
+                        unit_attributes.emplace("formerly", index);
+                        unit_attributes.emplace(stored, index);
+                    }
+                    else
+                    {
+                        index = existing->second;
+                    }
+                }
+                else
+                {
+                    auto found = unit_attributes.find(use.name);
+                    if (found == unit_attributes.end())
+                    {
+                        return error(use.line, use.column, "unknown attribute '" + use.name + "'");
+                    }
+                    index = found->second;
+                }
+                const std::vector<std::string> param_names = module.attribute_types[index].param_names;
+                const std::vector<TypeId> param_types = module.attribute_types[index].param_types;
+                std::vector<char> filled(param_names.size(), 0);
+                std::vector<ConstantValue> values(param_names.size());
+                bool named = false;
+                std::size_t positional = 0;
+                for (const AttrArg &arg : use.args)
+                {
+                    std::size_t slot = 0;
+                    if (arg.name.empty())
+                    {
+                        if (named)
+                        {
+                            return error(use.line, use.column,
+                                         "positional argument follows a named argument");
+                        }
+                        if (positional >= param_names.size())
+                        {
+                            return error(use.line, use.column, "too many attribute arguments");
+                        }
+                        slot = positional++;
+                    }
+                    else
+                    {
+                        named = true;
+                        bool matched = false;
+                        for (std::size_t i = 0; i < param_names.size(); ++i)
+                        {
+                            if (param_names[i] == arg.name)
+                            {
+                                slot = i;
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if (!matched)
+                        {
+                            return error(use.line, use.column,
+                                         "unknown attribute parameter '" + arg.name + "'");
+                        }
+                    }
+                    if (filled[slot])
+                    {
+                        return error(use.line, use.column,
+                                     "duplicate attribute argument '" + param_names[slot] + "'");
+                    }
+                    if (!arg.expr || !eval_constant(*arg.expr, param_types[slot], values[slot]))
+                    {
+                        return false;
+                    }
+                    filled[slot] = 1;
+                }
+                for (std::size_t i = 0; i < filled.size(); ++i)
+                {
+                    if (!filled[i])
+                    {
+                        return error(use.line, use.column,
+                                     "missing attribute argument '" + param_names[i] + "'");
+                    }
+                }
+                out.type_index = index;
+                out.args.clear();
+                for (std::size_t i = 0; i < param_names.size(); ++i)
+                {
+                    AttributeArgValue stored;
+                    stored.name = param_names[i];
+                    stored.value = std::move(values[i]);
+                    out.args.push_back(std::move(stored));
+                }
+                return true;
+            }
+
+            bool is_formerly(std::uint32_t index) const
+            {
+                const std::string &name = module.attribute_types[index].name;
+                return name == "formerly" ||
+                       (name.size() >= 9 && name.compare(name.size() - 9, 9, ".formerly") == 0);
+            }
+
+            bool attach_attributes(const std::vector<AttrUse> &uses, bool allow_formerly,
+                                   const std::string &simple_name, std::vector<AttributeValue> &out,
+                                   std::vector<std::string> *formerly)
+            {
+                for (const AttrUse &use : uses)
+                {
+                    AttributeValue value;
+                    if (!bind_attribute(use, value))
+                    {
+                        return false;
+                    }
+                    if (is_formerly(value.type_index))
+                    {
+                        if (!allow_formerly)
+                        {
+                            return error(use.line, use.column, "@formerly is not allowed here");
+                        }
+                        const std::string &old_name = value.args.empty() ? std::string()
+                                                                         : value.args[0].value.string;
+                        const std::string qualified = simple_name.find('.') == std::string::npos
+                                                          ? module.name + "." + simple_name
+                                                          : simple_name;
+                        if (old_name.empty())
+                        {
+                            return error(use.line, use.column, "@formerly name must not be empty");
+                        }
+                        if (old_name == simple_name || old_name == qualified ||
+                            old_name == qualify(simple_name))
+                        {
+                            return error(use.line, use.column,
+                                         "@formerly name must differ from the current name");
+                        }
+                        if (formerly)
+                        {
+                            formerly->push_back(old_name);
+                        }
+                    }
+                    out.push_back(std::move(value));
+                }
+                return true;
+            }
+
+            bool record_parameters(std::uint32_t index, const std::vector<Param> &params)
+            {
+                Function &fn = module.functions[index];
+                const FunctionInfo &info = function_info[index];
+                fn.parameters.resize(params.size());
+                for (std::size_t p = 0; p < params.size(); ++p)
+                {
+                    fn.parameters[p].name = params[p].name;
+                    if (p < info.has_default.size() && info.has_default[p] &&
+                        info.default_const[p] < module.constants.size())
+                    {
+                        fn.parameters[p].has_default = true;
+                        fn.parameters[p].default_value = module.constants[info.default_const[p]];
+                    }
+                    if (!attach_attributes(params[p].attributes, false, params[p].name,
+                                           fn.parameters[p].attributes, nullptr))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            bool register_attribute_types(AstModule &ast)
+            {
+                for (StmtPtr &item_ptr : ast.items)
+                {
+                    Stmt &item = *item_ptr;
+                    if (item.kind != StmtKind::AttributeDef)
+                    {
+                        continue;
+                    }
+                    if (item.name == "formerly")
+                    {
+                        return error_stmt(item, "'formerly' is a built-in attribute");
+                    }
+                    if (unit_attributes.find(item.name) != unit_attributes.end() ||
+                        named_types.find(item.name) != named_types.end() ||
+                        functions.find(item.name) != functions.end())
+                    {
+                        return error_stmt(item, "duplicate attribute '" + item.name + "'");
+                    }
+                    if (!is_camel_case(item.name))
+                    {
+                        warn_identifier(item, item.name, "camelCase");
+                    }
+                    AttributeTypeDecl decl;
+                    decl.name = qualify(item.name);
+                    for (const Param &param : item.params)
+                    {
+                        TypeId type = TypeKind::None;
+                        if (!parse_type_name(param.type_name, type, param.line, param.column))
+                        {
+                            return false;
+                        }
+                        decl.param_names.push_back(param.name);
+                        decl.param_types.push_back(type);
+                    }
+                    const std::uint32_t index =
+                        static_cast<std::uint32_t>(module.attribute_types.size());
+                    const std::string stored = decl.name;
+                    module.attribute_types.push_back(std::move(decl));
+                    unit_attributes.emplace(item.name, index);
+                    unit_attributes.emplace(stored, index);
+                    if (item.exported)
+                    {
+                        exported_attributes.insert(item.name);
+                    }
+                }
+                return true;
+            }
+
+            bool apply_type_attributes(AstModule &ast)
+            {
+                for (StmtPtr &item_ptr : ast.items)
+                {
+                    Stmt &item = *item_ptr;
+                    if (item.kind != StmtKind::StructDef && item.kind != StmtKind::EnumDef &&
+                        item.kind != StmtKind::ClassDef)
+                    {
+                        continue;
+                    }
+                    auto named = named_types.find(item.name);
+                    if (named == named_types.end())
+                    {
+                        return error_stmt(item, "unknown type '" + item.name + "'");
+                    }
+                    ModuleType &desc = module.types[named->second.value];
+                    if (!attach_attributes(item.attributes, true, item.name, desc.attributes,
+                                           &desc.formerly))
+                    {
+                        return false;
+                    }
+                    desc.exported = item.exported;
+                    if (item.kind == StmtKind::EnumDef)
+                    {
+                        desc.member_attributes.resize(desc.members.size());
+                        desc.member_formerly.resize(desc.members.size());
+                        for (std::size_t i = 0; i < desc.members.size() &&
+                                                 i < item.member_attributes.size();
+                             ++i)
+                        {
+                            if (!attach_attributes(item.member_attributes[i], true, desc.members[i],
+                                                   desc.member_attributes[i],
+                                                   &desc.member_formerly[i]))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    if (item.kind == StmtKind::StructDef)
+                    {
+                        if (desc.fields.size() != item.params.size())
+                        {
+                            return error_stmt(item, "struct field count mismatch");
+                        }
+                        for (std::size_t i = 0; i < desc.fields.size(); ++i)
+                        {
+                            if (!attach_attributes(item.params[i].attributes, true,
+                                                   desc.fields[i].name, desc.fields[i].attributes,
+                                                   &desc.fields[i].formerly))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
             }
 
             bool define_types(AstModule &ast)
@@ -4134,7 +4421,11 @@ namespace lucid
                         return false;
                     }
                 }
-                return true;
+                if (!register_attribute_types(ast))
+                {
+                    return false;
+                }
+                return apply_type_attributes(ast);
             }
 
             bool declare_class(Stmt &item)
@@ -4204,6 +4495,11 @@ namespace lucid
                     field.type = field_type;
                     field.word_offset = static_cast<std::uint16_t>(constant);
                     field.word_count = 0;
+                    if (!attach_attributes(member.attributes, true, member.name, field.attributes,
+                                           &field.formerly))
+                    {
+                        return false;
+                    }
                     module.types[id.value].fields.push_back(std::move(field));
                 }
                 for (StmtPtr &member_ptr : item.body)
@@ -4338,6 +4634,13 @@ namespace lucid
                         class_it->second.init_function = index;
                     }
                     function_ast.push_back(CompiledFn{index, &member});
+                    if (!attach_attributes(member.attributes, true, member.name,
+                                           module.functions[index].attributes,
+                                           &module.functions[index].formerly) ||
+                        !record_parameters(index, member.params))
+                    {
+                        return false;
+                    }
                 }
                 return true;
             }
@@ -4352,6 +4655,8 @@ namespace lucid
                 named_types.clear();
                 classes.clear();
                 exported_types.clear();
+                exported_attributes.clear();
+                unit_attributes.clear();
                 visible_modules.clear();
             }
 
@@ -4379,6 +4684,14 @@ namespace lucid
                     }
                 }
                 exp.states = states;
+                for (const std::string &name : exported_attributes)
+                {
+                    auto found = unit_attributes.find(name);
+                    if (found != unit_attributes.end())
+                    {
+                        exp.attributes.emplace(name, found->second);
+                    }
+                }
                 unit_exports[unit_name] = std::move(exp);
             }
 
@@ -4409,6 +4722,10 @@ namespace lucid
                             const std::string &stored = module.types[klass.second.type.value].name;
                             classes[stored] = klass.second;
                         }
+                        for (const auto &attribute : found->second.attributes)
+                        {
+                            unit_attributes[item.name + "." + attribute.first] = attribute.second;
+                        }
                         continue;
                     }
                     for (const std::string &symbol : item.names)
@@ -4416,7 +4733,8 @@ namespace lucid
                         if (functions.find(symbol) != functions.end() ||
                             states.find(symbol) != states.end() ||
                             named_types.find(symbol) != named_types.end() ||
-                            imports.find(symbol) != imports.end())
+                            imports.find(symbol) != imports.end() ||
+                            unit_attributes.find(symbol) != unit_attributes.end())
                         {
                             return error_stmt(item, "name '" + symbol + "' is already used");
                         }
@@ -4442,6 +4760,12 @@ namespace lucid
                         if (state != found->second.states.end() && state->second.exported)
                         {
                             states.emplace(symbol, state->second);
+                            continue;
+                        }
+                        auto attribute = found->second.attributes.find(symbol);
+                        if (attribute != found->second.attributes.end())
+                        {
+                            unit_attributes.emplace(symbol, attribute->second);
                             continue;
                         }
                         return error_stmt(item, "'" + symbol + "' is not exported by '" + item.name +
@@ -4554,6 +4878,11 @@ namespace lucid
                         }
                         field.serializable = is_serializable_type(module, type);
                         field.abi_compatible = is_abi_type(module, type);
+                        if (!attach_attributes(item.attributes, true, item.name, field.attributes,
+                                               &field.formerly))
+                        {
+                            return false;
+                        }
                         std::uint32_t index = static_cast<std::uint32_t>(module.states.size());
                         module.states.push_back(std::move(field));
                         states[item.name] = StateInfo{index, type, item.is_const, item.exported};
@@ -4595,6 +4924,31 @@ namespace lucid
                         HostImport imp;
                         imp.name = qualify(item.name);
                         imp.signature = sig;
+                        if (!attach_attributes(item.attributes, false, item.name, imp.attributes,
+                                               nullptr))
+                        {
+                            return false;
+                        }
+                        imp.parameters.resize(item.params.size());
+                        for (std::size_t p = 0; p < item.params.size(); ++p)
+                        {
+                            imp.parameters[p].name = item.params[p].name;
+                            if (item.params[p].default_value)
+                            {
+                                if (!eval_constant(*item.params[p].default_value, sig.params[p],
+                                                   imp.parameters[p].default_value))
+                                {
+                                    return false;
+                                }
+                                imp.parameters[p].has_default = true;
+                            }
+                            if (!attach_attributes(item.params[p].attributes, false,
+                                                   item.params[p].name, imp.parameters[p].attributes,
+                                                   nullptr))
+                            {
+                                return false;
+                            }
+                        }
                         std::uint32_t index = static_cast<std::uint32_t>(module.imports.size());
                         module.imports.push_back(std::move(imp));
                         imports[item.name] = ImportInfo{index, sig};
@@ -4667,6 +5021,13 @@ namespace lucid
                         info.exported = item.exported;
                         function_info[index] = info;
                         functions[item.name] = std::move(info);
+                        if (!attach_attributes(item.attributes, false, item.name,
+                                               module.functions[index].attributes,
+                                               &module.functions[index].formerly) ||
+                            !record_parameters(index, item.params))
+                        {
+                            return false;
+                        }
                         if (unit_is_root && item.exported)
                         {
                             Export ex;
@@ -4677,7 +5038,8 @@ namespace lucid
                         function_ast.push_back(CompiledFn{index, &item});
                         continue;
                     }
-                    if (item.kind == StmtKind::StructDef || item.kind == StmtKind::EnumDef)
+                    if (item.kind == StmtKind::StructDef || item.kind == StmtKind::EnumDef ||
+                        item.kind == StmtKind::AttributeDef)
                     {
                         continue;
                     }

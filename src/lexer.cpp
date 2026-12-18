@@ -132,7 +132,8 @@ namespace lucid
                     {"const", TokenKind::KwConst},
                     {"handle", TokenKind::KwHandle},
                     {"import", TokenKind::KwImport},
-                    {"from", TokenKind::KwFrom}};
+                    {"from", TokenKind::KwFrom},
+                    {"attribute", TokenKind::KwAttribute}};
                 auto it = keywords.find(text);
                 if (it == keywords.end())
                 {
@@ -676,6 +677,10 @@ namespace lucid
                         advance();
                         push(TokenKind::Dot, ".", start_line, start_column, start);
                         break;
+                    case '@':
+                        advance();
+                        push(TokenKind::At, "@", start_line, start_column, start);
+                        break;
                     case ':':
                         advance();
                         push(TokenKind::Colon, ":", start_line, start_column, start);
@@ -910,6 +915,10 @@ namespace lucid
             return "'import'";
         case TokenKind::KwFrom:
             return "'from'";
+        case TokenKind::KwAttribute:
+            return "'attribute'";
+        case TokenKind::At:
+            return "'@'";
         case TokenKind::LParen:
             return "'('";
         case TokenKind::RParen:

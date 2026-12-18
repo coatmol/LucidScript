@@ -55,6 +55,9 @@ namespace lucid
         KwHandle,
         KwImport,
         KwFrom,
+        KwAttribute,
+
+        At,
 
         LParen,
         RParen,

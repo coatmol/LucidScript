@@ -47,6 +47,22 @@ namespace lucid
         std::vector<std::string> names;
     };
 
+    struct AttrArg
+    {
+        std::string name;
+        ExprPtr expr;
+    };
+
+    struct AttrUse
+    {
+        std::string name;
+        std::vector<AttrArg> args;
+        std::uint32_t line = 1;
+        std::uint32_t column = 1;
+        std::uint32_t start = 0;
+        std::uint32_t end = 0;
+    };
+
     struct Param
     {
         std::string name;
@@ -54,6 +70,7 @@ namespace lucid
         std::uint32_t line = 1;
         std::uint32_t column = 1;
         ExprPtr default_value;
+        std::vector<AttrUse> attributes;
     };
 
     enum class StmtKind
@@ -76,7 +93,8 @@ namespace lucid
         ExprStmt,
         ClassDef,
         Import,
-        HandleDef
+        HandleDef,
+        AttributeDef
     };
 
     struct Stmt;
@@ -101,6 +119,8 @@ namespace lucid
         ExprPtr target;
         std::vector<Param> params; // function params or struct fields
         std::vector<std::string> names; // for-loop vars, enum members, destructuring
+        std::vector<std::vector<AttrUse>> member_attributes;
+        std::vector<AttrUse> attributes;
         std::vector<StmtPtr> body;
         std::vector<StmtPtr> else_body;
     };

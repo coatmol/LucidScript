@@ -217,6 +217,7 @@ namespace
     void test_closures();
     void test_imports_and_handles();
     void test_wait_and_tasks();
+    void test_attributes();
 
 } // namespace
 
@@ -304,6 +305,7 @@ int main()
     test_closures();
     test_imports_and_handles();
     test_wait_and_tasks();
+    test_attributes();
     std::printf("value_tests passed\n");
     return 0;
 }
@@ -2171,6 +2173,176 @@ namespace
                        LUCID_ERR_BAD_HANDLE, error);
         require_status(lucid_task_release(runtime, task, &error), LUCID_ERR_BAD_HANDLE, error);
 
+        lucid_runtime_destroy(runtime);
+    }
+
+    void test_attributes()
+    {
+        const std::string source =
+            "attribute range(Int min, Int max)\n"
+            "@range(0, 100)\n"
+            "@formerly(\"tries\")\n"
+            "state attempts: Int = 0\n"
+            "@range(min: 1, max: 3)\n"
+            "struct Point\n"
+            "    @range(0, 10)\n"
+            "    Int x\n"
+            "    Int y\n"
+            "end\n"
+            "@formerly(\"Old\")\n"
+            "enum Mode\n"
+            "    @formerly(\"Idle\")\n"
+            "    Running\n"
+            "    Stopped\n"
+            "end\n"
+            "export class Counter\n"
+            "    @formerly(\"n\")\n"
+            "    @range(0, 9)\n"
+            "    Int value = 0\n"
+            "    @formerly(\"inc\")\n"
+            "    Void bump()\n"
+            "        self.value = self.value + 1\n"
+            "    end\n"
+            "end\n"
+            "export Int read()\n"
+            "    return attempts\n"
+            "end\n"
+            "export Int clamp(@range(0, 10) Int value)\n"
+            "    return value\n"
+            "end\n";
+        lucid::Module module = test::compile_ok(source);
+        bool saw_attempts = false;
+        for (const lucid::StateField &field : module.states)
+        {
+            if (field.name == "attempts")
+            {
+                saw_attempts = true;
+                CHECK(field.formerly.size() == 1);
+                CHECK(field.formerly[0] == "tries");
+                CHECK(field.attributes.size() == 2);
+            }
+        }
+        CHECK(saw_attempts);
+        CHECK(module.attribute_types.size() >= 2);
+
+        lucid::Diagnostic builtin = test::compile_fail("attribute formerly(String old_name)\n");
+        CHECK(builtin.message.find("built-in") != std::string::npos);
+        lucid::Diagnostic empty = test::compile_fail("@formerly(\"\")\nstate attempts: Int = 0\n");
+        CHECK(empty.message.find("empty") != std::string::npos);
+        lucid::Diagnostic same =
+            test::compile_fail("@formerly(\"attempts\")\nstate attempts: Int = 0\n");
+        CHECK(same.message.find("differ") != std::string::npos);
+        lucid::Diagnostic unknown = test::compile_fail("@nope(1)\nstate attempts: Int = 0\n");
+        CHECK(unknown.message.find("unknown attribute") != std::string::npos);
+        lucid::Diagnostic missing = test::compile_fail(
+            "attribute range(Int min, Int max)\n@range(0)\nstate attempts: Int = 0\n");
+        CHECK(missing.message.find("missing") != std::string::npos);
+        lucid::Diagnostic order = test::compile_fail(
+            "attribute range(Int min, Int max)\n@range(min: 0, 1)\nstate attempts: Int = 0\n");
+        CHECK(order.message.find("positional") != std::string::npos);
+        lucid::Diagnostic on_function =
+            test::compile_fail("@formerly(\"old\")\nexport Int read()\n    return 1\nend\n");
+        CHECK(on_function.message.find("not allowed") != std::string::npos);
+        lucid::Diagnostic dynamic = test::compile_fail(
+            "attribute range(Int min, Int max)\nstate tries: Int = 0\n"
+            "@range(tries, 2)\nstate attempts: Int = 0\n");
+        CHECK(dynamic.message.find("constant") != std::string::npos);
+
+        lucid::CompileOptions options;
+        options.bundled_sources.emplace("util", "export attribute span(Int min, Int max)\n");
+        lucid::Module imported = compile_with(
+            "import util\n@util.span(1, 2)\nstate attempts: Int = 0\nexport Int read()\n"
+            "    return attempts\nend\n",
+            options);
+        CHECK(!imported.attribute_types.empty());
+
+        std::vector<std::uint8_t> bytes = lucid::write_module(module);
+        lucid::Module loaded = test::load_ok(bytes);
+        bool loaded_attempts = false;
+        for (const lucid::StateField &field : loaded.states)
+        {
+            if (field.name == "attempts")
+            {
+                loaded_attempts = true;
+                CHECK(field.formerly.size() == 1);
+                CHECK(field.formerly[0] == "tries");
+                CHECK(field.attributes.size() == 2);
+            }
+        }
+        CHECK(loaded_attempts);
+
+        lucid_runtime *runtime = nullptr;
+        lucid_error error;
+        std::memset(&error, 0, sizeof(error));
+        CHECK(lucid_runtime_create(&runtime, &error) == LUCID_OK);
+        lucid_module handle{0};
+        CHECK(lucid_module_load(runtime, bytes.data(), bytes.size(), &handle, &error) == LUCID_OK);
+        lucid_bytes manifest{nullptr, 0};
+        CHECK(lucid_module_manifest_json(runtime, handle, 0, &manifest, &error) == LUCID_OK);
+        std::string json(manifest.data, manifest.data + manifest.length);
+        CHECK(json.find("{\"schema\":\"lucid.manifest/1\"") == 0);
+        CHECK(json.find("\"name\":\"main.range\"") != std::string::npos);
+        CHECK(json.find("\"name\":\"main.formerly\"") != std::string::npos);
+        CHECK(json.find("\"formerly\":[\"tries\"]") != std::string::npos);
+        CHECK(json.find("\"name\":\"main.Point\"") != std::string::npos);
+        CHECK(json.find("\"name\":\"main.Counter\"") != std::string::npos);
+        CHECK(json.find("\"name\":\"bump\"") != std::string::npos);
+        CHECK(json.find("\"min\":0") != std::string::npos);
+        CHECK(json.find("\"max\":100") != std::string::npos);
+        CHECK(json.find("\"formerly\":[\"Idle\"]") != std::string::npos);
+        CHECK(json.find("\"name\":\"value\"") != std::string::npos);
+        lucid_bytes_release(runtime, &manifest);
+
+        const std::string old_source =
+            "state tries: Int = 0\n"
+            "export Void bump()\n"
+            "    tries = tries + 1\n"
+            "end\n"
+            "export Int read()\n"
+            "    return tries\n"
+            "end\n";
+        std::vector<std::uint8_t> old_bytes = test::compile_bytes(old_source);
+        lucid_module old_module{0};
+        CHECK(lucid_module_load(runtime, old_bytes.data(), old_bytes.size(), &old_module, &error) ==
+              LUCID_OK);
+        lucid_instance old_instance{0};
+        CHECK(lucid_instance_create(runtime, old_module, nullptr, nullptr, 0, &old_instance,
+                                    &error) == LUCID_OK);
+        lucid_run_outcome outcome = LUCID_RUN_DONE;
+        lucid_task task{0};
+        lucid_value result = lucid_value_none();
+        CHECK(lucid_call(runtime, old_instance, lucid_str_from_cstr("bump"), nullptr, 0, 1000,
+                         &outcome, &task, &result, &error) == LUCID_OK);
+        lucid_snapshot snapshot{0};
+        CHECK(lucid_snapshot_take(runtime, old_instance, &snapshot, nullptr, &error) == LUCID_OK);
+        lucid_instance restored{0};
+        CHECK(lucid_instance_create(runtime, handle, nullptr, nullptr, 0, &restored, &error) ==
+              LUCID_OK);
+        lucid_restore_report report{0};
+        CHECK(lucid_instance_restore(runtime, restored, snapshot, 0, &report, &error) == LUCID_OK);
+        std::uint32_t entries = 0;
+        CHECK(lucid_restore_report_count(runtime, report, &entries, &error) == LUCID_OK);
+        bool renamed = false;
+        for (std::uint32_t i = 0; i < entries; ++i)
+        {
+            lucid_restore_entry entry;
+            std::memset(&entry, 0, sizeof(entry));
+            CHECK(lucid_restore_report_info(runtime, report, i, &entry, &error) == LUCID_OK);
+            std::string name(entry.field_name.data, entry.field_name.data + entry.field_name.length);
+            if (name == "main.attempts" && entry.outcome == LUCID_RESTORE_RESTORED)
+            {
+                renamed = true;
+                std::string from(entry.snapshot_field_name.data,
+                                 entry.snapshot_field_name.data + entry.snapshot_field_name.length);
+                CHECK(from == "main.tries");
+            }
+        }
+        CHECK(renamed);
+        CHECK(lucid_call(runtime, restored, lucid_str_from_cstr("read"), nullptr, 0, 1000, &outcome,
+                         &task, &result, &error) == LUCID_OK);
+        CHECK_EQ(result.as.integer, 1);
+        lucid_restore_report_release(runtime, report, &error);
+        lucid_snapshot_release(runtime, snapshot, &error);
         lucid_runtime_destroy(runtime);
     }
 }
