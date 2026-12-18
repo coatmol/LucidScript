@@ -47,6 +47,8 @@ namespace lucid
         KwIs,
         KwStruct,
         KwEnum,
+        KwClass,
+        KwSuper,
         KwConst,
         KwHandle,
 

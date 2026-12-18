@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -95,7 +96,8 @@ namespace lucid
         Struct = 4,
         Enum = 5,
         Array = 6,
-        Map = 7
+        Map = 7,
+        Class = 8
     };
 
     struct StructFieldDesc
@@ -115,6 +117,8 @@ namespace lucid
         std::vector<StructFieldDesc> fields;
         std::vector<std::string> members;
         std::uint16_t word_count = 0;
+        std::uint16_t base = 0xFFFF;
+        std::vector<std::uint16_t> methods;
     };
 
     struct FunctionSig
@@ -224,7 +228,11 @@ namespace lucid
         MapValueAt = 77,
         Assert = 78,
         StringLen = 79,
-        StringGet = 80
+        StringGet = 80,
+        NewObject = 81,
+        GetObjectField = 82,
+        SetObjectField = 83,
+        CallMethod = 84
     };
 
     const char *op_name(Op op);
@@ -321,6 +329,8 @@ namespace lucid
     bool is_abi_type(const Module &module, TypeId id);
     bool is_abi_return(const Module &module, TypeId id);
     bool is_serializable_type(const Module &module, TypeId id);
+    bool is_class_type(const Module &module, TypeId id);
+    bool is_subclass(const Module &module, TypeId actual, TypeId expected);
 
     struct Diagnostic
     {

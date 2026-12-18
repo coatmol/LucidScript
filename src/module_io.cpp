@@ -141,6 +141,8 @@ namespace lucid
                         constant(module, item);
                     }
                     break;
+                case TypeForm::Class:
+                    break;
                 case TypeForm::Primitive:
                     break;
                 }
@@ -467,6 +469,8 @@ namespace lucid
                     }
                     return true;
                 }
+                case TypeForm::Class:
+                    return fail("class values are not constants");
                 case TypeForm::Primitive:
                     return fail("unknown type tag in module");
                 }
@@ -658,6 +662,14 @@ namespace lucid
                     types.str(member);
                 }
                 types.u16(desc.word_count);
+                if (desc.form == TypeForm::Class)
+                {
+                    types.u16(desc.base);
+                    for (std::uint16_t method : desc.methods)
+                    {
+                        types.u16(method);
+                    }
+                }
             }
             write_section(sections, kSectionTypes, types.bytes);
         }
@@ -882,7 +894,7 @@ namespace lucid
                     return bad(types.error.empty() ? "type section is truncated" : types.error);
                 }
                 if (form < static_cast<std::uint8_t>(TypeForm::Optional) ||
-                    form > static_cast<std::uint8_t>(TypeForm::Map))
+                    form > static_cast<std::uint8_t>(TypeForm::Class))
                 {
                     return bad("type section has an unknown type form");
                 }
@@ -949,6 +961,22 @@ namespace lucid
                 if (!types.u16(desc.word_count))
                 {
                     return bad(types.error);
+                }
+                if (desc.form == TypeForm::Class)
+                {
+                    if (!types.u16(desc.base))
+                    {
+                        return bad(types.error);
+                    }
+                    for (std::uint16_t m = 0; m < member_count; ++m)
+                    {
+                        std::uint16_t method = 0;
+                        if (!types.u16(method))
+                        {
+                            return bad(types.error);
+                        }
+                        desc.methods.push_back(method);
+                    }
                 }
                 if (desc.word_count > kStructMaxWords)
                 {
@@ -1454,6 +1482,9 @@ namespace lucid
                     }
                 }
                 return true;
+            case TypeForm::Class:
+                error = "class values are not constants";
+                return false;
             case TypeForm::Primitive:
                 break;
             }
@@ -1587,6 +1618,97 @@ namespace lucid
                         if (member.empty() || !is_valid_utf8(member) || !members.insert(member).second)
                         {
                             error = "enum '" + desc.name + "' has a duplicate or invalid member";
+                            return false;
+                        }
+                    }
+                }
+                else if (desc.form == TypeForm::Class)
+                {
+                    if (desc.name.empty() || !desc.children.empty() || desc.word_count != 0 ||
+                        desc.methods.size() != desc.members.size())
+                    {
+                        error = "class type is malformed";
+                        return false;
+                    }
+                    if (desc.base != 0xFFFF)
+                    {
+                        if (!type_index_valid(module, TypeId{desc.base}) ||
+                            module.types[desc.base].form != TypeForm::Class)
+                        {
+                            error = "class '" + desc.name + "' has an invalid base";
+                            return false;
+                        }
+                        TypeId cursor{desc.base};
+                        for (int guard = 0; guard < 64; ++guard)
+                        {
+                            if (cursor.value == index)
+                            {
+                                error = "class '" + desc.name + "' inherits from itself";
+                                return false;
+                            }
+                            std::uint16_t next = module.types[cursor.value].base;
+                            if (next == 0xFFFF)
+                            {
+                                break;
+                            }
+                            if (!type_index_valid(module, TypeId{next}))
+                            {
+                                error = "class '" + desc.name + "' has an invalid base";
+                                return false;
+                            }
+                            cursor = TypeId{next};
+                        }
+                    }
+                    std::unordered_set<std::string> fields;
+                    std::size_t inherited = 0;
+                    if (desc.base != 0xFFFF)
+                    {
+                        inherited = module.types[desc.base].fields.size();
+                        if (desc.fields.size() < inherited)
+                        {
+                            error = "class '" + desc.name + "' is missing inherited fields";
+                            return false;
+                        }
+                    }
+                    for (std::size_t f = 0; f < desc.fields.size(); ++f)
+                    {
+                        const StructFieldDesc &field = desc.fields[f];
+                        if (field.name.empty() || !is_valid_utf8(field.name) ||
+                            !fields.insert(field.name).second)
+                        {
+                            error = "class '" + desc.name + "' has a duplicate or invalid field";
+                            return false;
+                        }
+                        if (!type_index_valid(module, field.type) || field.word_count != 0)
+                        {
+                            error = "class '" + desc.name + "' has an invalid field";
+                            return false;
+                        }
+                        if (field.word_offset >= module.constants.size() ||
+                            module.constants[field.word_offset].type != field.type)
+                        {
+                            error = "class field default does not match its type";
+                            return false;
+                        }
+                        if (f < inherited &&
+                            (module.types[desc.base].fields[f].name != field.name ||
+                             module.types[desc.base].fields[f].type != field.type))
+                        {
+                            error = "class '" + desc.name + "' changed an inherited field";
+                            return false;
+                        }
+                    }
+                    std::unordered_set<std::string> methods;
+                    for (std::size_t m = 0; m < desc.members.size(); ++m)
+                    {
+                        if (desc.members[m].empty() || !methods.insert(desc.members[m]).second)
+                        {
+                            error = "class '" + desc.name + "' has a duplicate method";
+                            return false;
+                        }
+                        if (desc.methods[m] >= module.functions.size())
+                        {
+                            error = "class '" + desc.name + "' method is out of range";
                             return false;
                         }
                     }
@@ -1944,7 +2066,7 @@ namespace lucid
                     }
                     TypeId actual = stack.back();
                     stack.pop_back();
-                    if (actual != expected)
+                    if (actual != expected && !is_subclass(module, actual, expected))
                     {
                         return fail("operand stack type mismatch");
                     }
@@ -2172,9 +2294,15 @@ namespace lucid
                     }
                     for (auto it = sig->params.rbegin(); it != sig->params.rend(); ++it)
                     {
-                        if (!pop(*it))
+                        if (stack.empty())
                         {
-                            return false;
+                            return fail("operand stack underflow");
+                        }
+                        TypeId actual = stack.back();
+                        stack.pop_back();
+                        if (actual != *it && !is_subclass(module, actual, *it))
+                        {
+                            return fail("operand stack type mismatch");
                         }
                     }
                     if (!push(sig->ret))
@@ -2566,6 +2694,102 @@ namespace lucid
                         {
                             return false;
                         }
+                    }
+                    break;
+                }
+                case Op::NewObject:
+                {
+                    if (ins.a != 0 || ins.b >= module.types.size() ||
+                        module.types[ins.b].form != TypeForm::Class || !push(TypeId{static_cast<std::uint16_t>(ins.b)}))
+                    {
+                        return fail("NewObject is invalid");
+                    }
+                    break;
+                }
+                case Op::GetObjectField:
+                {
+                    if (ins.b >= module.types.size() || module.types[ins.b].form != TypeForm::Class ||
+                        ins.a >= module.types[ins.b].fields.size())
+                    {
+                        return fail("GetObjectField is invalid");
+                    }
+                    TypeId object = TypeId{static_cast<std::uint16_t>(ins.b)};
+                    if (stack.empty())
+                    {
+                        return fail("operand stack underflow");
+                    }
+                    TypeId actual = stack.back();
+                    stack.pop_back();
+                    if (!is_subclass(module, actual, object) && actual != object)
+                    {
+                        return fail("GetObjectField receiver has the wrong type");
+                    }
+                    if (!push(module.types[ins.b].fields[ins.a].type))
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                case Op::SetObjectField:
+                {
+                    if (ins.b >= module.types.size() || module.types[ins.b].form != TypeForm::Class ||
+                        ins.a >= module.types[ins.b].fields.size())
+                    {
+                        return fail("SetObjectField is invalid");
+                    }
+                    TypeId field_type = module.types[ins.b].fields[ins.a].type;
+                    TypeId object = TypeId{static_cast<std::uint16_t>(ins.b)};
+                    if (!pop(field_type))
+                    {
+                        return false;
+                    }
+                    if (stack.empty())
+                    {
+                        return fail("operand stack underflow");
+                    }
+                    TypeId actual = stack.back();
+                    stack.pop_back();
+                    if (actual != object && !is_subclass(module, actual, object))
+                    {
+                        return fail("SetObjectField receiver has the wrong type");
+                    }
+                    break;
+                }
+                case Op::CallMethod:
+                {
+                    if (ins.a >= module.types.size() || module.types[ins.a].form != TypeForm::Class ||
+                        ins.b >= module.types[ins.a].methods.size())
+                    {
+                        return fail("CallMethod is invalid");
+                    }
+                    const Function &method =
+                        module.functions[module.types[ins.a].methods[ins.b]];
+                    if (method.signature.params.empty())
+                    {
+                        return fail("CallMethod target has no receiver");
+                    }
+                    for (std::size_t i = method.signature.params.size(); i > 1; --i)
+                    {
+                        if (!pop(method.signature.params[i - 1]))
+                        {
+                            return false;
+                        }
+                    }
+                    if (stack.empty())
+                    {
+                        return fail("operand stack underflow");
+                    }
+                    TypeId actual = stack.back();
+                    stack.pop_back();
+                    TypeId self = method.signature.params[0];
+                    if (actual != self && !is_subclass(module, actual, self) &&
+                        !is_subclass(module, self, actual))
+                    {
+                        return fail("CallMethod receiver has the wrong type");
+                    }
+                    if (!push(method.signature.ret))
+                    {
+                        return false;
                     }
                     break;
                 }

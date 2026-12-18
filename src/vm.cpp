@@ -295,6 +295,112 @@ namespace lucid
             return push_value(execution, frame, value);
         }
 
+        void note_value(const Module &module, GcHeap &heap, const Value &value,
+                        std::vector<std::uint32_t> &work)
+        {
+            if (is_class_type(module, value.type) && value.integer > 0)
+            {
+                auto id = static_cast<std::uint32_t>(value.integer);
+                if (id < heap.objects.size())
+                {
+                    GcObject &object = heap.objects[id];
+                    if (object.live && !object.marked)
+                    {
+                        object.marked = true;
+                        work.push_back(id);
+                    }
+                }
+            }
+            for (const Value &item : value.items)
+            {
+                note_value(module, heap, item, work);
+            }
+            if (value.heap)
+            {
+                for (const Value &element : value.heap->elements)
+                {
+                    note_value(module, heap, element, work);
+                }
+                for (const auto &entry : value.heap->entries)
+                {
+                    note_value(module, heap, entry.first, work);
+                    note_value(module, heap, entry.second, work);
+                }
+            }
+        }
+
+        void collect_objects(const VmContext &context, VmExecution &execution)
+        {
+            if (!context.module)
+            {
+                return;
+            }
+            const Module &module = *context.module;
+            GcHeap &heap = execution.heap;
+            for (GcObject &object : heap.objects)
+            {
+                object.marked = false;
+            }
+            std::vector<std::uint32_t> work;
+            auto note = [&](const Value &value) { note_value(module, heap, value, work); };
+            if (context.state)
+            {
+                for (const Value &value : *context.state)
+                {
+                    note(value);
+                }
+            }
+            for (const Frame &frame : execution.frames)
+            {
+                for (const Value &value : frame.locals)
+                {
+                    note(value);
+                }
+                for (const Value &value : frame.stack)
+                {
+                    note(value);
+                }
+            }
+            note(execution.result);
+            for (std::size_t i = 0; i < work.size(); ++i)
+            {
+                const GcObject &object = heap.objects[work[i]];
+                for (const Value &field : object.fields)
+                {
+                    note(field);
+                }
+            }
+            for (std::uint32_t id = 1; id < heap.objects.size(); ++id)
+            {
+                GcObject &object = heap.objects[id];
+                if (!object.live || object.marked)
+                {
+                    continue;
+                }
+                if (object.bytes <= execution.budget.used)
+                {
+                    execution.budget.used -= object.bytes;
+                }
+                else
+                {
+                    execution.budget.used = 0;
+                }
+                if (object.bytes <= heap.used)
+                {
+                    heap.used -= object.bytes;
+                }
+                else
+                {
+                    heap.used = 0;
+                }
+                object.fields.clear();
+                object.live = false;
+                object.bytes = 0;
+                object.type = kTypeNone;
+                heap.free_ids.push_back(id);
+            }
+        }
+
         std::uint64_t float_bits(double value)
         {
             std::uint64_t bits = 0;
@@ -536,6 +642,8 @@ namespace lucid
                     }
                 }
                 return true;
+            case TypeForm::Class:
+                return left.integer == right.integer;
             case TypeForm::Primitive:
                 return true;
             }
@@ -687,11 +795,14 @@ namespace lucid
         case TypeForm::Map:
             value.heap = std::make_shared<HeapObject>();
             break;
+        case TypeForm::Class:
+            value.integer = 0;
+            break;
         case TypeForm::Primitive:
             break;
+            }
+            return value;
         }
-        return value;
-    }
 
     Value Value::from_constant(const Module &module, const ConstantValue &constant)
     {
@@ -752,6 +863,9 @@ namespace lucid
                                                  from_constant(module, constant.items[i + 1]));
             }
             break;
+        case TypeForm::Class:
+            value.integer = 0;
+            break;
         case TypeForm::Primitive:
             break;
         }
@@ -764,6 +878,7 @@ namespace lucid
         error.clear();
         execution.frames.clear();
         execution.done = false;
+        execution.heap = GcHeap{};
         execution.budget.limit = context.memory_limit;
         execution.budget.used = context.base_memory;
         execution.string_charges = 0;
@@ -1928,6 +2043,165 @@ namespace lucid
                     }
                 }
                 ++frame.ip;
+                break;
+            }
+            case Op::NewObject:
+            {
+                if (!context.module || ins.b >= context.module->types.size() ||
+                    context.module->types[ins.b].form != TypeForm::Class)
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "invalid class type", error);
+                }
+                const ModuleType &desc = context.module->types[ins.b];
+                std::uint64_t bytes = class_object_bytes(desc.fields.size());
+                auto commit = [&]() -> bool {
+                    if (!execution.budget.charge(bytes))
+                    {
+                        return false;
+                    }
+                    GcHeap &heap = execution.heap;
+                    if (heap.objects.empty())
+                    {
+                        heap.objects.emplace_back();
+                    }
+                    std::uint32_t id = 0;
+                    if (!heap.free_ids.empty())
+                    {
+                        id = heap.free_ids.back();
+                        heap.free_ids.pop_back();
+                    }
+                    else
+                    {
+                        heap.objects.emplace_back();
+                        id = static_cast<std::uint32_t>(heap.objects.size() - 1);
+                    }
+                    GcObject &object = heap.objects[id];
+                    object = GcObject{};
+                    object.live = true;
+                    object.type = TypeId{static_cast<std::uint16_t>(ins.b)};
+                    object.bytes = bytes;
+                    object.fields.reserve(desc.fields.size());
+                    for (const StructFieldDesc &field : desc.fields)
+                    {
+                        if (field.word_offset >= context.module->constants.size())
+                        {
+                            return false;
+                        }
+                        object.fields.push_back(Value::from_constant(
+                            *context.module, context.module->constants[field.word_offset]));
+                    }
+                    heap.used += bytes;
+                    Value created;
+                    created.type = object.type;
+                    created.integer = id;
+                    if (!push_value(execution, frame, std::move(created)))
+                    {
+                        return false;
+                    }
+                    return true;
+                };
+                if (!commit())
+                {
+                    collect_objects(context, execution);
+                    if (!commit())
+                    {
+                        return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                    "instance memory limit exceeded", error);
+                    }
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::GetObjectField:
+            {
+                Value object = pop_value(frame);
+                if (object.integer <= 0 ||
+                    static_cast<std::uint32_t>(object.integer) >= execution.heap.objects.size() ||
+                    !execution.heap.objects[static_cast<std::uint32_t>(object.integer)].live ||
+                    ins.a >=
+                        execution.heap.objects[static_cast<std::uint32_t>(object.integer)].fields.size())
+                {
+                    return trap(context, execution, LUCID_ERR_TRAP_INDEX, "null instance", error);
+                }
+                const Value &field =
+                    execution.heap.objects[static_cast<std::uint32_t>(object.integer)].fields[ins.a];
+                if (!push_copied(execution, frame, field))
+                {
+                    return trap(context, execution, LUCID_ERR_LIMIT_MEMORY,
+                                "instance memory limit exceeded", error);
+                }
+                ++frame.ip;
+                break;
+            }
+            case Op::SetObjectField:
+            {
+                Value value = pop_value(frame);
+                Value object = pop_value(frame);
+                if (object.integer <= 0 ||
+                    static_cast<std::uint32_t>(object.integer) >= execution.heap.objects.size() ||
+                    !execution.heap.objects[static_cast<std::uint32_t>(object.integer)].live ||
+                    ins.a >=
+                        execution.heap.objects[static_cast<std::uint32_t>(object.integer)].fields.size())
+                {
+                    return trap(context, execution, LUCID_ERR_TRAP_INDEX, "null instance", error);
+                }
+                execution.heap.objects[static_cast<std::uint32_t>(object.integer)].fields[ins.a] =
+                    std::move(value);
+                ++frame.ip;
+                break;
+            }
+            case Op::CallMethod:
+            {
+                if (!context.module || ins.a >= context.module->types.size() ||
+                    context.module->types[ins.a].form != TypeForm::Class ||
+                    ins.b >= context.module->types[ins.a].methods.size())
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "invalid method call", error);
+                }
+                std::uint16_t method_index = context.module->types[ins.a].methods[ins.b];
+                if (method_index >= context.module->functions.size())
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "invalid method call", error);
+                }
+                const FunctionSig &sig = context.module->functions[method_index].signature;
+                if (sig.params.empty() || frame.stack.size() < sig.params.size())
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "operand stack underflow",
+                                error);
+                }
+                std::vector<Value> args(sig.params.size());
+                for (std::size_t i = sig.params.size(); i > 0; --i)
+                {
+                    args[i - 1] = pop_value(frame);
+                }
+                const Value &self = args[0];
+                if (!is_class_type(*context.module, self.type) || self.integer <= 0 ||
+                    static_cast<std::uint32_t>(self.integer) >= execution.heap.objects.size() ||
+                    !execution.heap.objects[static_cast<std::uint32_t>(self.integer)].live)
+                {
+                    return trap(context, execution, LUCID_ERR_TRAP_INDEX, "null instance", error);
+                }
+                const ModuleType &dynamic =
+                    context.module->types[execution.heap.objects[static_cast<std::uint32_t>(self.integer)]
+                                             .type.value];
+                if (ins.b >= dynamic.methods.size())
+                {
+                    return trap(context, execution, LUCID_ERR_INTERNAL, "invalid method call", error);
+                }
+                std::uint32_t target = dynamic.methods[ins.b];
+                std::uint32_t call_ip = frame.ip;
+                ++frame.ip;
+                lucid_status status = add_frame(context, execution, target, args, error);
+                if (status != LUCID_OK)
+                {
+                    execution.frames.back().ip = call_ip;
+                    error.status = status;
+                    error.message = status == LUCID_ERR_LIMIT_STACK
+                                        ? "maximum call stack depth exceeded"
+                                        : "instance memory limit exceeded";
+                    fill_trace(context, execution, error);
+                    return status;
+                }
                 break;
             }
             case Op::Assert:

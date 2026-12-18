@@ -662,6 +662,13 @@ namespace lucid
                     advance();
                     return parse_postfix(make_expr(ExprKind::NoneLiteral, token));
                 }
+                if (token.kind == TokenKind::KwSuper)
+                {
+                    advance();
+                    auto expr = make_expr(ExprKind::Name, token);
+                    expr->text = "super";
+                    return parse_postfix(std::move(expr));
+                }
                 if (token.kind == TokenKind::Identifier)
                 {
                     advance();
@@ -799,6 +806,14 @@ namespace lucid
                             param.name = name.text;
                             param.line = name.line;
                             param.column = name.column;
+                        }
+                        if (match(TokenKind::Assign))
+                        {
+                            param.default_value = parse_expr();
+                            if (!param.default_value)
+                            {
+                                return false;
+                            }
                         }
                         params.push_back(std::move(param));
                         if (match(TokenKind::Comma))
@@ -1256,7 +1271,8 @@ namespace lucid
                 {
                     return nullptr;
                 }
-                if (expr->kind == ExprKind::Index && match(TokenKind::Assign))
+                if ((expr->kind == ExprKind::Index || expr->kind == ExprKind::Member) &&
+                    match(TokenKind::Assign))
                 {
                     auto stmt = std::make_unique<Stmt>();
                     stmt->kind = StmtKind::Assign;
@@ -1392,6 +1408,7 @@ namespace lucid
                     token.kind == TokenKind::FloatLiteral ||
                     token.kind == TokenKind::StringLiteral ||
                     token.kind == TokenKind::KwTrue || token.kind == TokenKind::KwFalse ||
+                    token.kind == TokenKind::KwSuper ||
                     token.kind == TokenKind::Minus || token.kind == TokenKind::KwNot ||
                     token.kind == TokenKind::Hash)
                 {
@@ -1549,6 +1566,121 @@ namespace lucid
                     return nullptr;
                 }
                 stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                return stmt;
+            }
+
+            StmtPtr parse_class(const Token &start_token, bool exported)
+            {
+                if (!check(TokenKind::Identifier))
+                {
+                    fail("expected a class name");
+                    return nullptr;
+                }
+                const Token &name = advance();
+                auto stmt = std::make_unique<Stmt>();
+                stmt->kind = StmtKind::ClassDef;
+                stmt->line = start_token.line;
+                stmt->column = start_token.column;
+                stmt->start = static_cast<std::uint32_t>(start_token.start);
+                stmt->name = name.text;
+                stmt->exported = exported;
+                if (match(TokenKind::LParen))
+                {
+                    if (!check(TokenKind::Identifier))
+                    {
+                        fail("expected a base class name");
+                        return nullptr;
+                    }
+                    stmt->type_name = advance().text;
+                    if (!expect(TokenKind::RParen, "')'"))
+                    {
+                        return nullptr;
+                    }
+                }
+                if (!expect_newline())
+                {
+                    return nullptr;
+                }
+                skip_layout();
+                while (!check(TokenKind::KwEnd) && !check(TokenKind::EndOfFile))
+                {
+                    std::string type_name;
+                    if (!parse_type(type_name))
+                    {
+                        return nullptr;
+                    }
+                    if (!check(TokenKind::Identifier))
+                    {
+                        fail("expected a field or method name");
+                        return nullptr;
+                    }
+                    const Token &member = advance();
+                    if (check(TokenKind::LParen))
+                    {
+                        auto method = std::make_unique<Stmt>();
+                        method->kind = StmtKind::FunctionDef;
+                        method->line = member.line;
+                        method->column = member.column;
+                        method->start = static_cast<std::uint32_t>(member.start);
+                        method->name = member.text;
+                        method->type_name = type_name;
+                        method->has_type = true;
+                        if (!parse_params(method->params))
+                        {
+                            return nullptr;
+                        }
+                        if (!expect_newline())
+                        {
+                            return nullptr;
+                        }
+                        if (!parse_body_until_end(method->body))
+                        {
+                            return nullptr;
+                        }
+                        if (!expect(TokenKind::KwEnd, "'end'"))
+                        {
+                            return nullptr;
+                        }
+                        method->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        stmt->body.push_back(std::move(method));
+                    }
+                    else
+                    {
+                        auto field = std::make_unique<Stmt>();
+                        field->kind = StmtKind::State;
+                        field->line = member.line;
+                        field->column = member.column;
+                        field->start = static_cast<std::uint32_t>(member.start);
+                        field->name = member.text;
+                        field->type_name = type_name;
+                        field->has_type = true;
+                        if (!expect(TokenKind::Assign, "'='"))
+                        {
+                            return nullptr;
+                        }
+                        field->expr = parse_expr();
+                        if (!field->expr)
+                        {
+                            return nullptr;
+                        }
+                        if (!expect_newline())
+                        {
+                            return nullptr;
+                        }
+                        field->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                        stmt->body.push_back(std::move(field));
+                    }
+                    skip_layout();
+                }
+                if (!expect(TokenKind::KwEnd, "'end'"))
+                {
+                    return nullptr;
+                }
+                stmt->end = static_cast<std::uint32_t>(tokens[index - 1].end);
+                if (check(TokenKind::Newline))
+                {
+                    advance();
+                }
                 return stmt;
             }
 
@@ -1747,6 +1879,11 @@ namespace lucid
                             const Token &struct_token = advance();
                             stmt = parse_struct(struct_token, true);
                         }
+                        else if (check(TokenKind::KwClass))
+                        {
+                            const Token &class_token = advance();
+                            stmt = parse_class(class_token, true);
+                        }
                         else if (check(TokenKind::KwEnum))
                         {
                             const Token &enum_token = advance();
@@ -1767,6 +1904,18 @@ namespace lucid
                     if (token.kind == TokenKind::KwDef)
                     {
                         StmtPtr stmt = parse_legacy_function(false, false, token);
+                        if (!stmt)
+                        {
+                            return false;
+                        }
+                        module.items.push_back(std::move(stmt));
+                        skip_layout();
+                        continue;
+                    }
+                    if (token.kind == TokenKind::KwClass)
+                    {
+                        advance();
+                        StmtPtr stmt = parse_class(token, false);
                         if (!stmt)
                         {
                             return false;

@@ -251,6 +251,14 @@ namespace lucid
             return "StringLen";
         case Op::StringGet:
             return "StringGet";
+        case Op::NewObject:
+            return "NewObject";
+        case Op::GetObjectField:
+            return "GetObjectField";
+        case Op::SetObjectField:
+            return "SetObjectField";
+        case Op::CallMethod:
+            return "CallMethod";
         }
         return "<invalid>";
     }
@@ -298,6 +306,10 @@ namespace lucid
         case Op::MapKeyAt:
         case Op::MapValueAt:
         case Op::Assert:
+        case Op::NewObject:
+        case Op::GetObjectField:
+        case Op::SetObjectField:
+        case Op::CallMethod:
             return true;
         default:
             return false;
@@ -545,6 +557,7 @@ namespace lucid
             }
             case TypeForm::Struct:
             case TypeForm::Enum:
+            case TypeForm::Class:
                 return desc.name.empty() ? std::string("<unnamed>") : desc.name;
             case TypeForm::Array:
                 if (desc.children.size() != 1)
@@ -576,6 +589,8 @@ namespace lucid
             case TypeForm::Struct:
             case TypeForm::Enum:
                 return true;
+            case TypeForm::Class:
+                return false;
             case TypeForm::Optional:
                 return desc.children.size() == 1 &&
                        serializable_rec(module, desc.children[0], depth + 1);
@@ -625,6 +640,34 @@ namespace lucid
     bool is_serializable_type(const Module &module, TypeId id)
     {
         return serializable_rec(module, id, 0);
+    }
+
+    bool is_class_type(const Module &module, TypeId id)
+    {
+        return type_index_valid(module, id) && module.types[id.value].form == TypeForm::Class;
+    }
+
+    bool is_subclass(const Module &module, TypeId actual, TypeId expected)
+    {
+        if (!is_class_type(module, actual) || !is_class_type(module, expected))
+        {
+            return false;
+        }
+        TypeId cursor = actual;
+        for (int guard = 0; guard < 64; ++guard)
+        {
+            if (cursor == expected)
+            {
+                return true;
+            }
+            std::uint16_t base = module.types[cursor.value].base;
+            if (base == 0xFFFF || !type_index_valid(module, TypeId{base}))
+            {
+                return false;
+            }
+            cursor = TypeId{base};
+        }
+        return false;
     }
 
 } // namespace lucid

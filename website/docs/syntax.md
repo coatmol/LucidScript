@@ -56,6 +56,8 @@ Conditions are `Bool`. `and`, `or`, and `not` operate only on `Bool`, and `and` 
 
 `assert condition` traps when the condition is false. An optional message is a string: `assert ready, "not ready"`. The condition must be `Bool`.
 
+`class Name` and `class Name(Base)` declare a class. The body is fields (`Type name = constant`) and methods (`Type name(...)` ... `end`). `self` is the receiver. `super().init(...)` and `super().method(...)` are the base initializer and a base method. A trailing parameter default is a constant: `Int start = 0`.
+
 ## Expressions
 
 Integer, float, string, and `true` / `false` / `None` literals. `//` and `%` are integer division and remainder with floor semantics. `/` requires floats. Arithmetic on `Int` traps on overflow, division by zero, and `INT64_MIN // -1`.

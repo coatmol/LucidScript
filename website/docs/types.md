@@ -51,6 +51,39 @@ Map<String, Int>
 
 ## What can cross the host boundary
 
-Primitives and structs can be export or extern parameter and return types. Enums, optionals, tuples, results, arrays, and maps cannot. An internal function may still return them; the host calls only exports.
+Primitives and structs can be export or extern parameter and return types. Enums, optionals, tuples, results, arrays, maps, and classes cannot. An internal function may still return them; the host calls only exports.
 
-Structs, enums, optionals, tuples, arrays, and maps are serializable when every element they contain is serializable. `Result` state is not serializable.
+Structs, enums, optionals, tuples, arrays, and maps are serializable when every element they contain is serializable. `Result` state is not serializable. Class values are not serializable and cannot be stored in module state.
+
+## Classes
+
+```
+class Counter
+    Int value = 0
+    Int step = 1
+
+    Void init(Int start = 0)
+        self.value = start
+    end
+
+    Int bump()
+        self.value = self.value + self.step
+        return self.value
+    end
+end
+
+class NamedCounter(Counter)
+    String name = ""
+
+    Void init(String name, Int start = 0)
+        super().init(start)
+        self.name = name
+    end
+
+    Int bump()
+        return super().bump()
+    end
+end
+```
+
+A class has a single base class or none. Fields have constant defaults and are installed before `init`. Fields are visible only to methods of that class and its subclasses. `init` returns `Void`. A subclass `init` calls `super().init(...)` before it uses `self`. A subclass with no `init` uses the base initializer. `super().method(...)` calls the base method. Other calls dispatch through the instance's class. An override keeps the same parameter types and return type. `init` is not called as a value. A subclass value may be stored where the base class is expected. Instances are references. Unreachable instances, including cycles, are collected when an allocation does not fit.

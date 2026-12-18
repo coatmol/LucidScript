@@ -211,6 +211,7 @@ namespace
     void test_abi_manifest_snapshot();
     void test_collections();
     void test_iteration_assert_snapshots();
+    void test_classes();
 
 } // namespace
 
@@ -294,6 +295,7 @@ int main()
     test_abi_manifest_snapshot();
     test_collections();
     test_iteration_assert_snapshots();
+    test_classes();
     std::printf("value_tests passed\n");
     return 0;
 }
@@ -1169,5 +1171,201 @@ namespace
         CHECK(lucid_instance_destroy(runtime, instance, nullptr) == LUCID_OK);
         CHECK(lucid_module_release(runtime, loaded, nullptr) == LUCID_OK);
         lucid_runtime_destroy(runtime);
+    }
+
+    void test_classes()
+    {
+        lucid::Diagnostic early = test::compile_fail(
+            "class Counter\n"
+            "    Int value = 0\n"
+            "    Void init(Int start = 0)\n"
+            "        self.value = start\n"
+            "    end\n"
+            "end\n"
+            "class Child(Counter)\n"
+            "    Void init()\n"
+            "        self.value = 1\n"
+            "        super().init(0)\n"
+            "    end\n"
+            "end\n");
+        CHECK(early.message.find("before using self") != std::string::npos);
+        lucid::Diagnostic missing = test::compile_fail(
+            "class Counter\n"
+            "    Int value = 0\n"
+            "    Void init(Int start = 0)\n"
+            "        self.value = start\n"
+            "    end\n"
+            "end\n"
+            "class Child(Counter)\n"
+            "    Void init()\n"
+            "        pass\n"
+            "    end\n"
+            "end\n");
+        CHECK(missing.message.find("super().init") != std::string::npos);
+        lucid::Diagnostic signature = test::compile_fail(
+            "class Counter\n"
+            "    Int value = 0\n"
+            "    Int bump()\n"
+            "        return self.value\n"
+            "    end\n"
+            "end\n"
+            "class Child(Counter)\n"
+            "    Int bump(Int extra)\n"
+            "        return extra\n"
+            "    end\n"
+            "end\n");
+        CHECK(signature.message.find("signature") != std::string::npos);
+        lucid::Diagnostic priv = test::compile_fail(
+            "class Counter\n"
+            "    Int value = 0\n"
+            "end\n"
+            "Int peek()\n"
+            "    Counter c = Counter()\n"
+            "    return c.value\n"
+            "end\n");
+        CHECK(priv.message.find("private") != std::string::npos);
+
+        std::string fields;
+        for (int i = 0; i < 24; ++i)
+        {
+            fields += "    Int f" + std::to_string(i) + " = 0\n";
+        }
+        lucid::Module module = test::compile_ok(
+            "class Counter\n"
+            "    Int value = 0\n"
+            "    Int step = 1\n"
+            "    Void init(Int start = 0)\n"
+            "        self.value = start\n"
+            "    end\n"
+            "    Int bump()\n"
+            "        self.value = self.value + self.step\n"
+            "        return self.value\n"
+            "    end\n"
+            "end\n"
+            "class NamedCounter(Counter)\n"
+            "    String name = \"\"\n"
+            "    Void init(String name, Int start = 0)\n"
+            "        super().init(start)\n"
+            "        self.name = name\n"
+            "    end\n"
+            "    Int bump()\n"
+            "        return super().bump() + 100\n"
+            "    end\n"
+            "    String label()\n"
+            "        return self.name\n"
+            "    end\n"
+            "end\n"
+            "class Plain(Counter)\n"
+            "end\n"
+            "export Int Bump()\n"
+            "    Counter c = Counter()\n"
+            "    return c.bump() + c.bump()\n"
+            "end\n"
+            "export Int Started()\n"
+            "    Counter c = Counter(4)\n"
+            "    return c.bump()\n"
+            "end\n"
+            "export Int Named()\n"
+            "    NamedCounter c = NamedCounter(\"ada\", 4)\n"
+            "    return c.bump()\n"
+            "end\n"
+            "export Int Dynamic()\n"
+            "    Counter c = NamedCounter(\"ada\", 1)\n"
+            "    return c.bump()\n"
+            "end\n"
+            "export Int Inherited()\n"
+            "    Plain c = Plain(5)\n"
+            "    return c.bump()\n"
+            "end\n"
+            "export String Label()\n"
+            "    NamedCounter c = NamedCounter(\"ada\")\n"
+            "    return c.label()\n"
+            "end\n"
+            "class Node\n" +
+            fields +
+            "    Node? next = None\n"
+            "    Void link(Node other)\n"
+            "        self.next = Some(other)\n"
+            "    end\n"
+            "end\n"
+            "Void make()\n"
+            "    Node a = Node()\n"
+            "    Node b = Node()\n"
+            "    a.link(b)\n"
+            "    b.link(a)\n"
+            "end\n"
+            "export Int Collect()\n"
+            "    make()\n"
+            "    Node c = Node()\n"
+            "    return 1\n"
+            "end\n"
+            "export Int Hold()\n"
+            "    Node a = Node()\n"
+            "    Node b = Node()\n"
+            "    a.link(b)\n"
+            "    b.link(a)\n"
+            "    Node c = Node()\n"
+            "    return 1\n"
+            "end\n");
+        std::string verify_error;
+        CHECK(lucid::verify_module(module, lucid::ModuleLimits{}, verify_error));
+        auto run_int = [&](const char *name, std::uint64_t limit) {
+            lucid::VmContext context;
+            context.module = &module;
+            context.max_stack_depth = 8;
+            context.memory_limit = limit;
+            lucid::VmExecution execution;
+            lucid::VmError error;
+            lucid_status started =
+                lucid::vm_start(context, test::find_function(module, name), {}, execution, error);
+            if (started != LUCID_OK)
+            {
+                return started;
+            }
+            return lucid::vm_run(context, execution, 1000000, error);
+        };
+        CHECK(run_int("Bump", 1u << 20) == LUCID_OK);
+        lucid::VmContext context;
+        context.module = &module;
+        context.max_stack_depth = 8;
+        context.memory_limit = 1u << 20;
+        auto call = [&](const char *name) {
+            lucid::VmExecution execution;
+            lucid::VmError error;
+            CHECK(lucid::vm_start(context, test::find_function(module, name), {}, execution,
+                                  error) == LUCID_OK);
+            CHECK(lucid::vm_run(context, execution, 1000000, error) == LUCID_OK);
+            return execution.result;
+        };
+        CHECK_EQ(call("Bump").integer, 3);
+        CHECK_EQ(call("Started").integer, 5);
+        CHECK_EQ(call("Named").integer, 105);
+        CHECK_EQ(call("Dynamic").integer, 102);
+        CHECK_EQ(call("Inherited").integer, 6);
+        CHECK(call("Label").string == "ada");
+
+        auto frame_bytes = [](const lucid::Function &fn) {
+            return 64 + static_cast<std::uint64_t>(fn.locals.size()) * sizeof(lucid::Value) +
+                   8 * sizeof(lucid::Value);
+        };
+        const lucid::Function &collect = module.functions[test::find_function(module, "Collect")];
+        const lucid::Function &make = module.functions[test::find_function(module, "make")];
+        const lucid::Function &link = module.functions[test::find_function(module, "Node.link")];
+        const lucid::Function &hold = module.functions[test::find_function(module, "Hold")];
+        std::size_t node_fields = 0;
+        for (const lucid::ModuleType &desc : module.types)
+        {
+            if (desc.form == lucid::TypeForm::Class && desc.name == "Node")
+            {
+                node_fields = desc.fields.size();
+            }
+        }
+        std::uint64_t object_bytes = lucid::class_object_bytes(node_fields);
+        std::uint64_t some_bytes = sizeof(lucid::Value);
+        CHECK(frame_bytes(make) + frame_bytes(link) + some_bytes < object_bytes);
+        std::uint64_t collect_limit = frame_bytes(collect) + 3 * object_bytes - 1;
+        CHECK(run_int("Collect", collect_limit) == LUCID_OK);
+        std::uint64_t hold_limit = frame_bytes(hold) + 3 * object_bytes - 1;
+        CHECK(run_int("Hold", hold_limit) == LUCID_ERR_LIMIT_MEMORY);
     }
 }

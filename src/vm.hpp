@@ -104,6 +104,22 @@ namespace lucid
         std::uint64_t charged = 0;
     };
 
+    struct GcObject
+    {
+        TypeId type = kTypeNone;
+        std::vector<Value> fields;
+        bool live = false;
+        bool marked = false;
+        std::uint64_t bytes = 0;
+    };
+
+    struct GcHeap
+    {
+        std::vector<GcObject> objects;
+        std::vector<std::uint32_t> free_ids;
+        std::uint64_t used = 0;
+    };
+
     struct VmExecution
     {
         std::vector<Frame> frames;
@@ -111,6 +127,7 @@ namespace lucid
         bool done = false;
         MemoryBudget budget;
         std::uint64_t string_charges = 0;
+        GcHeap heap;
 
         bool charge_string(std::uint64_t bytes)
         {
@@ -139,5 +156,10 @@ namespace lucid
 
     lucid_status vm_run(const VmContext &context, VmExecution &execution, std::uint64_t fuel,
                         VmError &error);
+
+    inline std::uint64_t class_object_bytes(std::size_t field_count)
+    {
+        return 32 + static_cast<std::uint64_t>(field_count) * sizeof(Value);
+    }
 
 } // namespace lucid

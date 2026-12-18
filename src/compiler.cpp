@@ -26,6 +26,8 @@ namespace lucid
         {
             std::uint32_t index = 0;
             FunctionSig sig;
+            std::vector<char> has_default;
+            std::vector<std::uint32_t> default_const;
         };
 
         struct ImportInfo
@@ -60,6 +62,24 @@ namespace lucid
             std::unordered_map<std::string, TypeId> result_types;
             std::unordered_map<std::string, TypeId> array_types;
             std::unordered_map<std::string, TypeId> map_types;
+
+            struct ClassInfo
+            {
+                TypeId type = TypeKind::None;
+                std::uint32_t init_function = 0xFFFFFFFFu;
+            };
+            std::unordered_map<std::string, ClassInfo> classes;
+
+            struct MethodMeta
+            {
+                TypeId class_type = TypeKind::None;
+                bool is_init = false;
+                bool needs_super = false;
+            };
+            std::unordered_map<std::uint32_t, MethodMeta> method_meta;
+            bool in_method = false;
+            TypeId method_class = TypeKind::None;
+            bool self_ready = true;
 
             struct NarrowInfo
             {
@@ -864,12 +884,298 @@ namespace lucid
                 {
                     return true;
                 }
+                if (is_subclass(module, actual, expected))
+                {
+                    return true;
+                }
                 if (expected == TypeKind::Float && actual == TypeKind::Int && is_int_literal(expr))
                 {
                     return true;
                 }
                 return error_expr(expr, "expected " + format_type(expected) +
                                             " but expression has type " + format_type(actual));
+            }
+
+            bool class_field(TypeId type, const std::string &name, std::uint16_t &slot,
+                             TypeId &field_type, TypeId &declaring)
+            {
+                if (!is_class_type(module, type))
+                {
+                    return false;
+                }
+                const ModuleType &desc = module.types[type.value];
+                for (std::size_t i = 0; i < desc.fields.size(); ++i)
+                {
+                    if (desc.fields[i].name == name)
+                    {
+                        slot = static_cast<std::uint16_t>(i);
+                        field_type = desc.fields[i].type;
+                        declaring = type;
+                        TypeId cursor = type;
+                        while (is_class_type(module, cursor))
+                        {
+                            const ModuleType &current_desc = module.types[cursor.value];
+                            std::size_t inherited = current_desc.base == 0xFFFF
+                                                        ? 0
+                                                        : module.types[current_desc.base].fields.size();
+                            if (i >= inherited)
+                            {
+                                declaring = cursor;
+                                break;
+                            }
+                            cursor = TypeId{current_desc.base};
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            bool can_access_field(TypeId declaring)
+            {
+                return in_method && is_subclass(module, method_class, declaring);
+            }
+
+            int method_slot(TypeId type, const std::string &name)
+            {
+                if (!is_class_type(module, type))
+                {
+                    return -1;
+                }
+                const ModuleType &desc = module.types[type.value];
+                for (std::size_t i = 0; i < desc.members.size(); ++i)
+                {
+                    if (desc.members[i] == name)
+                    {
+                        return static_cast<int>(i);
+                    }
+                }
+                return -1;
+            }
+
+            bool type_contains_class(TypeId type, int depth = 0)
+            {
+                if (!type_index_valid(module, type) || depth > 32)
+                {
+                    return false;
+                }
+                const ModuleType &desc = module.types[type.value];
+                if (desc.form == TypeForm::Class)
+                {
+                    return true;
+                }
+                for (TypeId child : desc.children)
+                {
+                    if (type_contains_class(child, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+                if (desc.form == TypeForm::Struct)
+                {
+                    for (const StructFieldDesc &field : desc.fields)
+                    {
+                        if (type_contains_class(field.type, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            TypeId infer_method_call(const Expr &expr, const Expr &member, TypeId receiver)
+            {
+                bool is_super = member.children.size() == 1 &&
+                                member.children[0]->kind == ExprKind::Call &&
+                                member.children[0]->text == "super";
+                if (member.text == "init" && !is_super)
+                {
+                    error_expr(expr, "init cannot be called directly");
+                    return TypeKind::None;
+                }
+                int slot = method_slot(receiver, member.text);
+                if (slot < 0)
+                {
+                    error_expr(expr, "class '" + module.types[receiver.value].name +
+                                         "' has no method '" + member.text + "'");
+                    return TypeKind::None;
+                }
+                const Function &method =
+                    module.functions[module.types[receiver.value].methods[static_cast<std::size_t>(slot)]];
+                const FunctionSig &sig = method.signature;
+                std::size_t user = sig.params.size() - 1;
+                std::size_t argc = expr.children.size() - 1;
+                if (argc > user)
+                {
+                    error_expr(expr, "method '" + member.text + "' expects " + std::to_string(user) +
+                                         " arguments");
+                    return TypeKind::None;
+                }
+                auto info = functions.find(method.name);
+                for (std::size_t i = 0; i < user; ++i)
+                {
+                    bool provided = i < argc;
+                    if (!provided)
+                    {
+                        if (info == functions.end() || info->second.has_default.size() <= i + 1 ||
+                            !info->second.has_default[i + 1])
+                        {
+                            error_expr(expr, "method '" + member.text + "' expects " +
+                                                 std::to_string(user) + " arguments");
+                            return TypeKind::None;
+                        }
+                        continue;
+                    }
+                    TypeId actual = infer_expr(*expr.children[i + 1], true, sig.params[i + 1]);
+                    if (failed || !check_assignable(actual, sig.params[i + 1], *expr.children[i + 1]))
+                    {
+                        return TypeKind::None;
+                    }
+                }
+                if (is_super && member.text == "init")
+                {
+                    self_ready = true;
+                }
+                else if (is_super && !self_ready)
+                {
+                    error_expr(expr, "init must call super().init before using self");
+                    return TypeKind::None;
+                }
+                return sig.ret;
+            }
+
+            bool bind_user_args(const Function &method, const Expr &expr,
+                                const std::vector<Expr *> &args, bool emit_code)
+            {
+                const FunctionSig &sig = method.signature;
+                if (sig.params.empty())
+                {
+                    error_expr(expr, "method is missing its receiver");
+                    return false;
+                }
+                std::size_t user = sig.params.size() - 1;
+                if (args.size() > user)
+                {
+                    error_expr(expr, "too many arguments");
+                    return false;
+                }
+                auto info = functions.find(method.name);
+                for (std::size_t i = 0; i < user; ++i)
+                {
+                    if (i < args.size())
+                    {
+                        Expr &arg = *args[i];
+                        if (emit_code)
+                        {
+                            compile_expr(arg, true, sig.params[i + 1]);
+                        }
+                        else
+                        {
+                            TypeId actual = infer_expr(arg, true, sig.params[i + 1]);
+                            if (failed || !check_assignable(actual, sig.params[i + 1], arg))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    else if (info == functions.end() || info->second.has_default.size() <= i + 1 ||
+                             !info->second.has_default[i + 1])
+                    {
+                        error_expr(expr, "missing argument");
+                        return false;
+                    }
+                    else if (emit_code)
+                    {
+                        emit(Op::PushConst, 0, 0, info->second.default_const[i + 1], expr.line,
+                             expr.column);
+                    }
+                }
+                return !failed;
+            }
+
+            std::vector<Expr *> call_args(Expr &expr, bool skip_first)
+            {
+                std::vector<Expr *> args;
+                for (std::size_t i = skip_first ? 1 : 0; i < expr.children.size(); ++i)
+                {
+                    args.push_back(expr.children[i].get());
+                }
+                return args;
+            }
+
+            TypeId infer_class_constructor(const Expr &expr, const ClassInfo &info)
+            {
+                if (info.init_function == 0xFFFFFFFFu)
+                {
+                    if (!expr.children.empty())
+                    {
+                        error_expr(expr, "class '" + module.types[info.type.value].name +
+                                             "' takes no constructor arguments");
+                        return TypeKind::None;
+                    }
+                    return info.type;
+                }
+                const Function &method = module.functions[info.init_function];
+                Expr &mutable_expr = const_cast<Expr &>(expr);
+                if (!bind_user_args(method, expr, call_args(mutable_expr, false), false))
+                {
+                    return TypeKind::None;
+                }
+                return info.type;
+            }
+
+            void compile_class_constructor(Expr &expr, const ClassInfo &info)
+            {
+                emit(Op::NewObject, 0, 0, info.type.value, expr.line, expr.column);
+                if (info.init_function == 0xFFFFFFFFu)
+                {
+                    return;
+                }
+                emit(Op::Dup, 0, 0, 0, expr.line, expr.column);
+                const Function &method = module.functions[info.init_function];
+                if (!bind_user_args(method, expr, call_args(expr, false), true))
+                {
+                    return;
+                }
+                emit(Op::Call, 0, 0, info.init_function, expr.line, expr.column);
+                emit(Op::Pop, 0, 0, 0, expr.line, expr.column);
+            }
+
+            void compile_method_call(Expr &expr, const Expr &member, TypeId receiver)
+            {
+                bool is_super = member.children.size() == 1 &&
+                                member.children[0]->kind == ExprKind::Call &&
+                                member.children[0]->text == "super";
+                int slot = method_slot(receiver, member.text);
+                if (slot < 0)
+                {
+                    return;
+                }
+                const ModuleType &desc = module.types[receiver.value];
+                const Function &method = module.functions[desc.methods[static_cast<std::size_t>(slot)]];
+                if (is_super)
+                {
+                    emit(Op::LoadLocal, 0, 0, 0, expr.line, expr.column);
+                }
+                else
+                {
+                    compile_expr(*member.children[0], true, receiver);
+                }
+                if (!bind_user_args(method, expr, call_args(expr, true), true))
+                {
+                    return;
+                }
+                if (is_super)
+                {
+                    emit(Op::Call, 0, 0, desc.methods[static_cast<std::size_t>(slot)], expr.line,
+                         expr.column);
+                }
+                else
+                {
+                    emit(Op::CallMethod, 0, static_cast<std::uint16_t>(receiver.value),
+                         static_cast<std::uint32_t>(slot), expr.line, expr.column);
+                }
             }
 
             bool struct_constructor(const Expr &expr, TypeId &out)
@@ -1013,6 +1319,23 @@ namespace lucid
                     }
                     return field_type;
                 }
+                if (is_class_type(module, base_type))
+                {
+                    std::uint16_t slot = 0;
+                    TypeId declaring = TypeKind::None;
+                    if (!class_field(base_type, expr.text, slot, field_type, declaring))
+                    {
+                        error_expr(expr, "class '" + module.types[base_type.value].name +
+                                             "' has no field '" + expr.text + "'");
+                        return TypeKind::None;
+                    }
+                    if (!can_access_field(declaring))
+                    {
+                        error_expr(expr, "field '" + expr.text + "' is private");
+                        return TypeKind::None;
+                    }
+                    return field_type;
+                }
                 error_expr(expr, "member access is not available for this type yet");
                 return TypeKind::None;
             }
@@ -1034,6 +1357,17 @@ namespace lucid
                 TypeId base_type = infer_expr(base);
                 std::uint16_t index = 0;
                 TypeId field_type = TypeKind::None;
+                if (is_class_type(module, base_type))
+                {
+                    TypeId declaring = TypeKind::None;
+                    if (!class_field(base_type, expr.text, index, field_type, declaring))
+                    {
+                        return;
+                    }
+                    compile_expr(base, true, base_type);
+                    emit(Op::GetObjectField, 0, index, base_type.value, expr.line, expr.column);
+                    return;
+                }
                 if (!struct_field(base_type, expr.text, index, field_type))
                 {
                     return;
@@ -1520,10 +1854,28 @@ namespace lucid
                         expr.children[0]->kind == ExprKind::Member)
                     {
                         const Expr &member = *expr.children[0];
-                        TypeId receiver = infer_expr(*member.children[0]);
-                        if (failed)
+                        bool is_super = member.children.size() == 1 &&
+                                        member.children[0]->kind == ExprKind::Call &&
+                                        member.children[0]->text == "super" &&
+                                        member.children[0]->children.empty();
+                        TypeId receiver = TypeKind::None;
+                        if (is_super)
                         {
-                            return TypeKind::None;
+                            if (!in_method || !is_class_type(module, method_class) ||
+                                module.types[method_class.value].base == 0xFFFF)
+                            {
+                                error_expr(expr, "super() is only valid in a subclass method");
+                                return TypeKind::None;
+                            }
+                            receiver = TypeId{module.types[method_class.value].base};
+                        }
+                        else
+                        {
+                            receiver = infer_expr(*member.children[0]);
+                            if (failed)
+                            {
+                                return TypeKind::None;
+                            }
                         }
                         if (member.text == "len" && expr.children.size() == 1 &&
                             (is_array_type(receiver) || is_map_type(receiver) ||
@@ -1557,6 +1909,12 @@ namespace lucid
                             }
                             return optional;
                         }
+                        if (is_class_type(module, receiver) ||
+                            (member.children[0]->kind == ExprKind::Call &&
+                             member.children[0]->text == "super"))
+                        {
+                            return infer_method_call(expr, member, receiver);
+                        }
                         error_expr(expr, "unknown collection method '" + member.text + "'");
                         return TypeKind::None;
                     }
@@ -1576,6 +1934,11 @@ namespace lucid
                     if (expr.text == "Some" || expr.text == "Ok" || expr.text == "Err")
                     {
                         return infer_constructor(expr, has_expected, expected);
+                    }
+                    auto class_it = classes.find(expr.text);
+                    if (class_it != classes.end())
+                    {
+                        return infer_class_constructor(expr, class_it->second);
                     }
                     TypeId constructed = TypeKind::None;
                     if (struct_constructor(expr, constructed))
@@ -1618,12 +1981,22 @@ namespace lucid
                         }
                         return iit->second.sig.ret;
                     }
-                    if (expr.children.size() != fit->second.sig.params.size())
+                    if (expr.children.size() > fit->second.sig.params.size())
                     {
                         error_expr(expr, "function '" + expr.text + "' expects " +
                                              std::to_string(fit->second.sig.params.size()) +
                                              " arguments");
                         return TypeKind::None;
+                    }
+                    for (std::size_t i = expr.children.size(); i < fit->second.sig.params.size(); ++i)
+                    {
+                        if (fit->second.has_default.size() <= i || !fit->second.has_default[i])
+                        {
+                            error_expr(expr, "function '" + expr.text + "' expects " +
+                                                 std::to_string(fit->second.sig.params.size()) +
+                                                 " arguments");
+                            return TypeKind::None;
+                        }
                     }
                     for (std::size_t i = 0; i < expr.children.size(); ++i)
                     {
@@ -1662,7 +2035,7 @@ namespace lucid
                 {
                     return;
                 }
-                if (has_expected && actual != expected)
+                if (has_expected && actual != expected && !is_subclass(module, actual, expected))
                 {
                     if (expected == TypeKind::Float && actual == TypeKind::Int &&
                         is_int_literal(expr))
@@ -1829,6 +2202,11 @@ namespace lucid
                     }
                     if (is_local)
                     {
+                        if (expr.text == "self" && in_method && !self_ready)
+                        {
+                            error_expr(expr, "init must call super().init before using self");
+                            return;
+                        }
                         emit(Op::LoadLocal, 0, static_cast<std::uint16_t>(local_slot), 0,
                              expr.line, expr.column);
                         auto narrow = narrowed.find(expr.text);
@@ -2061,8 +2439,24 @@ namespace lucid
                         expr.children[0]->kind == ExprKind::Member)
                     {
                         const Expr &member = *expr.children[0];
-                        TypeId receiver = infer_expr(*member.children[0]);
-                        compile_expr(*member.children[0], true, receiver);
+                        bool is_super = member.children.size() == 1 &&
+                                        member.children[0]->kind == ExprKind::Call &&
+                                        member.children[0]->text == "super" &&
+                                        member.children[0]->children.empty();
+                        TypeId receiver = TypeKind::None;
+                        if (is_super)
+                        {
+                            receiver = TypeId{module.types[method_class.value].base};
+                        }
+                        else
+                        {
+                            receiver = infer_expr(*member.children[0]);
+                            if (!(is_class_type(module, receiver) && member.text != "len" &&
+                                  member.text != "push" && member.text != "get"))
+                            {
+                                compile_expr(*member.children[0], true, receiver);
+                            }
+                        }
                         if (member.text == "len")
                         {
                             if (receiver == TypeKind::String)
@@ -2093,6 +2487,20 @@ namespace lucid
                                  receiver.value, expr.line, expr.column);
                             return;
                         }
+                        if (is_class_type(module, receiver) ||
+                            (member.children.size() == 1 &&
+                             member.children[0]->kind == ExprKind::Call &&
+                             member.children[0]->text == "super"))
+                        {
+                            TypeId static_receiver = receiver;
+                            if (member.children[0]->kind == ExprKind::Call &&
+                                member.children[0]->text == "super")
+                            {
+                                static_receiver = TypeId{module.types[method_class.value].base};
+                            }
+                            compile_method_call(expr, member, static_receiver);
+                            return;
+                        }
                         return;
                     }
                     if (expr.text == "Array" && has_expected && is_array_type(expected))
@@ -2120,6 +2528,12 @@ namespace lucid
                              expr.line, expr.column);
                         return;
                     }
+                    auto class_it = classes.find(expr.text);
+                    if (class_it != classes.end())
+                    {
+                        compile_class_constructor(expr, class_it->second);
+                        return;
+                    }
                     TypeId constructed = TypeKind::None;
                     if (struct_constructor(expr, constructed))
                     {
@@ -2138,6 +2552,11 @@ namespace lucid
                         for (std::size_t i = 0; i < expr.children.size(); ++i)
                         {
                             compile_expr(*expr.children[i], true, sig.params[i]);
+                        }
+                        for (std::size_t i = expr.children.size(); i < sig.params.size(); ++i)
+                        {
+                            emit(Op::PushConst, 0, 0, fit->second.default_const[i], expr.line,
+                                 expr.column);
                         }
                         emit(Op::Call, 0, 0, fit->second.index, expr.line, expr.column);
                         return;
@@ -2264,6 +2683,29 @@ namespace lucid
                 }
                 case StmtKind::Assign:
                 {
+                    if (stmt.target && stmt.target->kind == ExprKind::Member)
+                    {
+                        TypeId base = infer_expr(*stmt.target->children[0]);
+                        if (failed || !is_class_type(module, base))
+                        {
+                            return error_stmt(stmt, "field assignment requires a class instance");
+                        }
+                        std::uint16_t slot = 0;
+                        TypeId field_type = TypeKind::None;
+                        TypeId declaring = TypeKind::None;
+                        if (!class_field(base, stmt.target->text, slot, field_type, declaring))
+                        {
+                            return error_stmt(stmt, "class has no field '" + stmt.target->text + "'");
+                        }
+                        if (!can_access_field(declaring))
+                        {
+                            return error_stmt(stmt, "field '" + stmt.target->text + "' is private");
+                        }
+                        compile_expr(*stmt.target->children[0], true, base);
+                        compile_expr(*stmt.expr, true, field_type);
+                        emit(Op::SetObjectField, 0, slot, base.value, stmt.line, stmt.column);
+                        return true;
+                    }
                     if (stmt.target && stmt.target->kind == ExprKind::Index)
                     {
                         TypeId base = infer_expr(*stmt.target->children[0]);
@@ -2460,13 +2902,16 @@ namespace lucid
                     std::uint32_t jump_false =
                         emit(Op::JumpIfFalse, 0, 0, 0, stmt.line, stmt.column);
                     auto saved_narrow = narrowed;
+                    bool saved_self = self_ready;
                     if (can_narrow && !when_none)
                     {
                         narrowed[narrow_name] = narrow_info;
                     }
                     bool then_flow = compile_block(stmt.body);
+                    bool then_self = self_ready;
                     auto after_then = narrowed;
                     narrowed = saved_narrow;
+                    self_ready = saved_self;
                     std::uint32_t jump_end = 0;
                     bool has_end_jump = false;
                     if (then_flow)
@@ -2484,8 +2929,10 @@ namespace lucid
                     {
                         else_flow = compile_block(stmt.else_body);
                     }
+                    bool else_self = self_ready;
                     bool else_cleared = can_narrow && narrowed.find(narrow_name) == narrowed.end();
                     narrowed = saved_narrow;
+                    self_ready = !stmt.else_body.empty() ? (then_self && else_self) : saved_self;
                     bool then_cleared =
                         can_narrow && after_then.find(narrow_name) == after_then.end();
                     if ((can_narrow && !when_none && then_cleared) ||
@@ -2515,12 +2962,14 @@ namespace lucid
                     ctx.continue_target = loop_start;
                     loops.push_back(std::move(ctx));
                     auto saved_narrow = narrowed;
+                    bool saved_self = self_ready;
                     if (can_narrow && !when_none)
                     {
                         narrowed[narrow_name] = narrow_info;
                     }
                     compile_block(stmt.body);
                     narrowed = saved_narrow;
+                    self_ready = saved_self;
                     for (std::uint32_t patch_at : loops.back().continue_patches)
                     {
                         patch(patch_at, loop_start);
@@ -2616,7 +3065,9 @@ namespace lucid
                              stmt.column);
                         LoopContext ctx;
                         loops.push_back(std::move(ctx));
+                        bool saved_self = self_ready;
                         compile_block(stmt.body);
+                        self_ready = saved_self;
                         locals = saved_locals;
                         std::uint32_t step = static_cast<std::uint32_t>(module.code.size());
                         for (std::uint32_t patch_at : loops.back().continue_patches)
@@ -2697,7 +3148,9 @@ namespace lucid
                              stmt.column);
                         LoopContext ctx;
                         loops.push_back(std::move(ctx));
+                        bool saved_self = self_ready;
                         compile_block(stmt.body);
+                        self_ready = saved_self;
                         locals = saved_locals;
                         std::uint32_t step = static_cast<std::uint32_t>(module.code.size());
                         for (std::uint32_t patch_at : loops.back().continue_patches)
@@ -2819,7 +3272,9 @@ namespace lucid
                     }
                     LoopContext ctx;
                     loops.push_back(std::move(ctx));
+                    bool saved_self = self_ready;
                     compile_block(stmt.body);
+                    self_ready = saved_self;
                     locals = saved_locals;
                     std::uint32_t step = static_cast<std::uint32_t>(module.code.size());
                     for (std::uint32_t patch_at : loops.back().continue_patches)
@@ -2915,8 +3370,48 @@ namespace lucid
                 for (StmtPtr &item_ptr : ast.items)
                 {
                     Stmt &item = *item_ptr;
-                    if (item.kind != StmtKind::StructDef && item.kind != StmtKind::EnumDef)
+                    if (item.kind != StmtKind::StructDef && item.kind != StmtKind::EnumDef &&
+                        item.kind != StmtKind::ClassDef)
                     {
+                        continue;
+                    }
+                    if (item.kind == StmtKind::ClassDef)
+                    {
+                        if (!is_pascal_case(item.name))
+                        {
+                            warn_identifier(item, item.name, "PascalCase");
+                        }
+                        if (item.name == "Some" || item.name == "Ok" || item.name == "Err")
+                        {
+                            return error_stmt(item, "name '" + item.name + "' is reserved");
+                        }
+                        TypeKind ignored = TypeKind::None;
+                        if (lucid::parse_type_name(item.name, ignored) ||
+                            named_types.find(item.name) != named_types.end())
+                        {
+                            return error_stmt(item, "duplicate type name '" + item.name + "'");
+                        }
+                        if (module.types.size() >= kMaxModuleTypes)
+                        {
+                            return error_stmt(item, "module exceeds 256 types");
+                        }
+                        ModuleType desc;
+                        desc.form = TypeForm::Class;
+                        desc.name = item.name;
+                        desc.base = 0xFFFF;
+                        if (!item.type_name.empty())
+                        {
+                            auto base = named_types.find(item.type_name);
+                            if (base == named_types.end() || !is_class_type(module, base->second))
+                            {
+                                return error_stmt(item, "unknown base class '" + item.type_name + "'");
+                            }
+                            desc.base = base->second.value;
+                        }
+                        TypeId id{static_cast<std::uint16_t>(module.types.size())};
+                        module.types.push_back(std::move(desc));
+                        named_types.emplace(item.name, id);
+                        classes.emplace(item.name, ClassInfo{id, 0xFFFFFFFFu});
                         continue;
                     }
                     if (!is_pascal_case(item.name))
@@ -3045,6 +3540,202 @@ namespace lucid
                 return true;
             }
 
+            bool declare_class(Stmt &item)
+            {
+                auto class_it = classes.find(item.name);
+                if (class_it == classes.end())
+                {
+                    return error_stmt(item, "unknown class '" + item.name + "'");
+                }
+                TypeId id = class_it->second.type;
+                ModuleType &desc = module.types[id.value];
+                if (desc.base != 0xFFFF)
+                {
+                    const ModuleType &base = module.types[desc.base];
+                    desc.fields = base.fields;
+                    desc.members = base.members;
+                    desc.methods = base.methods;
+                    auto base_info = classes.find(base.name);
+                    if (base_info != classes.end())
+                    {
+                        class_it->second.init_function = base_info->second.init_function;
+                    }
+                }
+                std::size_t inherited_methods = desc.members.size();
+                std::unordered_set<std::string> field_names;
+                for (const StructFieldDesc &field : desc.fields)
+                {
+                    field_names.insert(field.name);
+                }
+                std::unordered_set<std::string> declared_methods;
+                for (StmtPtr &member_ptr : item.body)
+                {
+                    Stmt &member = *member_ptr;
+                    if (member.kind != StmtKind::State)
+                    {
+                        continue;
+                    }
+                    if (!field_names.insert(member.name).second)
+                    {
+                        return error_stmt(member, "duplicate field '" + member.name + "'");
+                    }
+                    TypeId field_type = TypeKind::None;
+                    if (!parse_type_name(member.type_name, field_type, member.line, member.column))
+                    {
+                        return false;
+                    }
+                    if (!member.expr)
+                    {
+                        return error_stmt(member, "class field '" + member.name +
+                                                      "' requires a constant default");
+                    }
+                    ConstantValue value;
+                    if (!eval_constant(*member.expr, field_type, value))
+                    {
+                        return false;
+                    }
+                    std::uint32_t constant = add_constant(std::move(value));
+                    if (constant > 0xFFFF)
+                    {
+                        return error_stmt(member, "too many constants");
+                    }
+                    StructFieldDesc field;
+                    field.name = member.name;
+                    field.type = field_type;
+                    field.word_offset = static_cast<std::uint16_t>(constant);
+                    field.word_count = 0;
+                    module.types[id.value].fields.push_back(std::move(field));
+                }
+                for (StmtPtr &member_ptr : item.body)
+                {
+                    Stmt &member = *member_ptr;
+                    if (member.kind != StmtKind::FunctionDef)
+                    {
+                        if (member.kind != StmtKind::State)
+                        {
+                            return error_stmt(member, "class body only allows fields and methods");
+                        }
+                        continue;
+                    }
+                    if (!declared_methods.insert(member.name).second)
+                    {
+                        return error_stmt(member, "duplicate method '" + member.name + "'");
+                    }
+                    if (!is_camel_case(member.name))
+                    {
+                        warn_identifier(member, member.name, "camelCase");
+                    }
+                    bool is_init = member.name == "init";
+                    TypeId ret = TypeKind::None;
+                    if (!parse_type_name(member.type_name, ret, member.line, member.column))
+                    {
+                        return false;
+                    }
+                    if (is_init && ret != TypeKind::None)
+                    {
+                        return error_stmt(member, "init must return Void");
+                    }
+                    FunctionSig sig;
+                    sig.ret = ret;
+                    sig.params.push_back(id);
+                    for (const Param &param : member.params)
+                    {
+                        TypeId param_type = TypeKind::None;
+                        if (!parse_type_name(param.type_name, param_type, param.line, param.column))
+                        {
+                            return false;
+                        }
+                        sig.params.push_back(param_type);
+                    }
+                    int slot = method_slot(id, member.name);
+                    if (slot >= 0 && static_cast<std::size_t>(slot) < inherited_methods && !is_init)
+                    {
+                        const FunctionSig &previous =
+                            module.functions[module.types[id.value].methods[static_cast<std::size_t>(slot)]]
+                                .signature;
+                        if (previous.ret != sig.ret || previous.params.size() != sig.params.size())
+                        {
+                            return error_stmt(member, "override of '" + member.name +
+                                                          "' changes the signature");
+                        }
+                        for (std::size_t p = 1; p < sig.params.size(); ++p)
+                        {
+                            if (previous.params[p] != sig.params[p])
+                            {
+                                return error_stmt(member, "override of '" + member.name +
+                                                              "' changes the signature");
+                            }
+                        }
+                    }
+                    Param self_param;
+                    self_param.name = "self";
+                    self_param.type_name = item.name;
+                    member.params.insert(member.params.begin(), std::move(self_param));
+                    std::string qualified = item.name + "." + member.name;
+                    Function fn;
+                    fn.name = qualified;
+                    fn.signature = sig;
+                    std::uint32_t index = static_cast<std::uint32_t>(module.functions.size());
+                    module.functions.push_back(std::move(fn));
+                    FunctionInfo info;
+                    info.index = index;
+                    info.sig = sig;
+                    info.has_default.assign(sig.params.size(), 0);
+                    info.default_const.assign(sig.params.size(), 0);
+                    for (std::size_t p = 1; p < member.params.size(); ++p)
+                    {
+                        if (!member.params[p].default_value)
+                        {
+                            continue;
+                        }
+                        ConstantValue value;
+                        if (!eval_constant(*member.params[p].default_value, sig.params[p], value))
+                        {
+                            return false;
+                        }
+                        info.has_default[p] = 1;
+                        info.default_const[p] = add_constant(value);
+                    }
+                    for (std::size_t p = 1; p < info.has_default.size(); ++p)
+                    {
+                        if (info.has_default[p])
+                        {
+                            continue;
+                        }
+                        for (std::size_t earlier = 1; earlier < p; ++earlier)
+                        {
+                            if (info.has_default[earlier])
+                            {
+                                return error_stmt(member, "default arguments must be trailing");
+                            }
+                        }
+                    }
+                    functions[qualified] = info;
+                    if (slot >= 0)
+                    {
+                        module.types[id.value].methods[static_cast<std::size_t>(slot)] =
+                            static_cast<std::uint16_t>(index);
+                    }
+                    else
+                    {
+                        module.types[id.value].members.push_back(member.name);
+                        module.types[id.value].methods.push_back(static_cast<std::uint16_t>(index));
+                    }
+                    MethodMeta meta;
+                    meta.class_type = id;
+                    meta.is_init = is_init;
+                    meta.needs_super = is_init && module.types[id.value].base != 0xFFFF &&
+                                       class_it->second.init_function != 0xFFFFFFFFu;
+                    method_meta[index] = meta;
+                    if (is_init)
+                    {
+                        class_it->second.init_function = index;
+                    }
+                    function_ast.push_back(&member);
+                }
+                return true;
+            }
+
             bool build_declarations(AstModule &ast)
             {
                 function_ast.clear();
@@ -3134,6 +3825,10 @@ namespace lucid
                         {
                             field.default_value = zero_value(type);
                             field.has_default = false;
+                        }
+                        if (type_contains_class(type))
+                        {
+                            return error_stmt(item, "class values cannot be module state");
                         }
                         field.serializable = is_serializable_type(module, type);
                         field.abi_compatible = is_abi_type(module, type);
@@ -3228,7 +3923,26 @@ namespace lucid
                         fn.signature = sig;
                         std::uint32_t index = static_cast<std::uint32_t>(module.functions.size());
                         module.functions.push_back(std::move(fn));
-                        functions[item.name] = FunctionInfo{index, sig};
+                        FunctionInfo info;
+                        info.index = index;
+                        info.sig = sig;
+                        info.has_default.assign(sig.params.size(), 0);
+                        info.default_const.assign(sig.params.size(), 0);
+                        for (std::size_t p = 0; p < item.params.size() && p < sig.params.size(); ++p)
+                        {
+                            if (!item.params[p].default_value)
+                            {
+                                continue;
+                            }
+                            ConstantValue value;
+                            if (!eval_constant(*item.params[p].default_value, sig.params[p], value))
+                            {
+                                return false;
+                            }
+                            info.has_default[p] = 1;
+                            info.default_const[p] = add_constant(value);
+                        }
+                        functions[item.name] = std::move(info);
                         if (item.exported)
                         {
                             Export ex;
@@ -3241,6 +3955,14 @@ namespace lucid
                     }
                     if (item.kind == StmtKind::StructDef || item.kind == StmtKind::EnumDef)
                     {
+                        continue;
+                    }
+                    if (item.kind == StmtKind::ClassDef)
+                    {
+                        if (!declare_class(item))
+                        {
+                            return false;
+                        }
                         continue;
                     }
                     error_stmt(item, "declaration is not allowed at top level");
@@ -3367,13 +4089,19 @@ namespace lucid
                 }
                 if (expr.kind == ExprKind::NoneLiteral)
                 {
-                    if (expected != TypeKind::None)
+                    if (expected == TypeKind::None)
                     {
-                        return error_expr(expr, std::string("expected ") + type_name(expected) +
-                                                     " constant but found None");
+                        out = ConstantValue::none_value();
+                        return true;
                     }
-                    out = ConstantValue::none_value();
-                    return true;
+                    if (is_optional_type(expected))
+                    {
+                        out.type = expected;
+                        out.tag = 0;
+                        return true;
+                    }
+                    return error_expr(expr, std::string("expected ") + type_name(expected) +
+                                                 " constant but found None");
                 }
                 if (expr.kind == ExprKind::Unary && expr.text == "-" && !expr.children.empty() &&
                     expected == TypeKind::Int && is_int_literal(*expr.children[0]))
@@ -3410,12 +4138,6 @@ namespace lucid
                         out = ConstantValue::float_value(-converted);
                         return true;
                     }
-                }
-                if (expr.kind == ExprKind::NoneLiteral && is_optional_type(expected))
-                {
-                    out.type = expected;
-                    out.tag = 0;
-                    return true;
                 }
                 if (expr.kind == ExprKind::Call &&
                     (expr.text == "Ok" || expr.text == "Err") && is_result_type(expected))
@@ -3558,6 +4280,10 @@ namespace lucid
                 locals.clear();
                 narrowed.clear();
                 loops.clear();
+                auto meta = method_meta.find(index);
+                in_method = meta != method_meta.end();
+                method_class = in_method ? meta->second.class_type : TypeId{TypeKind::None};
+                self_ready = !(in_method && meta->second.needs_super);
 
                 for (std::size_t i = 0; i < stmt.params.size(); ++i)
                 {
@@ -3572,6 +4298,14 @@ namespace lucid
                 {
                     return;
                 }
+                if (in_method && meta != method_meta.end() && meta->second.needs_super &&
+                    !self_ready)
+                {
+                    error_stmt(stmt, "subclass init must call super().init");
+                    in_method = false;
+                    return;
+                }
+                in_method = false;
                 if (flow)
                 {
                     if (fn.signature.ret == TypeKind::None)
