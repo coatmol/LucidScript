@@ -1,8 +1,10 @@
 #include "compiler.hpp"
 
 #include "lexer.hpp"
+#include "parser.hpp"
 
 #include <cctype>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -488,6 +490,305 @@ namespace lucid
             return out;
         }
 
+        struct SourceLocation
+        {
+            std::string uri;
+            std::uint32_t line = 1;
+            std::uint32_t column = 1;
+        };
+
+        void line_column_at(const std::string &text, std::size_t offset, std::uint32_t &line,
+                            std::uint32_t &column)
+        {
+            line = 1;
+            column = 1;
+            for (std::size_t i = 0; i < offset && i < text.size(); ++i)
+            {
+                if (text[i] == '\n')
+                {
+                    ++line;
+                    column = 1;
+                }
+                else
+                {
+                    ++column;
+                }
+            }
+        }
+
+        std::size_t find_word(const std::string &text, std::size_t from, std::size_t to,
+                              const std::string &word)
+        {
+            for (std::size_t i = from; i + word.size() <= to && i + word.size() <= text.size(); ++i)
+            {
+                if (text.compare(i, word.size(), word) != 0)
+                {
+                    continue;
+                }
+                bool left = i == 0 || !(std::isalnum(static_cast<unsigned char>(text[i - 1])) ||
+                                        text[i - 1] == '_');
+                bool right = i + word.size() >= text.size() ||
+                             !(std::isalnum(static_cast<unsigned char>(text[i + word.size()])) ||
+                               text[i + word.size()] == '_');
+                if (left && right)
+                {
+                    return i;
+                }
+            }
+            return std::string::npos;
+        }
+
+        std::string qualifier_before(const std::string &text, std::size_t word_offset)
+        {
+            if (word_offset == 0)
+            {
+                return {};
+            }
+            std::size_t dot = word_offset;
+            while (dot > 0 && std::isspace(static_cast<unsigned char>(text[dot - 1])))
+            {
+                --dot;
+            }
+            if (dot == 0 || text[dot - 1] != '.')
+            {
+                return {};
+            }
+            --dot;
+            while (dot > 0 && std::isspace(static_cast<unsigned char>(text[dot - 1])))
+            {
+                --dot;
+            }
+            std::size_t end = dot;
+            while (dot > 0 && (std::isalnum(static_cast<unsigned char>(text[dot - 1])) ||
+                               text[dot - 1] == '_'))
+            {
+                --dot;
+            }
+            return text.substr(dot, end - dot);
+        }
+
+        const Document *document_named(const std::map<std::string, Document> &documents,
+                                       const std::string &module_name)
+        {
+            const std::string suffix = "/" + module_name + ".luc";
+            for (const auto &entry : documents)
+            {
+                if (entry.first.size() >= suffix.size() &&
+                    entry.first.compare(entry.first.size() - suffix.size(), suffix.size(),
+                                        suffix) == 0)
+                {
+                    return &entry.second;
+                }
+                if (entry.first == "file:///" + module_name + ".luc")
+                {
+                    return &entry.second;
+                }
+            }
+            return nullptr;
+        }
+
+        bool lookup_in_module(const std::string &text, const std::string &uri, const AstModule &ast,
+                              const std::string &name, const std::string &qualifier,
+                              std::size_t offset, SourceLocation &out)
+        {
+            const Stmt *enclosing_fn = nullptr;
+            const Stmt *enclosing_class = nullptr;
+            const Stmt *enclosing_enum = nullptr;
+            std::function<void(const std::vector<StmtPtr> &)> visit;
+            visit = [&](const std::vector<StmtPtr> &body) {
+                for (const StmtPtr &stmt : body)
+                {
+                    if (!stmt)
+                    {
+                        continue;
+                    }
+                    if (offset >= stmt->start && offset <= stmt->end)
+                    {
+                        if (stmt->kind == StmtKind::FunctionDef)
+                        {
+                            enclosing_fn = stmt.get();
+                        }
+                        else if (stmt->kind == StmtKind::ClassDef)
+                        {
+                            enclosing_class = stmt.get();
+                        }
+                        else if (stmt->kind == StmtKind::EnumDef)
+                        {
+                            enclosing_enum = stmt.get();
+                        }
+                    }
+                    visit(stmt->body);
+                    visit(stmt->else_body);
+                }
+            };
+            visit(ast.items);
+            auto accept = [&](std::uint32_t line, std::uint32_t column) {
+                out.uri = uri;
+                out.line = line;
+                out.column = column;
+                return true;
+            };
+            auto accept_offset = [&](std::size_t at) {
+                std::uint32_t line = 1;
+                std::uint32_t column = 1;
+                line_column_at(text, at, line, column);
+                return accept(line, column);
+            };
+            if (qualifier == "self" && enclosing_class)
+            {
+                for (const StmtPtr &member : enclosing_class->body)
+                {
+                    if (member && member->name == name)
+                    {
+                        return accept(member->line, member->column);
+                    }
+                }
+            }
+            if (!qualifier.empty())
+            {
+                for (const StmtPtr &item : ast.items)
+                {
+                    if (!item)
+                    {
+                        continue;
+                    }
+                    if (item->kind == StmtKind::EnumDef && item->name == qualifier)
+                    {
+                        std::size_t at = find_word(text, item->start, item->end, name);
+                        if (at != std::string::npos)
+                        {
+                            return accept_offset(at);
+                        }
+                    }
+                    if ((item->kind == StmtKind::ClassDef || item->kind == StmtKind::StructDef) &&
+                        item->name == qualifier)
+                    {
+                        for (const StmtPtr &member : item->body)
+                        {
+                            if (member && member->name == name)
+                            {
+                                return accept(member->line, member->column);
+                            }
+                        }
+                        for (const Param &field : item->params)
+                        {
+                            if (field.name == name)
+                            {
+                                return accept(field.line, field.column);
+                            }
+                        }
+                    }
+                }
+            }
+            if (qualifier.empty() && enclosing_fn)
+            {
+                for (const Param &param : enclosing_fn->params)
+                {
+                    if (param.name == name)
+                    {
+                        return accept(param.line, param.column);
+                    }
+                }
+                std::function<bool(const std::vector<StmtPtr> &)> find_local;
+                find_local = [&](const std::vector<StmtPtr> &body) {
+                    for (const StmtPtr &stmt : body)
+                    {
+                        if (!stmt || stmt->start > offset)
+                        {
+                            continue;
+                        }
+                        if (stmt->kind == StmtKind::Assign && stmt->has_type && stmt->name == name)
+                        {
+                            return accept(stmt->line, stmt->column);
+                        }
+                        if (stmt->kind == StmtKind::For)
+                        {
+                            for (const std::string &loop_name : stmt->names)
+                            {
+                                if (loop_name == name)
+                                {
+                                    std::size_t at = find_word(text, stmt->start, stmt->end, name);
+                                    if (at != std::string::npos)
+                                    {
+                                        return accept_offset(at);
+                                    }
+                                }
+                            }
+                        }
+                        if (find_local(stmt->body) || find_local(stmt->else_body))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                if (find_local(enclosing_fn->body))
+                {
+                    return true;
+                }
+            }
+            if (qualifier.empty())
+            {
+                for (const StmtPtr &item : ast.items)
+                {
+                    if (!item)
+                    {
+                        continue;
+                    }
+                    if (item->kind == StmtKind::AttributeDef && item->name == name)
+                    {
+                        return accept(item->line, item->column);
+                    }
+                    if (item->kind == StmtKind::Import && item->name == name)
+                    {
+                        return accept(item->line, item->column);
+                    }
+                    if ((item->kind == StmtKind::ClassDef || item->kind == StmtKind::StructDef ||
+                         item->kind == StmtKind::EnumDef || item->kind == StmtKind::HandleDef ||
+                         item->kind == StmtKind::FunctionDef) &&
+                        item->name == name)
+                    {
+                        return accept(item->line, item->column);
+                    }
+                    if (item->kind == StmtKind::EnumDef)
+                    {
+                        for (const std::string &member : item->names)
+                        {
+                            if (member == name)
+                            {
+                                std::size_t at = find_word(text, item->start, item->end, name);
+                                if (at != std::string::npos)
+                                {
+                                    return accept_offset(at);
+                                }
+                            }
+                        }
+                    }
+                    if (item->kind == StmtKind::ClassDef || item->kind == StmtKind::StructDef)
+                    {
+                        for (const StmtPtr &member : item->body)
+                        {
+                            if (member && member->name == name &&
+                                (member->kind == StmtKind::State ||
+                                 member->kind == StmtKind::FunctionDef))
+                            {
+                                return accept(member->line, member->column);
+                            }
+                        }
+                        for (const Param &field : item->params)
+                        {
+                            if (field.name == name)
+                            {
+                                return accept(field.line, field.column);
+                            }
+                        }
+                    }
+                }
+            }
+            (void)enclosing_enum;
+            return false;
+        }
+
         const Function *find_function(const Module &module, const std::string &name)
         {
             for (const Function &fn : module.functions)
@@ -687,23 +988,79 @@ namespace lucid
                 if (uri && position && position->field("line") && position->field("character"))
                 {
                     auto found = documents.find(uri->text);
-                    if (found != documents.end() && found->second.compiled)
+                    if (found != documents.end())
                     {
-                        const std::string name = word_at(
+                        const std::size_t offset = byte_at(
                             found->second.text,
-                            byte_at(found->second.text,
-                                    static_cast<std::uint32_t>(position->field("line")->number) + 1,
-                                    static_cast<std::uint32_t>(
-                                        position->field("character")->number)));
-                        if (const Function *fn = find_function(found->second.module, name))
+                            static_cast<std::uint32_t>(position->field("line")->number) + 1,
+                            static_cast<std::uint32_t>(position->field("character")->number));
+                        const std::string name = word_at(found->second.text, offset);
+                        const std::string qualifier = qualifier_before(found->second.text, offset);
+                        LexResult lexed = lex(found->second.text);
+                        ParseResult parsed = lexed.ok ? parse(lexed.tokens) : ParseResult{};
+                        SourceLocation location;
+                        bool resolved = false;
+                        if (parsed.ok && !qualifier.empty())
                         {
-                            std::uint32_t line = fn->lines.empty() ? 1 : fn->lines.front().line;
-                            result = std::string("{\"uri\":") + json_escape(uri->text) +
+                            bool imported = false;
+                            for (const StmtPtr &item : parsed.module.items)
+                            {
+                                if (item && item->kind == StmtKind::Import && item->name == qualifier)
+                                {
+                                    imported = true;
+                                }
+                            }
+                            if (imported)
+                            {
+                                if (const Document *other = document_named(documents, qualifier))
+                                {
+                                    LexResult other_lex = lex(other->text);
+                                    ParseResult other_parsed =
+                                        other_lex.ok ? parse(other_lex.tokens) : ParseResult{};
+                                    if (other_parsed.ok)
+                                    {
+                                        std::string other_uri;
+                                        for (const auto &entry : documents)
+                                        {
+                                            if (&entry.second == other)
+                                            {
+                                                other_uri = entry.first;
+                                            }
+                                        }
+                                        resolved = lookup_in_module(other->text, other_uri,
+                                                                    other_parsed.module, name, {},
+                                                                    other->text.size(), location);
+                                    }
+                                }
+                            }
+                        }
+                        if (!resolved && parsed.ok)
+                        {
+                            resolved = lookup_in_module(found->second.text, uri->text, parsed.module,
+                                                        name, qualifier, offset, location);
+                        }
+                        if (!resolved && found->second.compiled)
+                        {
+                            if (const Function *fn = find_function(found->second.module, name))
+                            {
+                                location.uri = uri->text;
+                                location.line = fn->lines.empty() ? 1 : fn->lines.front().line;
+                                location.column = 1;
+                                resolved = true;
+                            }
+                        }
+                        if (resolved)
+                        {
+                            result = std::string("{\"uri\":") + json_escape(location.uri) +
                                      ",\"range\":{\"start\":{\"line\":" +
-                                     std::to_string(line > 0 ? line - 1 : 0) +
-                                     ",\"character\":0},\"end\":{\"line\":" +
-                                     std::to_string(line > 0 ? line - 1 : 0) +
-                                     ",\"character\":1}}}";
+                                     std::to_string(location.line > 0 ? location.line - 1 : 0) +
+                                     ",\"character\":" +
+                                     std::to_string(location.column > 0 ? location.column - 1 : 0) +
+                                     "},\"end\":{\"line\":" +
+                                     std::to_string(location.line > 0 ? location.line - 1 : 0) +
+                                     ",\"character\":" +
+                                     std::to_string(location.column > 0 ? location.column : 1) +
+                                     "}}}";
                         }
                     }
                 }

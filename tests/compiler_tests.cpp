@@ -344,6 +344,45 @@ export def calc() -> Float:
         CHECK(messages.find("Int add") != std::string::npos);
         CHECK(messages.find("\"label\":\"add\"") != std::string::npos);
         CHECK(messages.find("\"data\":[") != std::string::npos);
+
+        std::stringstream defs_in;
+        std::stringstream defs_out;
+        auto send_def = [&](const std::string &body) {
+            defs_in << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+        };
+        send_def("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+        send_def("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+                 "\"uri\":\"file:///main.luc\",\"text\":\"attribute range(Int min, Int max)\\n"
+                 "@range(0, 1)\\nstate attempts: Int = 0\\n"
+                 "enum Mode\\n    Idle\\nend\\n"
+                 "class Box\\n    Int value = 0\\n    Int get()\\n        return self.value\\n    end\\nend\\n"
+                 "import util\\n"
+                 "export Int f(Int count)\\n    Int total = count\\n    Mode mode = Mode.Idle\\n"
+                 "    return total + util.answer\\nend\\n\"}}}");
+        send_def("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+                 "\"uri\":\"file:///util.luc\",\"text\":\"export Int answer()\\n    return 1\\nend\\n\"}}}");
+        send_def("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/definition\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file:///main.luc\"},\"position\":{\"line\":16,\"character\":11}}}");
+        send_def("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/definition\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file:///main.luc\"},\"position\":{\"line\":14,\"character\":16}}}");
+        send_def("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/definition\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file:///main.luc\"},\"position\":{\"line\":9,\"character\":20}}}");
+        send_def("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/definition\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file:///main.luc\"},\"position\":{\"line\":15,\"character\":21}}}");
+        send_def("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/definition\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file:///main.luc\"},\"position\":{\"line\":1,\"character\":1}}}");
+        send_def("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"textDocument/definition\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file:///main.luc\"},\"position\":{\"line\":16,\"character\":24}}}");
+        send_def("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+        CHECK(lucid::run_language_server(defs_in, defs_out) == 0);
+        const std::string defs = defs_out.str();
+        CHECK(defs.find("\"id\":10") != std::string::npos);
+        CHECK(defs.find("\"line\":14") != std::string::npos);
+        CHECK(defs.find("\"line\":13") != std::string::npos);
+        CHECK(defs.find("\"line\":7") != std::string::npos);
+        CHECK(defs.find("\"line\":4") != std::string::npos);
+        CHECK(defs.find("\"line\":0") != std::string::npos);
+        CHECK(defs.find("util.luc") != std::string::npos);
     }
 } // namespace
 
